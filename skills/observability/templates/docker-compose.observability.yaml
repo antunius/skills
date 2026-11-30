@@ -1,0 +1,75 @@
+# Stack local para VERIFICAR a instrumentação (não é produção).
+# Copie para observability/collector/docker-compose.observability.yaml.
+#
+#   docker compose -f observability/collector/docker-compose.observability.yaml up -d
+#   Grafana: http://localhost:3000 (admin/admin) · OTLP: localhost:4317 (gRPC) e localhost:4318 (HTTP)
+#
+# App rodando na máquina:   OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 (ou :4317 para gRPC)
+# App rodando em container: use a rede "observability" e http://lgtm:4318
+#
+# Padrão: imagem única grafana/otel-lgtm (Collector + Prometheus + Tempo + Loki + Pyroscope + Grafana já ligados).
+# FIXE a versão da imagem (veja as tags em https://hub.docker.com/r/grafana/otel-lgtm/tags).
+# Portas só em 127.0.0.1: nada fica exposto na rede.
+
+name: observability-local
+
+services:
+  lgtm:
+    image: grafana/otel-lgtm:${OTEL_LGTM_VERSION:-latest}   # troque latest por uma versão fixa
+    ports:
+      - "127.0.0.1:3000:3000"   # Grafana
+      - "127.0.0.1:4317:4317"   # OTLP gRPC
+      - "127.0.0.1:4318:4318"   # OTLP HTTP
+    environment:
+      - GF_PATHS_DATA=/data/grafana
+    volumes:
+      - lgtm-data:/data
+    networks: [observability]
+
+volumes:
+  lgtm-data:
+
+networks:
+  observability:
+    name: observability
+
+# ---------------------------------------------------------------------------------------------
+# ALTERNATIVA: containers separados (mais controle: testar o SEU otel-collector.yaml, regras, versões).
+# Comente o serviço "lgtm" acima e descomente abaixo. Precisa dos arquivos de config ao lado:
+#   otel-collector.yaml (template do agente, com OTLP_EXPORT_ENDPOINT=tempo:4317 para traces — ou ajuste
+#   exporters por sinal), prometheus.yml, tempo.yaml, loki.yaml e grafana/provisioning/datasources/*.yaml
+#
+# services:
+#   otel-collector:
+#     image: otel/opentelemetry-collector-contrib:<versão>
+#     command: ["--config=/etc/otelcol/config.yaml"]
+#     volumes: ["./otel-collector.yaml:/etc/otelcol/config.yaml:ro"]
+#     ports: ["127.0.0.1:4317:4317", "127.0.0.1:4318:4318"]
+#     networks: [observability]
+#   prometheus:
+#     image: prom/prometheus:<versão>
+#     command:
+#       - --config.file=/etc/prometheus/prometheus.yml
+#       - --web.enable-otlp-receiver               # recebe métricas OTLP em /api/v1/otlp/v1/metrics
+#       - --enable-feature=exemplar-storage
+#     volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro", "./rules:/etc/prometheus/rules:ro"]
+#     ports: ["127.0.0.1:9090:9090"]
+#     networks: [observability]
+#   tempo:
+#     image: grafana/tempo:<versão>
+#     command: ["-config.file=/etc/tempo.yaml"]
+#     volumes: ["./tempo.yaml:/etc/tempo.yaml:ro"]
+#     networks: [observability]
+#   loki:
+#     image: grafana/loki:<versão>
+#     command: ["-config.file=/etc/loki/config.yaml"]
+#     volumes: ["./loki.yaml:/etc/loki/config.yaml:ro"]
+#     networks: [observability]
+#   grafana:
+#     image: grafana/grafana:<versão>
+#     environment: ["GF_AUTH_ANONYMOUS_ENABLED=true", "GF_AUTH_ANONYMOUS_ORG_ROLE=Admin"]
+#     volumes:
+#       - ./grafana/provisioning:/etc/grafana/provisioning:ro          # datasources, dashboards, alerting
+#       - ../dashboards/grafana:/var/lib/grafana/dashboards/checkout:ro
+#     ports: ["127.0.0.1:3000:3000"]
+#     networks: [observability]

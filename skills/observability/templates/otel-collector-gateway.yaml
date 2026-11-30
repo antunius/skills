@@ -1,0 +1,102 @@
+# OpenTelemetry Collector — GATEWAY (tail sampling + envio ao backend). Distribuição: contrib, versão FIXADA.
+# Copie para observability/collector/otel-collector-gateway.yaml. Referência: references/collector.md
+#
+# Tail sampling exige que TODOS os spans de um trace cheguem à MESMA instância.
+#   - 1 réplica: use este arquivo como está.
+#   - N réplicas: coloque na frente uma camada "loadbalancer" (bloco comentado no fim), que roteia por traceID
+#     para um Service headless destas réplicas.
+#
+# Variáveis de ambiente:
+#   BACKEND_OTLP_ENDPOINT  backend (Tempo, Grafana Cloud, Honeycomb, Datadog Agent…)
+#   BACKEND_AUTH_TOKEN     credencial do backend (nunca no arquivo)
+#   GATEWAY_TLS_CERT/KEY   certificado do receiver (agentes → gateway com TLS)
+#   SLOW_TRACE_THRESHOLD_MS  limite de latência para "lento" (alinhe ao limite do SLO), ex.: 800
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  file_storage:
+    directory: /var/lib/otelcol/queue
+  bearertokenauth/backend:
+    token: ${env:BACKEND_AUTH_TOKEN}
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        tls:
+          cert_file: ${env:GATEWAY_TLS_CERT}
+          key_file: ${env:GATEWAY_TLS_KEY}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+  # Padrões de amostragem de references/tracing.md: todos os erros, todos os lentos, 10% do resto.
+  tail_sampling:
+    decision_wait: 10s                      # espera os spans do trace chegarem antes de decidir
+    num_traces: 100000                      # traces em memória aguardando decisão (dimensione)
+    policies:
+      - name: errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: slow
+        type: latency
+        latency:
+          threshold_ms: ${env:SLOW_TRACE_THRESHOLD_MS}
+      - name: rest
+        type: probabilistic
+        probabilistic: { sampling_percentage: 10 }
+
+  batch:
+    send_batch_size: 8192
+    timeout: 5s
+
+exporters:
+  otlp/backend:
+    endpoint: ${env:BACKEND_OTLP_ENDPOINT}
+    auth:
+      authenticator: bearertokenauth/backend
+    sending_queue:
+      enabled: true
+      storage: file_storage
+    retry_on_failure:
+      enabled: true
+
+service:
+  extensions: [health_check, file_storage, bearertokenauth/backend]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, tail_sampling, batch]
+      exporters: [otlp/backend]
+    metrics:                                # métricas (inclusive spanmetrics dos agentes) não são amostradas
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/backend]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/backend]
+
+# ---------------------------------------------------------------------------------------------
+# Camada "loadbalancer" (arquivo separado, ex.: otel-collector-lb.yaml) quando o gateway tem N réplicas:
+#
+# receivers:
+#   otlp: { protocols: { grpc: { endpoint: 0.0.0.0:4317 } } }
+# processors:
+#   memory_limiter: { check_interval: 1s, limit_percentage: 80, spike_limit_percentage: 20 }
+# exporters:
+#   loadbalancing:
+#     routing_key: traceID                  # todos os spans do trace → mesma réplica do gateway
+#     protocol:
+#       otlp:
+#         tls: { insecure: false }
+#     resolver:
+#       k8s: { service: otel-gateway-headless.observability }   # ou dns: { hostname: otel-gateway-headless }
+# service:
+#   pipelines:
+#     traces: { receivers: [otlp], processors: [memory_limiter], exporters: [loadbalancing] }

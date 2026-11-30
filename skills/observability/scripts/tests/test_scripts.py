@@ -1,0 +1,421 @@
+"""Testes dos scripts da skill observability (somente biblioteca padrão).
+
+    python3 -m unittest discover -s skills/observability/scripts/tests -v
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.dirname(HERE)
+SKILL = os.path.dirname(SCRIPTS)
+TEMPLATES = os.path.join(SKILL, "templates")
+sys.path.insert(0, SCRIPTS)
+
+import obs_yaml  # noqa: E402
+import lint_metrics  # noqa: E402
+import grafana_apply  # noqa: E402
+
+
+def read(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def run(main, argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+# --------------------------------------------------------------------------- YAML
+
+
+class TestMiniYaml(unittest.TestCase):
+    def parse(self, text):
+        return obs_yaml._MiniParser(text).parse()
+
+    def test_core_constructs(self):
+        text = """
+# comentário
+a: 1
+b: "x # não é comentário"
+c: [1, 2.5, "três", [4]]
+d: {k: v, n: null, t: true}
+e:
+  - x
+  - k: v
+    w: 2
+  -
+    z: 3
+f: |
+  linha 1
+    linha 2
+g: >-
+  dobrada
+  junto
+h:
+- sem indentação extra
+url: https://x.example.com/a#frag
+"""
+        self.assertEqual(self.parse(text), {
+            "a": 1, "b": "x # não é comentário", "c": [1, 2.5, "três", [4]],
+            "d": {"k": "v", "n": None, "t": True},
+            "e": ["x", {"k": "v", "w": 2}, {"z": 3}],
+            "f": "linha 1\n  linha 2\n", "g": "dobrada junto",
+            "h": ["sem indentação extra"], "url": "https://x.example.com/a#frag",
+        })
+
+    def test_templates_match_pyyaml(self):
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            self.skipTest("PyYAML não instalado")
+        for name in sorted(os.listdir(TEMPLATES)):
+            if not name.endswith(".yaml"):
+                continue
+            with self.subTest(template=name):
+                text = read(os.path.join(TEMPLATES, name))
+                expected = [d for d in yaml.safe_load_all(text) if d is not None]
+                got = [d for d in (obs_yaml._MiniParser(c).parse()
+                                   for c in re.split(r"^---[ \t]*$", text, flags=re.M)) if d is not None]
+                self.assertEqual(expected, got)
+
+
+# --------------------------------------------------------------------------- lint_metrics
+
+
+class TestLintMetrics(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        for f in ("attributes.yaml", "budget.yaml", "metrics.yaml"):
+            shutil.copy(os.path.join(TEMPLATES, f), self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def codes(self, findings):
+        return {f.code for f in findings}
+
+    def test_template_is_clean(self):
+        code, out, _ = run(lint_metrics.main, [os.path.join(self.tmp, "metrics.yaml")])
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 erro(s), 0 aviso(s)", out)
+
+    def test_detects_problems(self):
+        catalog = obs_yaml.load(read(os.path.join(self.tmp, "attributes.yaml")))["attributes"]
+        defs = {"service": "s", "target": "otel", "instances": 10, "metrics": [
+            {"name": "orders_total", "type": "counter", "description": "x"},
+            {"name": "checkout.latency", "type": "histogram", "unit": "seconds", "description": "x"},
+            {"name": "checkout.wait", "type": "histogram", "unit": "s", "description": "x",
+             "buckets": [5, 10, 100, 1000]},
+            {"name": "checkout.orders.created", "type": "counter", "unit": "{order}", "description": "x",
+             "attributes": {"user.id": 1000, "http.route": "unbounded", "error.type": 50, "foo.bar": 2}},
+            {"name": "checkout.big", "type": "histogram", "unit": "s", "description": "x",
+             "buckets": [0.1, 1], "attributes": {"tenant.tier": 3, "checkout.payment.method": 4}},
+        ]}
+        f = lint_metrics.lint_definitions(defs, catalog, {"defaults": {"max_series_per_metric": 100}})
+        codes = self.codes(f)
+        for expected in ("NAME", "MET-05", "UNIT", "MET-02", "MET-01", "ATR-01", "ATR-02", "ATR-03", "CST-04"):
+            self.assertIn(expected, codes)
+
+    def test_series_estimate(self):
+        # 4 × 6 × 20 instâncias × (14 fronteiras + 3) = 8160
+        est = lint_metrics.estimate_series("histogram", {"a": 4, "b": 6}, 20, [0.1] * 14)
+        self.assertEqual(est, 8160)
+        self.assertIsNone(lint_metrics.estimate_series("counter", {"a": "unbounded"}, 1, None))
+
+    def test_prometheus_target(self):
+        f = lint_metrics.check_name("orders", "counter", "1", "prometheus")
+        self.assertIn("PROM-COUNTER", self.codes(f))
+
+    def test_scan(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        write(os.path.join(src, "a.py"), 
+            'h = meter.create_histogram("checkout.pay.duration", unit="s")\n'
+            'c = meter.create_counter("orders_total")\n'
+            'ok = meter.create_histogram("checkout.ok.duration", unit="s", explicit_bucket_boundaries_advisory=B)\n')
+        write(os.path.join(src, "B.java"), 
+            'meter.histogramBuilder("checkout.x.duration")\n    .setUnit("s")\n    .build();\n')
+        write(os.path.join(src, "c.go"), 
+            'meter.Float64Histogram("checkout.y.duration", metric.WithUnit("s"), metric.WithExplicitBucketBoundaries(b...))\n')
+        findings = lint_metrics.scan(src, "otel")
+        by_target = {(x.target, x.code) for x in findings}
+        self.assertIn(("checkout.pay.duration", "MET-02"), by_target)
+        self.assertIn(("checkout.x.duration", "MET-02"), by_target)
+        self.assertIn(("orders_total", "UNIT"), by_target)
+        self.assertNotIn(("checkout.ok.duration", "MET-02"), by_target)
+        self.assertNotIn(("checkout.y.duration", "MET-02"), by_target)
+        self.assertNotIn(("checkout.y.duration", "UNIT"), by_target)
+
+
+# --------------------------------------------------------------------------- Grafana falso
+
+
+class FakeGrafana:
+    def __init__(self, datasources=("prometheus",)):
+        self.datasources = set(datasources)
+        self.folders = {}           # uid -> title
+        self.dashboards = {}        # uid -> {"dashboard", "versions": [(version, message)], "updatedBy"}
+        self.templates = {}
+        self.contact_points = {}    # uid -> dict
+        self.groups = {}            # (folderUid, name) -> {"title","interval","rules"}
+        self.policies = {"receiver": "grafana-default-email"}
+        self.writes = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, status, body=None):
+                raw = json.dumps(body).encode() if body is not None else b""
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _body(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                return json.loads(self.rfile.read(n)) if n else None
+
+            def do_GET(self):
+                status, body = fake.handle("GET", self.path, None)
+                self._send(status, body)
+
+            def do_POST(self):
+                status, body = fake.handle("POST", self.path, self._body())
+                self._send(status, body)
+
+            def do_PUT(self):
+                status, body = fake.handle("PUT", self.path, self._body())
+                self._send(status, body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def handle(self, method, raw_path, body):
+        path = unquote(urlparse(raw_path).path)
+        if method != "GET":
+            self.writes.append((method, path))
+        m = re.fullmatch(r"/api/datasources/uid/(.+)", path)
+        if m:
+            return (200, {"uid": m.group(1)}) if m.group(1) in self.datasources else (404, {"message": "not found"})
+        if path == "/api/folders":
+            if method == "GET":
+                return 200, [{"uid": u, "title": t} for u, t in self.folders.items()]
+            self.folders[body["uid"]] = body["title"]
+            return 200, {"uid": body["uid"]}
+        m = re.fullmatch(r"/api/dashboards/uid/([^/]+)/versions", path)
+        if m:
+            d = self.dashboards.get(m.group(1))
+            if not d:
+                return 404, None
+            return 200, {"versions": [{"version": v, "message": msg} for v, msg in reversed(d["versions"])]}
+        m = re.fullmatch(r"/api/dashboards/uid/([^/]+)", path)
+        if m:
+            d = self.dashboards.get(m.group(1))
+            if not d:
+                return 404, {"message": "Dashboard not found"}
+            return 200, {"dashboard": d["dashboard"], "meta": {"updatedBy": d["updatedBy"]}}
+        if path == "/api/dashboards/db":
+            dash = body["dashboard"]
+            uid = dash["uid"]
+            cur = self.dashboards.get(uid)
+            if cur and not body.get("overwrite") and dash.get("version") != cur["dashboard"]["version"]:
+                return 412, {"message": "version-mismatch"}
+            version = (cur["dashboard"]["version"] + 1) if cur else 1
+            saved = dict(dash, version=version, id=7)
+            versions = (cur["versions"] if cur else []) + [(version, body.get("message", ""))]
+            self.dashboards[uid] = {"dashboard": saved, "versions": versions, "updatedBy": "sa-apply"}
+            return 200, {"uid": uid, "version": version}
+        m = re.fullmatch(r"/api/v1/provisioning/templates/(.+)", path)
+        if m:
+            if method == "GET":
+                t = self.templates.get(m.group(1))
+                return (200, {"name": m.group(1), "template": t}) if t is not None else (404, None)
+            self.templates[m.group(1)] = body["template"]
+            return 202, {}
+        if path == "/api/v1/provisioning/contact-points":
+            if method == "GET":
+                return 200, [dict(c, settings={k: ("[REDACTED]" if grafana_apply.SECRET_KEYS.search(k) else v)
+                                               for k, v in c["settings"].items()})
+                             for c in self.contact_points.values()]
+            self.contact_points[body["uid"]] = body
+            return 202, body
+        m = re.fullmatch(r"/api/v1/provisioning/contact-points/(.+)", path)
+        if m:
+            self.contact_points[m.group(1)] = body
+            return 202, {}
+        m = re.fullmatch(r"/api/v1/provisioning/folder/([^/]+)/rule-groups/(.+)", path)
+        if m:
+            key = (m.group(1), m.group(2))
+            if method == "GET":
+                g = self.groups.get(key)
+                return (200, g) if g else (404, {"message": "rule group not found"})
+            if m.group(1) not in self.folders:
+                return 404, {"message": "folder not found"}
+            self.groups[key] = {"title": body["title"], "folderUid": m.group(1), "interval": body["interval"],
+                                "rules": [dict(r, id=1, updated="now") for r in body["rules"]]}
+            return 200, self.groups[key]
+        if path == "/api/v1/provisioning/policies":
+            if method == "GET":
+                return 200, self.policies
+            self.policies = body
+            return 202, {}
+        return 404, {"message": f"rota não emulada: {method} {path}"}
+
+    def edit_in_ui(self, uid):
+        d = self.dashboards[uid]
+        d["dashboard"] = dict(d["dashboard"], title="editado na UI", version=d["dashboard"]["version"] + 1)
+        d["versions"].append((d["dashboard"]["version"], ""))
+        d["updatedBy"] = "alice"
+
+
+class TestGrafanaApply(unittest.TestCase):
+    ENV = {"PAGERDUTY_PAYMENTS_KEY": "pd-secret", "TEAMS_PAYMENTS_WORKFLOW_URL": "https://teams.example/wf",
+           "WATCHDOG_HEARTBEAT_URL": "https://hb.example/x", "GRAFANA_TOKEN": "tok"}
+
+    def setUp(self):
+        self.fake = FakeGrafana()
+        self.tmp = tempfile.mkdtemp()
+        obs = os.path.join(self.tmp, "observability")
+        os.makedirs(os.path.join(obs, "dashboards", "grafana"))
+        os.makedirs(os.path.join(obs, "alerts", "grafana"))
+        shutil.copy(os.path.join(TEMPLATES, "grafana-dashboard.json"),
+                    os.path.join(obs, "dashboards", "grafana", "checkout-overview.json"))
+        shutil.copy(os.path.join(TEMPLATES, "grafana-dashboard-provider.yaml"),
+                    os.path.join(obs, "dashboards", "grafana", "provider.yaml"))
+        shutil.copy(os.path.join(TEMPLATES, "alert-rules.grafana.yaml"), os.path.join(obs, "alerts", "grafana", "checkout.yaml"))
+        shutil.copy(os.path.join(TEMPLATES, "grafana-notifications.yaml"),
+                    os.path.join(obs, "alerts", "grafana", "notifications.yaml"))
+        self.obs = obs
+        self.saved_env = {k: os.environ.get(k) for k in self.ENV}
+        os.environ.update(self.ENV)
+
+    def tearDown(self):
+        self.fake.stop()
+        shutil.rmtree(self.tmp)
+        for k, v in self.saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def apply(self, *extra):
+        return run(grafana_apply.main, ["--url", self.fake.url, "--path", self.obs, *extra])
+
+    def test_dry_run_changes_nothing(self):
+        code, out, err = self.apply()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.fake.writes, [])
+        for expected in ("CREATE    folder", "CREATE    dashboard       checkout-overview",
+                         "CREATE    rule-group      Checkout/checkout-slo", "CREATE    contact-point",
+                         "SKIP      policies", "CHECK     datasource      prometheus"):
+            self.assertIn(expected, out)
+        self.assertNotIn("pd-secret", out)
+        self.assertNotIn("teams.example", out)
+
+    def test_apply_then_unchanged(self):
+        code, out, err = self.apply("--apply")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("checkout", self.fake.folders)
+        self.assertIn("checkout-overview", self.fake.dashboards)
+        self.assertIn(("checkout", "checkout-slo"), self.fake.groups)
+        self.assertEqual(len(self.fake.groups[("checkout", "checkout-slo")]["rules"]), 3)
+        self.assertEqual(self.fake.contact_points["payments-teams-workflow"]["settings"]["url"], "https://teams.example/wf")
+        self.assertEqual(self.fake.policies, {"receiver": "grafana-default-email"})  # sem --include-policies
+        code, out, _ = self.apply()
+        self.assertEqual(code, 0)
+        self.assertNotIn("CREATE", out)
+        self.assertNotIn("UPDATE", out)
+        self.assertIn("UNCHANGED dashboard", out)
+        self.assertIn("UNCHANGED rule-group", out)
+
+    def test_local_change_is_update(self):
+        self.apply("--apply")
+        path = os.path.join(self.obs, "dashboards", "grafana", "checkout-overview.json")
+        d = json.loads(read(path))
+        d["title"] = "Checkout — novo título"
+        write(path, json.dumps(d))
+        code, out, _ = self.apply()
+        self.assertIn("UPDATE    dashboard       checkout-overview", out)
+        code, out, err = self.apply("--apply")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "Checkout — novo título")
+
+    def test_ui_edit_is_conflict(self):
+        self.apply("--apply")
+        self.fake.edit_in_ui("checkout-overview")
+        code, out, _ = self.apply()
+        self.assertIn("CONFLICT  dashboard", out)
+        self.assertIn("alice", out)
+        code, out, err = self.apply("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "editado na UI")
+        code, out, err = self.apply("--apply", "--force")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "Checkout — visão geral")
+
+    def test_rule_change_is_update(self):
+        self.apply("--apply")
+        path = os.path.join(self.obs, "alerts", "grafana", "checkout.yaml")
+        write(path, read(path).replace("for: 2m", "for: 5m", 1))
+        code, out, _ = self.apply()
+        self.assertIn("UPDATE    rule-group", out)
+        self.assertIn("checkout-burn-fast/for: 2m → 5m", out)
+
+    def test_policies_only_with_flag(self):
+        code, out, err = self.apply("--apply", "--include-policies")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.fake.policies["receiver"], "default-email")
+
+    def test_missing_datasource_blocks(self):
+        self.fake.datasources = set()
+        code, out, _ = self.apply()
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR     datasource      prometheus", out)
+        code, out, err = self.apply("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.fake.writes, [])
+
+    def test_missing_env_blocks(self):
+        os.environ.pop("TEAMS_PAYMENTS_WORKFLOW_URL")
+        code, out, _ = self.apply("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("TEAMS_PAYMENTS_WORKFLOW_URL", out)
+        self.assertEqual(self.fake.writes, [])
+
+    def test_requires_token(self):
+        os.environ.pop("GRAFANA_TOKEN")
+        code, _, err = self.apply()
+        self.assertEqual(code, 2)
+        self.assertIn("GRAFANA_TOKEN", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

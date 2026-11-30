@@ -1,0 +1,126 @@
+# Catálogo de atributos do projeto — fonte única de nomes e valores.
+# Copie para observability/attributes.yaml. Lido por scripts/lint_metrics.py.
+# Referência: references/attributes.md
+#
+# Campos:
+#   description  significado
+#   type         string | int | double | boolean
+#   values       lista fechada de valores (quando houver); "unbounded" se ilimitado
+#   allowed_in   onde pode aparecer: metric, span, log
+#   pii          true se for dado pessoal (exige cuidado em log/retenção)
+#
+# Atributos de alta cardinalidade NUNCA têm "metric" em allowed_in.
+
+attributes:
+  # --- semconv: HTTP ---
+  http.request.method:
+    description: Método HTTP; não padrão vira _OTHER
+    type: string
+    values: [GET, HEAD, POST, PUT, DELETE, CONNECT, OPTIONS, TRACE, PATCH, _OTHER]
+    allowed_in: [metric, span, log]
+  http.route:
+    description: Template da rota do servidor (nunca o path cru)
+    type: string
+    allowed_in: [metric, span, log]
+  http.response.status_code:
+    description: Status HTTP cru
+    type: int
+    allowed_in: [metric, span, log]
+  url.scheme:
+    description: http ou https
+    type: string
+    values: [http, https]
+    allowed_in: [metric, span, log]
+  url.path:
+    description: Path cru da requisição
+    type: string
+    values: unbounded
+    allowed_in: [span, log]
+  url.full:
+    description: URL completa (redigida)
+    type: string
+    values: unbounded
+    allowed_in: [span, log]
+  url.template:
+    description: Template da URL no cliente
+    type: string
+    allowed_in: [metric, span, log]
+  server.address:
+    description: Host lógico da dependência
+    type: string
+    allowed_in: [metric, span, log]
+  server.port:
+    type: int
+    allowed_in: [metric, span, log]
+  client.address:
+    description: IP do cliente
+    type: string
+    values: unbounded
+    allowed_in: [span, log]
+    pii: true
+  user_agent.original:
+    type: string
+    values: unbounded
+    allowed_in: [span, log]
+  network.protocol.version:
+    type: string
+    allowed_in: [metric, span, log]
+
+  # --- semconv: erros ---
+  error.type:
+    description: Status como string, classe totalmente qualificada da exceção, timeout ou _OTHER (lista fechada)
+    type: string
+    allowed_in: [metric, span, log]
+
+  # --- semconv: banco, mensageria, RPC, LLM ---
+  db.system.name: { type: string, allowed_in: [metric, span, log] }
+  db.namespace: { type: string, allowed_in: [metric, span, log] }
+  db.operation.name: { type: string, allowed_in: [metric, span, log] }
+  db.collection.name: { type: string, allowed_in: [metric, span, log] }
+  db.query.text: { type: string, values: unbounded, allowed_in: [span] }
+  messaging.system: { type: string, allowed_in: [metric, span, log] }
+  messaging.destination.name: { type: string, allowed_in: [metric, span, log] }
+  messaging.operation.type:
+    type: string
+    values: [create, send, receive, process, settle]
+    allowed_in: [metric, span, log]
+  messaging.consumer.group.name: { type: string, allowed_in: [metric, span, log] }
+  messaging.message.id: { type: string, values: unbounded, allowed_in: [span, log] }
+  rpc.system: { type: string, allowed_in: [metric, span, log] }
+  rpc.service: { type: string, allowed_in: [metric, span, log] }
+  rpc.method: { type: string, allowed_in: [metric, span, log] }
+  gen_ai.provider.name: { type: string, allowed_in: [metric, span, log] }
+  gen_ai.request.model: { type: string, allowed_in: [metric, span, log] }
+  gen_ai.response.model: { type: string, allowed_in: [metric, span, log] }
+  gen_ai.operation.name: { type: string, allowed_in: [metric, span, log] }
+  gen_ai.token.type:
+    type: string
+    values: [input, output]
+    allowed_in: [metric]
+
+  # --- identificadores: só span/log ---
+  user.id: { type: string, values: unbounded, allowed_in: [span, log], pii: true }
+  session.id: { type: string, values: unbounded, allowed_in: [span, log] }
+  tenant.id: { type: string, values: unbounded, allowed_in: [span, log] }
+  order.id: { type: string, values: unbounded, allowed_in: [span, log] }
+
+  # --- domínio (exemplos; substitua pelos seus) ---
+  tenant.tier:
+    description: Plano do cliente — versão limitada de tenant.id para métricas
+    type: string
+    values: [free, pro, enterprise]
+    allowed_in: [metric, span, log]
+  checkout.payment.method:
+    description: Meio de pagamento escolhido
+    type: string
+    values: [card, pix, boleto, wallet]
+    allowed_in: [metric, span, log]
+  checkout.decline.reason:
+    description: Motivo de recusa do pagamento (erro de negócio)
+    type: string
+    values: [insufficient_funds, fraud_suspected, expired_card, other]
+    allowed_in: [metric, span, log]
+  job.name:
+    description: Nome do job agendado
+    type: string
+    allowed_in: [metric, span, log]

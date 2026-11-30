@@ -1,0 +1,194 @@
+# Regras padrão no formato Prometheus (Prometheus, Mimir/Loki ruler, VictoriaMetrics vmalert,
+# ou "data source-managed" no Grafana). Para alertas Grafana-managed, veja alert-rules.grafana.yaml.
+#
+# Copie para observability/alerts/<serviço>.rules.yaml e troque:
+#   job="checkout", http_route="/checkout"  → seu serviço/jornada
+#   0.005 (= 1 − SLO 99,5%)                 → 1 − sua meta (do slo.yaml)
+#   > 100 (volume mínimo por hora)          → volume mínimo do serviço
+#   URLs de runbook/dashboard, team, nomes de métricas de fila/job
+# Se o SLO for provisório, troque severity: page por ticket.
+# Testes: alert-rules.test.yaml  (promtool test rules alert-rules.test.yaml)
+# Referências: references/alerting.md, references/slo.md
+#
+# O que cada grupo faz (descrição neutra, para traduzir a outros backends):
+#   slo-recording   → taxa de erro do SLI em 5 janelas + volume de requisições na última hora
+#   slo-alerts      → burn rate com duas janelas: 14,4× (1h/5m) page, 6× (6h/30m) page, 1× (3d/6h) ticket
+#   absence         → watchdog sempre disparado; serviço parou de enviar telemetria; job agendado sem sucesso
+#   saturation      → idade da mensagem mais antiga, DLQ recebendo, explosão de cardinalidade,
+#                     Collector descartando dados, certificado TLS vencendo
+
+groups:
+  - name: checkout-slo-recording
+    interval: 1m
+    rules:
+      - record: slo:checkout_availability:error_ratio_rate5m
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[5m]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[5m]))
+      - record: slo:checkout_availability:error_ratio_rate30m
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[30m]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[30m]))
+      - record: slo:checkout_availability:error_ratio_rate1h
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[1h]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[1h]))
+      - record: slo:checkout_availability:error_ratio_rate6h
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[6h]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[6h]))
+      - record: slo:checkout_availability:error_ratio_rate3d
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[3d]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[3d]))
+      - record: slo:checkout_availability:requests_1h
+        expr: sum(increase(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[1h]))
+
+  - name: checkout-slo-alerts
+    rules:
+      - alert: CheckoutErrorBudgetBurnFast
+        expr: |
+          slo:checkout_availability:error_ratio_rate1h > (14.4 * 0.005)
+          and slo:checkout_availability:error_ratio_rate5m > (14.4 * 0.005)
+          and on() slo:checkout_availability:requests_1h > 100
+        for: 2m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+        annotations:
+          summary: Checkout consumindo o error budget 14x mais rápido que o normal
+          description: "Taxa de erro de {{ $value | humanizePercentage }} na última hora (SLO 99,5%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutErrorBudgetBurnSlow
+        expr: |
+          slo:checkout_availability:error_ratio_rate6h > (6 * 0.005)
+          and slo:checkout_availability:error_ratio_rate30m > (6 * 0.005)
+          and on() slo:checkout_availability:requests_1h > 100
+        for: 15m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+        annotations:
+          summary: Checkout consumindo o error budget 6x mais rápido que o normal
+          description: "Taxa de erro de {{ $value | humanizePercentage }} nas últimas 6 horas (SLO 99,5%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutErrorBudgetBurnTicket
+        expr: |
+          slo:checkout_availability:error_ratio_rate3d > (1 * 0.005)
+          and slo:checkout_availability:error_ratio_rate6h > (1 * 0.005)
+        for: 1h
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+        annotations:
+          summary: Checkout consumindo o error budget acima do ritmo sustentável
+          description: "Taxa de erro de {{ $value | humanizePercentage }} nos últimos 3 dias (SLO 99,5%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  - name: absence
+    rules:
+      - alert: Watchdog
+        # Sempre disparado. Roteie para um "dead man's switch": se ELE parar de chegar,
+        # o caminho de alertas está quebrado.
+        expr: vector(1)
+        labels:
+          severity: none
+          team: platform
+        annotations:
+          summary: Watchdog do pipeline de alertas (deve estar sempre disparado)
+
+      - alert: CheckoutTelemetryAbsent
+        # target_info existe para quem envia por OTLP; para scrape use up{job="checkout"}.
+        expr: absent_over_time(target_info{job="checkout"}[10m])
+        for: 5m
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+        annotations:
+          summary: Checkout parou de enviar telemetria
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/telemetry-absent.md
+
+      - alert: NightlyReportMissing
+        # O job grava reports_nightly_last_success_timestamp_seconds (gauge, unix time) ao terminar com sucesso.
+        expr: |
+          (time() - max(reports_nightly_last_success_timestamp_seconds{job="reports"}) > 26 * 3600)
+          or absent(reports_nightly_last_success_timestamp_seconds{job="reports"})
+        for: 10m
+        labels:
+          severity: ticket
+          team: data
+          service: reports
+        annotations:
+          summary: Relatório noturno sem execução bem-sucedida há mais de 26 horas
+          runbook_url: https://git.example.com/org/reports/blob/main/observability/runbooks/nightly-report.md
+
+  - name: saturation
+    rules:
+      - alert: OrdersQueueOldestMessageTooOld
+        expr: max(orders_queue_oldest_message_age_seconds) > 300
+        for: 10m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+        annotations:
+          summary: Mensagem mais antiga da fila orders esperando há mais de 5 minutos
+          description: "Idade atual: {{ $value | humanizeDuration }}."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/orders-queue-lag.md
+
+      - alert: OrdersDLQReceiving
+        expr: sum(increase(orders_dlq_messages_total[15m])) > 0
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+        annotations:
+          summary: Mensagens chegando na DLQ da fila orders
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/orders-dlq.md
+
+      - alert: MetricCardinalityExplosion
+        # Salto de séries ativas no Prometheus. Em Mimir/Grafana Cloud, use as métricas de uso por tenant.
+        expr: |
+          prometheus_tsdb_head_series > 1.5 * (prometheus_tsdb_head_series offset 1h)
+          and prometheus_tsdb_head_series > 10000
+        for: 15m
+        labels:
+          severity: ticket
+          team: platform
+        annotations:
+          summary: Séries ativas cresceram mais de 50% na última hora
+          runbook_url: https://git.example.com/org/platform/blob/main/observability/runbooks/cardinality.md
+
+      - alert: OtelCollectorDroppingData
+        # Nomes das métricas internas do Collector variam entre versões; confira em :8888/metrics.
+        expr: |
+          sum by (job) (rate(otelcol_exporter_send_failed_spans_total[5m]))
+          + sum by (job) (rate(otelcol_exporter_send_failed_metric_points_total[5m]))
+          + sum by (job) (rate(otelcol_exporter_send_failed_log_records_total[5m])) > 0
+        for: 10m
+        labels:
+          severity: ticket
+          team: platform
+        annotations:
+          summary: "Collector {{ $labels.job }} falhando ao exportar telemetria"
+          runbook_url: https://git.example.com/org/platform/blob/main/observability/runbooks/collector.md
+
+      - alert: TLSCertificateExpiringSoon
+        # Requer blackbox_exporter (probe_ssl_earliest_cert_expiry) ou equivalente.
+        expr: probe_ssl_earliest_cert_expiry - time() < 14 * 86400
+        for: 1h
+        labels:
+          severity: ticket
+          team: platform
+        annotations:
+          summary: "Certificado de {{ $labels.instance }} vence em menos de 14 dias"
+          runbook_url: https://git.example.com/org/platform/blob/main/observability/runbooks/tls.md

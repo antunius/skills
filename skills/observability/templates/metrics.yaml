@@ -1,0 +1,45 @@
+# Definições das métricas próprias do serviço — copie para observability/metrics.yaml.
+# Lido por scripts/lint_metrics.py (nomes, unidades, buckets, atributos, orçamento de cardinalidade).
+# Métricas da auto-instrumentação não precisam estar aqui, a menos que você queira estimar o custo delas.
+#
+#   python scripts/lint_metrics.py observability/metrics.yaml
+#
+# target: otel        → SDK OpenTelemetry com semconv (nomes com ponto, unidade no metadado)
+#         prometheus  → cliente Prometheus direto (nomes com _, counters com _total, unidade no nome)
+# attributes: atributo → cardinalidade estimada (número de valores distintos) ou "unbounded"
+
+service: checkout
+target: otel
+instances: 20            # réplicas típicas, para estimar séries
+
+metrics:
+  - name: checkout.payment.duration
+    type: histogram      # counter | updowncounter | gauge | histogram
+    unit: s
+    description: Tempo para autorizar o pagamento
+    buckets: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]
+    attributes:
+      checkout.payment.method: 4
+      error.type: 6
+
+  - name: checkout.orders.created
+    type: counter
+    unit: "{order}"
+    description: Pedidos criados
+    attributes:
+      checkout.payment.method: 4
+      tenant.tier: 3
+
+  - name: checkout.payments.declined
+    type: counter
+    unit: "{payment}"
+    description: Pagamentos recusados (erro de negócio — não consome error budget)
+    attributes:
+      checkout.decline.reason: 4
+
+  - name: reports.nightly.last_success
+    type: gauge
+    unit: s
+    description: Unix time do último sucesso do relatório noturno
+    attributes:
+      job.name: 1
