@@ -56,6 +56,8 @@ Reconheça o modo pelo pedido, explícito ou não.
 
 **Plano antes do código:** mudança pequena (1–2 arquivos) vai direto. Mudança maior: mostre antes um `instrumentation-plan.md` curto e implemente na mesma resposta, a menos que o usuário tenha pedido só o plano.
 
+**Escopo da entrega — entregue o que foi pedido, ofereça o resto.** "Adiciona observabilidade" significa instrumentar o código (SDK, auto-instrumentação, métricas de negócio, logs correlacionados, erros) com o plano e a matriz de cobertura, e verificar. SLOs, regras de alerta, dashboards, runbooks e configs do Collector são entregas **separadas**: liste-as no fim como próximos passos ("posso gerar os SLOs e alertas a partir deste plano") em vez de gerar tudo de uma vez — cada artefato a mais é mais código para o usuário revisar e manter. Gere-os junto só quando o pedido os mencionar ("com alertas", "pronto para produção", "dashboard") ou quando o projeto não funcionar sem eles (ex.: sem Collector e sem backend que aceite OTLP).
+
 ### `plan`
 - **Pedidos típicos:** "o que devo monitorar?", "como instrumento esse serviço?", "planeja a observabilidade".
 - **Passos:** descobrir → `coverage.md` (inventário) → perguntas e sinais → atributos → classificação de erros → custo estimado → SLOs, alertas e dashboards propostos.

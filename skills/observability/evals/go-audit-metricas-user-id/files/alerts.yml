@@ -1,0 +1,11 @@
+groups:
+  - name: orders
+    rules:
+      - alert: OrdersErrors
+        expr: sum(rate(orders_errors_total[5m])) > 1
+        labels:
+          severity: page
+      - alert: HighCPU
+        expr: rate(process_cpu_seconds_total{job="orders"}[5m]) > 0.8
+        labels:
+          severity: page

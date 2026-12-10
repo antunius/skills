@@ -72,7 +72,7 @@ Só quando a falha é **iminente e previsível** e ainda não aparece no sintoma
 
 O silêncio é o modo de falha mais difícil de perceber.
 
-- **Telemetria parou de chegar** de um serviço que deveria estar emitindo (`absent()` ou equivalente) → ticket/page conforme criticidade.
+- **Telemetria parou de chegar** (`ALR-09`) de um serviço que deveria estar emitindo (`absent()` ou equivalente) → ticket/page conforme criticidade.
 - **Job agendado que não rodou:** `agora − último sucesso > intervalo × N` (`async-and-batch.md`).
 - **Watchdog:** um alerta **sempre disparado** de propósito, roteado para um serviço de "dead man's switch"; se ele **parar** de chegar, o pipeline de alertas está quebrado.
 
@@ -175,4 +175,4 @@ Processo de incidente e postmortem estão fora do escopo; o essencial para esta 
 
 ## 17. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `ALR-01` (page por causa, ex.: CPU > 80%), `ALR-02` (sem runbook ou sem dono), `ALR-03` (flapping), `ALR-04` (sem volume mínimo de tráfego), `ALR-05` (um incidente gerando dezenas de alertas), `ALR-06` (job que não rodou sem alerta de ausência), `ASY-03` (DLQ sem alerta).
+Detalhe em `anti-patterns.md`: `ALR-01` (page por causa, ex.: CPU > 80%), `ALR-02` (sem runbook ou sem dono), `ALR-03` (flapping), `ALR-04` (sem volume mínimo de tráfego), `ALR-05` (um incidente gerando dezenas de alertas), `ALR-06` (job que não rodou sem alerta de ausência), `ALR-07` (webhook legado do Teams), `ALR-08` (page só para chat), `ALR-09` (serviço sem alerta de ausência), `ASY-03` (DLQ sem alerta).

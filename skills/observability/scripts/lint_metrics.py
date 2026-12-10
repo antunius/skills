@@ -11,8 +11,9 @@ Dois modos:
 
   2. Varredura heurística de código:
        python lint_metrics.py --scan src/ [--target otel|prometheus]
-     Procura criação de instrumentos (Python, Go, Java/Kotlin, JS/TS, .NET) e valida nome, unidade e buckets.
-     Não conhece atributos nem cardinalidade — use o modo 1 para isso.
+     Procura criação de instrumentos OTel (Python, Go, Java/Kotlin, JS/TS, .NET) e de clientes Prometheus
+     (client_golang, prometheus_client, prom-client, simpleclient) e valida nome, unidade, buckets, Summary
+     e labels visíveis no código. Não estima cardinalidade — use o modo 1 para isso.
 
 Saída: uma linha por achado (SEVERIDADE CÓDIGO alvo: mensagem). Códigos com prefixo MET/ATR/CST são IDs de
 references/anti-patterns.md. Código de saída 1 se houver erro, 0 caso contrário (avisos não falham).
@@ -35,6 +36,7 @@ ERROR, WARNING = "ERROR", "WARNING"
 VALID_TYPES = {"counter", "updowncounter", "gauge", "histogram"}
 OTEL_NAME = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$")
 PROM_NAME = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
+PROM_NON_BASE_UNIT = re.compile(r"_(ms|millis|milliseconds|micros|microseconds|us|ns|nanoseconds|minutes|hours|kb|mb|gb|kilobytes|megabytes)(_|$)")
 UNIT_IN_NAME = re.compile(r"[._](seconds|second|secs|ms|milliseconds|millis|bytes|total|count|percent)$")
 NON_UCUM_UNITS = {
     "seconds": "s", "second": "s", "sec": "s", "secs": "s",
@@ -87,9 +89,13 @@ def check_name(name: str, mtype: str, unit: Optional[str], target: str) -> List[
         if not PROM_NAME.match(name):
             out.append(Finding(ERROR, "NAME", name, "nome inválido para Prometheus ([a-zA-Z_:][a-zA-Z0-9_:]*)"))
         if mtype == "counter" and not name.endswith("_total"):
-            out.append(Finding(WARNING, "PROM-COUNTER", name, "counter Prometheus deve terminar em _total"))
-        if unit == "s" and not name.endswith(("_seconds", "_seconds_total")) and mtype != "gauge":
-            out.append(Finding(WARNING, "PROM-UNIT", name, "métrica em segundos deve ter o sufixo _seconds"))
+            out.append(Finding(WARNING, "MET-08", name, "counter Prometheus deve terminar em _total"))
+        if PROM_NON_BASE_UNIT.search(name):
+            out.append(Finding(WARNING, "MET-09", name,
+                               "unidade fora da base no nome (ms, milliseconds, kb…); Prometheus usa unidades base: "
+                               "_seconds, _bytes"))
+        elif unit == "s" and not name.endswith(("_seconds", "_seconds_total")) and mtype != "gauge":
+            out.append(Finding(WARNING, "MET-09", name, "métrica em segundos deve ter o sufixo _seconds"))
     return out
 
 
@@ -332,6 +338,66 @@ def _call_extent(text: str, open_paren: int, max_len: int = 1500) -> int:
         pos = close_of(m.end())
 
 
+# Clientes Prometheus (o nome segue a convenção Prometheus; labels ficam visíveis no código)
+_PROM_GO = re.compile(r"\b(?:promauto|prometheus)\.New(Counter|Gauge|Histogram|Summary)(Vec)?\s*\(")
+_PROM_PY = re.compile(r"(?<![\w.])(Counter|Gauge|Histogram|Summary)\(\s*[\"']([^\"']+)[\"']")
+_PROM_JS = re.compile(r"new\s+(?:\w+\.)?(Counter|Gauge|Histogram|Summary)\s*\(\s*\{")
+_PROM_JAVA = re.compile(r"\b(Counter|Gauge|Histogram|Summary)\.build\(\s*\)")
+_QUOTED = re.compile(r"[\"'`]([^\"'`]+)[\"'`]")
+
+
+def _labels_from(snippet: str, pattern: str) -> List[str]:
+    m = re.search(pattern, snippet, re.S)
+    return _QUOTED.findall(m.group(1)) if m else []
+
+
+def check_prometheus_client(name: str, kind: str, labels: List[str]) -> List[Finding]:
+    mtype = {"Counter": "counter", "Gauge": "gauge", "Histogram": "histogram", "Summary": "summary"}[kind]
+    out = check_name(name, mtype, None, "prometheus")
+    if kind == "Summary":
+        out.append(Finding(WARNING, "MET-04", name,
+                           "Summary não agrega entre instâncias e fixa os percentis; use Histogram (em segundos)"))
+    for label in labels:
+        target = f"{name} → {label}"
+        if label.lower() in ("path", "url", "uri", "endpoint", "full_path"):
+            out.append(Finding(ERROR, "ATR-01", target,
+                               "label com path/URL: se vier de r.URL.Path/request.path, cada ID vira série; use o template da rota"))
+        elif label not in LOW_CARDINALITY_ALLOWLIST and HIGH_CARDINALITY.search(label):
+            out.append(Finding(ERROR, "MET-01", target,
+                               "label de alta cardinalidade (id, user, email, session…); tire da métrica e leve para span/log"))
+    return out
+
+
+def _scan_prometheus(text: str) -> List[tuple]:
+    """Retorna (posição, nome, tipo, labels) para métricas de clientes Prometheus."""
+    found = []
+    for m in _PROM_GO.finditer(text):
+        snippet = text[m.start(): _call_extent(text, text.index("(", m.start()))]
+        nm = re.search(r"Name:\s*\"([^\"]+)\"", snippet)
+        if nm:
+            labels = _labels_from(snippet, r"\[\]string\s*\{([^}]*)\}") if m.group(2) else []
+            found.append((m.start(), nm.group(1), m.group(1), labels))
+    if "prometheus_client" in text:
+        for m in _PROM_PY.finditer(text):
+            snippet = text[m.start(): _call_extent(text, text.index("(", m.start()))]
+            labels = _labels_from(snippet, r"labelnames\s*=\s*[\[(]([^\])]*)[\])]") or \
+                _labels_from(snippet, r"^[^,]+,[^,\[]+,\s*[\[(]([^\])]*)[\])]")
+            found.append((m.start(), m.group(2), m.group(1), labels))
+    if "prom-client" in text:
+        for m in _PROM_JS.finditer(text):
+            snippet = text[m.start(): _call_extent(text, text.index("(", m.start()))]
+            nm = re.search(r"name\s*:\s*[\"'`]([^\"'`]+)[\"'`]", snippet)
+            if nm:
+                found.append((m.start(), nm.group(1), m.group(1), _labels_from(snippet, r"labelNames\s*:\s*\[([^\]]*)\]")))
+    if "io.prometheus" in text:
+        for m in _PROM_JAVA.finditer(text):
+            snippet = text[m.start(): _call_extent(text, text.index("(", m.start()))]
+            nm = re.search(r"\.name\(\s*\"([^\"]+)\"", snippet)
+            if nm:
+                found.append((m.start(), nm.group(1), m.group(1), _labels_from(snippet, r"\.labelNames\(([^)]*)\)")))
+    return found
+
+
 def scan(root: str, target: str) -> List[Finding]:
     findings: List[Finding] = []
     base = root if os.path.isdir(root) else os.path.dirname(root)
@@ -356,6 +422,12 @@ def scan(root: str, target: str) -> List[Finding]:
                 for f in local:
                     f.location = loc
                 findings += local
+        for pos, name, kind, labels in _scan_prometheus(text):
+            loc = f"{os.path.relpath(path, base)}:{text.count(chr(10), 0, pos) + 1}"
+            local = check_prometheus_client(name, kind, labels)
+            for f in local:
+                f.location = loc
+            findings += local
     return findings
 
 

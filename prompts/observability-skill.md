@@ -610,7 +610,8 @@ Cada reference abaixo define objetivo, conteúdo obrigatório, o que fica de for
 - **LOG:** mensagem com variáveis interpoladas; log multilinha; PII ou segredo; DEBUG em produção; contar com logs; mesmo evento em várias linhas.
 - **TRC:** nome de span com alta cardinalidade; propagação quebrada (fila, async, proxy); processor síncrono em produção; 100% dos traces sem amostragem; `spanmetrics` depois da amostragem; confiar no `traceparent` da internet; mandar `traceparent` para terceiros.
 - **SLO:** SLO de CPU; meta de 100%; SLOs demais; limite de latência fora de fronteira de bucket; meta sem dados históricos.
-- **ALR:** page por causa (CPU > 80%); alerta sem runbook ou sem dono; flapping; sem volume mínimo de tráfego; um incidente gerando dezenas de alertas; job que não rodou sem alerta de ausência; webhook legado do Teams (Office 365 Connector); page enviado só para chat.
+- **MET (cliente Prometheus):** counter sem `_total`; unidade fora da base no nome (`_ms`).
+- **ALR:** page por causa (CPU > 80%); alerta sem runbook ou sem dono; flapping; sem volume mínimo de tráfego; um incidente gerando dezenas de alertas; job que não rodou sem alerta de ausência; webhook legado do Teams (Office 365 Connector); page enviado só para chat; serviço sem alerta de ausência.
 - **DSH:** mais de 20 painéis; ambientes misturados; painel sem unidade; contagem sem taxa; edição só pela interface.
 - **COL:** sem `memory_limiter` ou fora da ordem; portas 4317/4318 expostas; sem fila persistente; componente alpha em produção; tail sampling sem `loadbalancing`.
 - **CST:** métrica sem uso; histograma com 50 buckets; dev enviando para a conta de produção; sem orçamento de cardinalidade.

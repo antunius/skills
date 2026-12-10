@@ -144,7 +144,7 @@ class TestLintMetrics(unittest.TestCase):
 
     def test_prometheus_target(self):
         f = lint_metrics.check_name("orders", "counter", "1", "prometheus")
-        self.assertIn("PROM-COUNTER", self.codes(f))
+        self.assertIn("MET-08", self.codes(f))
 
     def test_scan(self):
         src = os.path.join(self.tmp, "src")
@@ -165,6 +165,52 @@ class TestLintMetrics(unittest.TestCase):
         self.assertNotIn(("checkout.ok.duration", "MET-02"), by_target)
         self.assertNotIn(("checkout.y.duration", "MET-02"), by_target)
         self.assertNotIn(("checkout.y.duration", "UNIT"), by_target)
+
+
+class TestScanPrometheusClients(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def found(self):
+        return {(f.target, f.code) for f in lint_metrics.scan(self.tmp, "otel")}
+
+    def test_go_client_golang(self):
+        write(os.path.join(self.tmp, "m.go"), '''
+var reqs = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "orders_requests",
+	Help: "x",
+}, []string{"path", "method", "user_id"})
+var lat = promauto.NewSummaryVec(prometheus.SummaryOpts{Name: "orders_latency_ms"}, []string{"route"})
+var ok = promauto.NewHistogramVec(prometheus.HistogramOpts{Name: "orders_request_duration_seconds"}, []string{"route", "code"})
+''')
+        f = self.found()
+        self.assertIn(("orders_requests → user_id", "MET-01"), f)
+        self.assertIn(("orders_requests → path", "ATR-01"), f)
+        self.assertIn(("orders_requests", "MET-08"), f)
+        self.assertIn(("orders_latency_ms", "MET-04"), f)
+        self.assertIn(("orders_latency_ms", "MET-09"), f)
+        self.assertFalse([x for x in f if x[0].startswith("orders_request_duration_seconds")])
+
+    def test_python_prometheus_client(self):
+        write(os.path.join(self.tmp, "m.py"), '''from prometheus_client import Counter, Histogram
+from collections import Counter as C
+c = Counter("checkout_orders", "Pedidos", ["payment_method", "user_email"])
+h = Histogram("checkout_latency_seconds", "Lat", labelnames=["route"])
+x = C("abc")
+''')
+        f = self.found()
+        self.assertIn(("checkout_orders → user_email", "MET-01"), f)
+        self.assertIn(("checkout_orders", "MET-08"), f)
+        self.assertFalse([x for x in f if x[0].startswith("checkout_latency_seconds")])
+
+    def test_js_prom_client(self):
+        write(os.path.join(self.tmp, "m.js"), '''const client = require('prom-client');
+const c = new client.Counter({ name: 'jobs_processed_total', help: 'x', labelNames: ['queue', 'session_id'] });
+''')
+        self.assertIn(("jobs_processed_total → session_id", "MET-01"), self.found())
 
 
 # --------------------------------------------------------------------------- Grafana falso

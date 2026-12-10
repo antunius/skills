@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: go-audit-metricas-user-id
+expected_outcome: |
+  Produz um audit que aponta, com severidade e correção: label user_id e path cru (r.URL.Path) em métricas (alta
+  cardinalidade), Summary em vez de histograma e latência em ms, contagem de 4xx como erro, counter sem _total, alerta de page
+  por CPU (causa e não sintoma), alertas sem runbook e sem volume mínimo; propõe correção com plano de migração em vez de só
+  renomear métricas; e salva o relatório em observability/audits/.
+context:
+  scaffold_script: place-files.sh

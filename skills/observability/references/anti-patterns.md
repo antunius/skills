@@ -43,7 +43,7 @@ Ajuste a severidade ao contexto quando houver motivo (ex.: `MET-03` em métrica 
 - **Por quê:** não agrega entre instâncias; não dá para escolher outro percentil depois.
 - **Correção:** histograma (explícito ou exponencial). Origem: `metrics.md`.
 
-**MET-05 · `_total` ou unidade escritos à mão com SDK OTel · baixo**
+**MET-05 · `_total` ou unidade escritos à mão com SDK OTel · baixo** (com cliente Prometheus direto, veja `MET-08`/`MET-09`)
 - **Detectar:** nomes como `orders_total`, `latency_seconds`, `payment.duration.ms` criados pelo SDK OTel.
 - **Por quê:** o exporter Prometheus acrescenta sufixos; vira `orders_total_total`; unidade no nome diverge do metadado.
 - **Correção:** `checkout.orders.created` com `unit="{order}"`. Origem: `metrics.md`.
@@ -57,6 +57,16 @@ Ajuste a severidade ao contexto quando houver motivo (ex.: `MET-03` em métrica 
 - **Detectar:** exporter com delta para Prometheus (ou cumulativa onde o backend espera delta); gráficos com degraus, zeros ou taxas absurdas.
 - **Por quê:** valores errados sem nenhum erro reportado.
 - **Correção:** `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` conforme `backends/`. Origem: `metrics.md`.
+
+**MET-08 · Counter Prometheus sem `_total` · baixo**
+- **Detectar:** counters criados com cliente Prometheus (client_golang, prometheus_client, prom-client, simpleclient) cujo nome não termina em `_total`; `lint_metrics.py --scan`.
+- **Por quê:** quebra a convenção que ferramentas e queries esperam (`rate(x_total[5m])`); o exportador OpenMetrics pode renomear sozinho e divergir de dashboards.
+- **Correção:** `orders_created` → `orders_created_total` (com plano de migração, `MET-06`). Com SDK OTel, ao contrário, nunca escreva `_total` (`MET-05`). Origem: `metrics.md`.
+
+**MET-09 · Unidade fora da base no nome (cliente Prometheus) · médio**
+- **Detectar:** nomes com `_ms`, `_milliseconds`, `_kb`, `_mb`; tempos medidos com `.Milliseconds()`/inteiros.
+- **Por quê:** Prometheus usa unidades base (segundos, bytes); misturar ms e s gera dashboards e SLOs errados, e `Milliseconds()` trunca tudo abaixo de 1 ms para 0.
+- **Correção:** `orders_request_latency_ms` → `orders_request_duration_seconds` observando `time.Since(start).Seconds()`. Origem: `metrics.md`.
 
 ## ATR — atributos
 
@@ -239,6 +249,11 @@ Ajuste a severidade ao contexto quando houver motivo (ex.: `MET-03` em métrica 
 - **Detectar:** cron/batch sem gauge de último sucesso nem heartbeat.
 - **Por quê:** a falha mais comum de jobs é não rodar — e isso não gera erro.
 - **Correção:** gauge de último sucesso + alerta `agora − último sucesso > intervalo × N`. Origem: `async-and-batch.md`.
+
+**ALR-09 · Serviço sem alerta de ausência · alto**
+- **Detectar:** nenhuma regra com `up == 0`, `absent()`/`absent_over_time()` (ou "no data"/"loss of signal" no fornecedor) para o serviço; alertas só sobre taxa/latência.
+- **Por quê:** se o serviço ou a coleta caem, as séries somem — e alertas de taxa sobre séries inexistentes **não disparam**. O pior incidente fica em silêncio.
+- **Correção:** alerta de ausência de telemetria (`absent_over_time(target_info{job="x"}[10m])` ou `up == 0`) + watchdog do pipeline. Origem: `alerting.md` (seção 5), `templates/alert-rules.yaml`.
 
 **ALR-07 · Webhook legado do Teams (Office 365 Connector) · alto**
 - **Detectar:** URLs `webhook.office.com/webhookb2/…` em contact points, Alertmanager (`msteams_configs`) ou variáveis de ambiente.

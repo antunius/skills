@@ -155,4 +155,4 @@ Um exemplar é um ponto da métrica que carrega o `trace_id` de uma medição re
 
 ## 13. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `MET-01` (alta cardinalidade), `MET-02` (buckets em ms com unidade `s`), `MET-03` (latência média), `MET-04` (Summary), `MET-05` (`_total`/unidade à mão com SDK OTel), `MET-06` (renomear sem migração), `MET-07` (temporality errada), `CST-02` (histograma com buckets demais).
+Detalhe em `anti-patterns.md`: `MET-01` (alta cardinalidade), `MET-02` (buckets em ms com unidade `s`), `MET-03` (latência média), `MET-04` (Summary), `MET-05` (`_total`/unidade à mão com SDK OTel), `MET-06` (renomear sem migração), `MET-07` (temporality errada), `MET-08` (counter Prometheus sem `_total`), `MET-09` (unidade fora da base com cliente Prometheus), `CST-02` (histograma com buckets demais).
