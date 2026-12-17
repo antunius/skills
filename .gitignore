@@ -1,5 +1,5 @@
 # Workspace de avaliação do skill-creator (saídas de execuções, benchmarks)
 skills/observability-workspace/
 
-# Prompt de especificação da skill (mantido só localmente)
-prompts/observability-skill.md
+# Prompts de especificação das skills (mantidos só localmente)
+prompts/
