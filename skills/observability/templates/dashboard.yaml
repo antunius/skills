@@ -1,0 +1,85 @@
+# Entrada do scripts/gen_dashboard.py — dashboard padrão de serviço no Grafana (Prometheus/Mimir).
+# Copie para observability/dashboards/<serviço>.dashboard.yaml e ajuste. Referência: references/dashboards.md
+#
+#   python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml
+#   → observability/dashboards/grafana/checkout-overview.json  (carregue via provisioning ou grafana_apply.py)
+#   python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --check   # CI: JSON em dia?
+#
+# Preencha a partir da coverage.md (dependências) e dos SLOs em observability/slo/.
+# Nomes de métrica e label já traduzidos para o Prometheus (http.server.request.duration →
+# http_server_request_duration_seconds; ver references/backends/prometheus-grafana.md, seção 3).
+
+service: checkout
+uid: checkout-overview          # opcional (padrão <service>-overview). Fixo: alertas referenciam em __dashboardUid__
+title: Checkout — visão geral   # opcional
+owner: team-payments
+question: O serviço está saudável? Se não, onde?
+audience: plantão
+
+datasource: {type: prometheus, uid: prometheus}
+
+selector: job="checkout"                     # labels que identificam o serviço em todas as queries
+env_label: deployment_environment_name       # vira a variável $env; nunca misture ambientes no mesmo gráfico
+environments: [production, staging]          # o primeiro é o padrão
+version_label: service_version               # opcional: variável $version (só se o label for promovido)
+
+inbound:
+  metric: http_server_request_duration_seconds   # histograma de entrada (base, sem _bucket/_count)
+  route_label: http_route
+  latency_threshold: 1                           # s — limite do SLO de latência; vira linha no gráfico
+
+slos:                                            # OpenSLO (templates/slo.yaml), relativos a este arquivo
+  - ../slo/checkout.yaml
+
+# Uma linha por dependência de saída da coverage.md; críticas primeiro.
+# kind: http | db | messaging (define a métrica semconv) — ou informe metric: <base do histograma>.
+dependencies:
+  - name: Stripe API
+    kind: http
+    critical: true
+    match: server_address="api.stripe.com"
+  - name: PostgreSQL
+    kind: db
+    critical: true
+    match: db_system_name="postgresql"
+  - name: orders (producer)
+    kind: messaging
+    critical: true
+    match: messaging_destination_name="orders",messaging_operation_type="send"
+
+# Painéis livres (mesmo formato em saturation e panels). {{selector}} vira selector + $env (+ $version).
+#   title, unit e description (o que observar) obrigatórios; viz: timeseries | stat | gauge | table
+#   expr: <PromQL>  ou  queries: [{expr: ..., legend: ...}];  thresholds: [{value: 0.8, color: red}];  width: 1–24
+# Exemplos de saturação para Kubernetes (cAdvisor) e pool de conexões (semconv) — ajuste aos seus labels.
+saturation:
+  - title: CPU por pod
+    unit: percentunit
+    description: Perto de 100% do limite = throttling; a latência sobe junto.
+    expr: >-
+      sum by (pod) (rate(container_cpu_usage_seconds_total{container="checkout",namespace="$env"}[$__rate_interval]))
+      / sum by (pod) (kube_pod_container_resource_limits{container="checkout",namespace="$env",resource="cpu"})
+    thresholds: [{value: 0.8, color: orange}, {value: 0.95, color: red}]
+  - title: Memória por pod
+    unit: bytes
+    description: Subindo sem cair entre deploys = vazamento.
+    expr: sum by (pod) (container_memory_working_set_bytes{container="checkout",namespace="$env"})
+    legend: "{{pod}}"
+  - title: Pool de conexões do banco
+    unit: short
+    description: Em uso encostando no máximo, com espera > 0 sustentada = pool pequeno ou query lenta.
+    queries:
+      - expr: sum(db_client_connection_count{ {{selector}},db_client_connection_state="used"})
+        legend: em uso
+      - expr: sum(db_client_connection_max{ {{selector}} })
+        legend: máximo
+
+# Links do topo do dashboard (traces, logs, runbooks, coverage).
+links:
+  - title: Traces com erro
+    url: /explore?left={"datasource":"tempo","queries":[{"queryType":"traceql","query":"{resource.service.name=\"checkout\" && status=error}"}]}
+  - title: Logs do serviço
+    url: /explore?left={"datasource":"loki","queries":[{"expr":"{service_name=\"checkout\"}"}]}
+  - title: Runbooks
+    url: https://git.example.com/checkout/tree/main/observability/runbooks
+
+panels: []   # painéis específicos (mesmo formato de saturation); entram numa faixa própria

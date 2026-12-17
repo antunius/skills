@@ -1,0 +1,279 @@
+"""Testes de scripts/gen_dashboard.py.
+
+Validação do YAML, PromQL e lint rodam em qualquer Python 3.9+. A geração do JSON precisa de Python >= 3.11
+e de grafana-foundation-sdk~=0.0.22; sem eles, esses testes são pulados.
+
+    python3 -m unittest discover -s skills/observability/scripts/tests -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_scripts import TEMPLATES, FakeGrafana, read, run, write  # noqa: E402
+
+import gen_dashboard  # noqa: E402
+import grafana_apply  # noqa: E402
+import obs_yaml  # noqa: E402
+
+try:
+    gen_dashboard._import_sdk()
+    HAS_SDK = True
+except gen_dashboard.ConfigError:
+    HAS_SDK = False
+
+needs_sdk = unittest.skipUnless(HAS_SDK, "requer Python >= 3.11 e grafana-foundation-sdk~=0.0.22")
+
+
+def template_config():
+    return obs_yaml.load(read(os.path.join(TEMPLATES, "dashboard.yaml")))
+
+
+def template_slos():
+    slos, warnings = gen_dashboard.load_slos([os.path.join(TEMPLATES, "slo.yaml")])
+    assert not warnings, warnings
+    return slos
+
+
+def all_exprs(dash):
+    for p in dash["panels"]:
+        for t in p.get("targets") or []:
+            yield p["title"], t["expr"]
+
+
+class TestConfig(unittest.TestCase):
+    def test_template_is_valid(self):
+        self.assertEqual(gen_dashboard.validate(template_config()), [])
+
+    def test_missing_fields(self):
+        errors = gen_dashboard.validate({"service": "x"})
+        for key in ("selector", "env_label", "environments", "inbound"):
+            self.assertTrue(any(key in e for e in errors), (key, errors))
+
+    def test_inbound_metric_must_be_base(self):
+        cfg = dict(template_config(), inbound={"metric": "http_server_request_duration_seconds_bucket"})
+        self.assertTrue(any("base do histograma" in e for e in gen_dashboard.validate(cfg)))
+
+    def test_bad_dependency_kind(self):
+        cfg = dict(template_config(), dependencies=[{"name": "Redis", "kind": "cache"}])
+        self.assertTrue(any("Redis" in e and "kind" in e for e in gen_dashboard.validate(cfg)))
+        cfg["dependencies"][0]["metric"] = "redis_client_duration_seconds"
+        self.assertEqual(gen_dashboard.validate(cfg), [])
+
+    def test_panel_requires_unit_and_description(self):
+        cfg = dict(template_config(), panels=[{"title": "Fila", "expr": "x", "viz": "pie"}])
+        errors = " ".join(gen_dashboard.validate(cfg))
+        self.assertIn("DSH-03", errors)
+        self.assertIn("o que observar", errors)
+        self.assertIn("viz", errors)
+
+
+class TestQueries(unittest.TestCase):
+    def setUp(self):
+        self.cfg = template_config()
+
+    def test_selector_has_env_and_version(self):
+        self.assertEqual(gen_dashboard.selector(self.cfg),
+                         'job="checkout",deployment_environment_name="$env",service_version=~"$version"')
+        cfg = dict(self.cfg)
+        cfg.pop("version_label")
+        self.assertNotIn("$version", gen_dashboard.selector(cfg))
+
+    def test_red_and_dependency_queries(self):
+        red = gen_dashboard.red_queries(self.cfg)
+        exprs = [red["requests"], red["errors"], red["heatmap"], red["slowest"], *red["latency"].values()]
+        dep = gen_dashboard.dependency_queries(self.cfg, self.cfg["dependencies"][1])
+        self.assertIn("db_client_operation_duration_seconds_count", dep["errors"])
+        self.assertIn('db_system_name="postgresql"', dep["errors"])
+        for e in exprs + list(dep.values()):
+            self.assertIn('deployment_environment_name="$env"', e)
+            self.assertEqual(gen_dashboard.lint_expr(e), [], e)
+
+    def test_slo_queries(self):
+        slo = template_slos()[0]
+        q = gen_dashboard.slo_queries(slo)
+        self.assertNotIn("{{.window}}", "".join(q.values()))
+        self.assertIn("[28d]", q["sli"])
+        self.assertIn("[1h]", q["burn_1h"])
+        self.assertIn("[6h]", q["burn_6h"])
+        self.assertTrue(q["burn_1h"].endswith("/ 0.005"), q["burn_1h"])
+
+    def test_lint(self):
+        self.assertTrue(gen_dashboard.lint_expr("sum(http_server_request_duration_seconds_count)"))
+        self.assertTrue(gen_dashboard.lint_expr("sum(orders_created_total)"))
+        avg = ("sum(rate(http_server_request_duration_seconds_sum[5m])) / "
+               "sum(rate(http_server_request_duration_seconds_count[5m]))")
+        self.assertTrue(any("MET-03" in p for p in gen_dashboard.lint_expr(avg)))
+        # UpDownCounter semconv terminado em _count é valor instantâneo: não é DSH-04
+        self.assertEqual(gen_dashboard.lint_expr('sum(db_client_connection_count{state="used"})'), [])
+
+    def test_unsupported_slo_is_warning(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "slo.yaml")
+            write(path, "apiVersion: openslo/v1\nkind: SLO\nmetadata: {name: x}\n"
+                        "spec:\n  indicator:\n    spec:\n      thresholdMetric: {}\n")
+            slos, warnings = gen_dashboard.load_slos([path])
+            self.assertEqual(slos, [])
+            self.assertTrue(any("ratioMetric" in w for w in warnings))
+        finally:
+            shutil.rmtree(tmp)
+
+
+@needs_sdk
+class TestBuild(unittest.TestCase):
+    def setUp(self):
+        self.result = gen_dashboard.build(template_config(), template_slos())
+        self.dash = self.result.dashboard
+
+    def test_identity(self):
+        self.assertEqual(self.dash["uid"], "checkout-overview")
+        self.assertIn("managed-by-code", self.dash["tags"])
+        self.assertIn("Dono: team-payments", self.dash["description"])
+        self.assertEqual(self.dash["graphTooltip"], 1)
+        self.assertEqual([v["name"] for v in self.dash["templating"]["list"]], ["env", "version"])
+        self.assertEqual(self.dash["templating"]["list"][0]["current"]["value"], "production")
+
+    def test_sections_and_types(self):
+        rows = [p["title"] for p in self.dash["panels"] if p["type"] == "row"]
+        self.assertEqual(rows, ["SLOs", "Entrada (RED)", "Dependências de saída", "Saturação"])
+        types = {p["type"] for p in self.dash["panels"]}
+        self.assertTrue({"stat", "gauge", "timeseries", "heatmap", "table"} <= types, types)
+        # nada de painéis legados (Angular)
+        self.assertFalse(types & {"graph", "singlestat"})
+
+    def test_every_panel_has_unit_description_and_unique_id(self):
+        ids = [p["id"] for p in self.dash["panels"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        for p in self.dash["panels"]:
+            if p["type"] == "row":
+                continue
+            self.assertTrue(p["fieldConfig"]["defaults"].get("unit"), p["title"])
+            self.assertTrue(p.get("description"), p["title"])
+
+    def test_queries_follow_rules(self):
+        for title, expr in all_exprs(self.dash):
+            self.assertEqual(gen_dashboard.lint_expr(expr), [], (title, expr))
+            if "budget" not in title and "burn" not in title and "(28d)" not in title:
+                self.assertIn("$env", expr, title)
+
+    def test_no_overlap(self):
+        boxes = [(p["gridPos"], p["title"]) for p in self.dash["panels"]]
+        for i, (a, ta) in enumerate(boxes):
+            self.assertLessEqual(a["x"] + a["w"], 24, ta)
+            for b, tb in boxes[i + 1:]:
+                overlap = (a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
+                           and a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"])
+                self.assertFalse(overlap, (ta, tb))
+
+    def test_critical_dependencies_first(self):
+        cfg = template_config()
+        cfg["dependencies"].insert(0, {"name": "OpenAI", "kind": "http", "match": 'server_address="api.openai.com"'})
+        dash = gen_dashboard.build(cfg, template_slos()).dashboard
+        titles = [p["title"] for p in dash["panels"] if "taxa de erro" in p["title"]]
+        self.assertTrue(titles[-1].startswith("OpenAI"), titles)
+
+    def test_annotation_and_links_visible(self):
+        ann = self.dash["annotations"]["list"][0]
+        self.assertEqual(ann["target"]["tags"], ["deploy", "checkout"])
+        self.assertNotIn("placement", ann)
+        self.assertTrue(self.dash["links"])
+        self.assertTrue(all("placement" not in link for link in self.dash["links"]))
+
+    def test_heatmap_and_burn_rate(self):
+        by_title = {p["title"]: p for p in self.dash["panels"]}
+        hm = by_title["Distribuição de latência"]
+        self.assertFalse(hm["options"]["calculate"])
+        self.assertEqual(hm["targets"][0]["format"], "heatmap")
+        burn = by_title["Checkout — disponibilidade — burn rate"]
+        steps = [s["value"] for s in burn["fieldConfig"]["defaults"]["thresholds"]["steps"]]
+        self.assertEqual(steps, [None, 6.0, 14.4])
+        self.assertEqual(burn["fieldConfig"]["defaults"]["custom"]["thresholdsStyle"]["mode"], "line")
+
+    def test_panel_budget_warning(self):
+        cfg = template_config()
+        cfg["dependencies"] = [{"name": f"svc{i}", "kind": "http"} for i in range(5)]
+        result = gen_dashboard.build(cfg, template_slos())
+        self.assertTrue(any("DSH-01" in w for w in result.warnings), result.warnings)
+        self.assertFalse(any("DSH-01" in w for w in self.result.warnings), self.result.warnings)
+
+    def test_deterministic(self):
+        again = gen_dashboard.build(template_config(), template_slos()).dashboard
+        self.assertEqual(gen_dashboard.render(self.dash), gen_dashboard.render(again))
+
+
+@needs_sdk
+class TestCli(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.obs = os.path.join(self.tmp, "observability")
+        os.makedirs(os.path.join(self.obs, "dashboards"))
+        os.makedirs(os.path.join(self.obs, "slo"))
+        self.cfg = os.path.join(self.obs, "dashboards", "checkout.dashboard.yaml")
+        shutil.copy(os.path.join(TEMPLATES, "dashboard.yaml"), self.cfg)
+        shutil.copy(os.path.join(TEMPLATES, "slo.yaml"), os.path.join(self.obs, "slo", "checkout.yaml"))
+        self.out = os.path.join(self.obs, "dashboards", "grafana", "checkout-overview.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_create_unchanged_check(self):
+        code, out, err = run(gen_dashboard.main, [self.cfg])
+        self.assertEqual(code, 0, err)
+        self.assertIn("CREATE", out)
+        self.assertEqual(json.loads(read(self.out))["uid"], "checkout-overview")
+        code, out, _ = run(gen_dashboard.main, [self.cfg])
+        self.assertIn("UNCHANGED", out)
+        self.assertEqual(run(gen_dashboard.main, [self.cfg, "--check"])[0], 0)
+
+    def test_check_detects_drift(self):
+        run(gen_dashboard.main, [self.cfg])
+        write(self.cfg, read(self.cfg).replace("latency_threshold: 1", "latency_threshold: 0.5"))
+        code, _, err = run(gen_dashboard.main, [self.cfg, "--check"])
+        self.assertEqual(code, 1)
+        self.assertIn("desatualizado", err)
+
+    def test_invalid_config_exit_2(self):
+        write(self.cfg, "service: checkout\n")
+        code, _, err = run(gen_dashboard.main, [self.cfg])
+        self.assertEqual(code, 2)
+        self.assertIn("selector", err)
+
+    def test_missing_slo_file_exit_2(self):
+        os.remove(os.path.join(self.obs, "slo", "checkout.yaml"))
+        code, _, err = run(gen_dashboard.main, [self.cfg])
+        self.assertEqual(code, 2)
+        self.assertIn("SLO não encontrado", err)
+
+    def test_grafana_apply_accepts_output(self):
+        run(gen_dashboard.main, [self.cfg])
+        shutil.copy(os.path.join(TEMPLATES, "grafana-dashboard-provider.yaml"),
+                    os.path.join(self.obs, "dashboards", "grafana", "provider.yaml"))
+        fake = FakeGrafana()
+        saved = os.environ.get("GRAFANA_TOKEN")
+        os.environ["GRAFANA_TOKEN"] = "tok"
+        try:
+            args = ["--url", fake.url, "--path", self.obs, "--only", "dashboards"]
+            code, out, err = run(grafana_apply.main, args)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("checkout-overview", out)
+            self.assertEqual(fake.writes, [])
+            code, out, err = run(grafana_apply.main, args + ["--apply"])
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("checkout-overview", fake.dashboards)
+        finally:
+            fake.stop()
+            if saved is None:
+                os.environ.pop("GRAFANA_TOKEN", None)
+            else:
+                os.environ["GRAFANA_TOKEN"] = saved
+
+
+if __name__ == "__main__":
+    unittest.main()
