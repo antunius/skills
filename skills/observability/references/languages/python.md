@@ -241,6 +241,8 @@ def test_orders_counter():
 
 ## 13. Verificar localmente
 
+Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+
 ```bash
 OTEL_TRACES_EXPORTER=console OTEL_METRICS_EXPORTER=console OTEL_LOGS_EXPORTER=console \
   opentelemetry-instrument python -m app

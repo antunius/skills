@@ -154,4 +154,6 @@ Testes de unidade com `InMemorySpanExporter` (de `@opentelemetry/sdk-trace-base`
 
 ## 13. Verificar localmente
 
+Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+
 Rode o app apontando o exporter para o Collector local (receiver OTLP/HTTP com CORS liberado para `http://localhost:*`), clique na jornada e confira no Grafana o trace atravessando do navegador ao backend.

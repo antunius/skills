@@ -73,6 +73,28 @@ ordersCreated.add(1, Attributes.of(AttributeKey.stringKey("checkout.payment.meth
 
 Kotlin: mesma API (`meter.counterBuilder(...).build()`).
 
+**Com Micrometer** (Spring Boot/Actuator, Quarkus, Micronaut): nomes em minúsculas com ponto e **sem sufixo** — o registry Prometheus acrescenta `_total`, `_seconds`, `_count`, `_sum`, `_max`. Crie cada métrica **uma vez** (campo ou bean), com todas as chaves de tag:
+
+```java
+private final Counter ordersPix;
+private final Timer paymentDuration;
+
+CheckoutService(MeterRegistry registry) {
+    ordersPix = Counter.builder("checkout.orders.created")
+        .description("Pedidos criados").baseUnit("orders")
+        .tag("checkout.payment.method", "pix")
+        .register(registry);
+    paymentDuration = Timer.builder("checkout.payment.duration")
+        .publishPercentileHistogram()                         // sem isso: só count/sum/max (MET-10)
+        .serviceLevelObjectives(Duration.ofMillis(300))       // bucket no limite do SLO
+        .register(registry);
+}
+```
+
+- Tag com valor dinâmico: `registry.counter("checkout.orders.created", "checkout.payment.method", method)` — mas **as mesmas chaves em todo lugar** (`MET-11`).
+- `@Timed`/`@Counted` só funcionam com `TimedAspect`/`CountedAspect` registrados como bean (Spring Boot 3.2+ registra com `management.observations.annotations.enabled=true`); use `@Timed(value = "…", histogram = true)`.
+- Histograma por propriedade, sem mexer no código: `management.metrics.distribution.percentiles-histogram.checkout.payment.duration=true` (vale por prefixo) e `management.metrics.distribution.slo.checkout.payment.duration=300ms`.
+
 **Views e temporality** com agent: propriedades `otel.instrumentation.*`, `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`; buckets das métricas HTTP do agent já seguem a semconv. Views customizadas: extensão do agent ou SDK manual (confira a documentação de "extensions").
 
 ## 6. Traces
@@ -160,6 +182,30 @@ void authorizeCreatesSpan() {
 
 Injete `Tracer`/`Meter` (em vez de `GlobalOpenTelemetry` estático) nas classes que quer testar.
 
+**Micrometer** — `SimpleMeterRegistry` (sem Spring) ou `@AutoConfigureObservability` + `MeterRegistry` injetado (com `@SpringBootTest`):
+
+```java
+@Test
+void createOrderCountsByMethod() {
+    var registry = new SimpleMeterRegistry();
+    var service = new CheckoutService(registry);
+    service.createOrder(pixOrder);
+    assertThat(registry.get("checkout.orders.created")
+        .tag("checkout.payment.method", "pix").counter().count()).isEqualTo(1.0);
+    assertThat(registry.get("checkout.payment.duration").timer().count()).isEqualTo(1);
+}
+
+@Test
+void failedPaymentIsRecordedWithError() {                     // teste também o caminho de erro
+    var registry = new SimpleMeterRegistry();
+    assertThrows(PaymentException.class, () -> new CheckoutService(registry).createOrder(declinedOrder));
+    assertThat(registry.get("checkout.payment.duration").tag("error.type", "PaymentException")
+        .timer().count()).isEqualTo(1);
+}
+```
+
+`registry.get(...)` lança `MeterNotFoundException` dizendo o que não bateu (nome ou tag). Em `@SpringBootTest` o `MeterRegistry` em memória funciona, mas a **exportação** fica desligada (sem `/actuator/prometheus`); para testar o endpoint, use `@AutoConfigureObservability` (confira o nome da anotação na sua versão do Spring Boot).
+
 ## 12. Armadilhas
 
 - Dois agents na mesma JVM, ou agent + Micrometer Tracing exportando os mesmos spans.
@@ -167,6 +213,7 @@ Injete `Tracer`/`Meter` (em vez de `GlobalOpenTelemetry` estático) nas classes 
 - Imagem nativa (GraalVM): agent não funciona → starter.
 - `http.route` ausente em rotas registradas por filtros/servlets próprios.
 - Atualizações de major do agent (2.x → 3.x) mudam nomes de propriedades e padrões — leia as notas de migração.
+- **Micrometer:** `Timer` sem `publishPercentileHistogram` (só count/sum/max, `MET-10`); mesma métrica com chaves de tag diferentes (`MET-11` — o registry Prometheus descarta o registro que chega depois e loga um aviso); `@Timed` sem `TimedAspect` (não mede nada, sem erro); métrica criada dentro do método (só aparece após a 1ª chamada e recria o builder a cada chamada); `MeterFilter.deny()`/`management.metrics.enable.<prefixo>=false` escondendo a métrica; actuator sem `prometheus` em `management.endpoints.web.exposure.include`.
 
 ## 13. Verificar localmente
 
@@ -177,3 +224,39 @@ OTEL_TRACES_EXPORTER=logging OTEL_METRICS_EXPORTER=logging OTEL_LOGS_EXPORTER=lo
 ```
 
 (O nome do exporter de console no agent pode ser `logging` ou `console` conforme a versão — confira.)
+
+### Verificar uma métrica (Micrometer + Actuator)
+
+Os seis passos do checklist de `metrics.md` §12, com os comandos do Spring. Pré-requisito: `management.endpoints.web.exposure.include=health,metrics,prometheus` (e `micrometer-registry-prometheus` no classpath para o passo 2).
+
+```bash
+# 1. Existe? (lista de nomes e detalhe com tags vistas)
+curl -s localhost:8080/actuator/metrics | jq -r '.names[]' | grep checkout
+curl -s localhost:8080/actuator/metrics/checkout.orders.created | jq
+#   measurements: COUNT/TOTAL_TIME/MAX · availableTags: chaves e valores vistos até agora
+curl -s 'localhost:8080/actuator/metrics/checkout.orders.created?tag=checkout.payment.method:pix' | jq
+
+# 2–4. Formato que o Prometheus vai coletar: nome final, TYPE, buckets e labels
+curl -s localhost:8080/actuator/prometheus | grep -E '^(# TYPE )?checkout_'
+#   # TYPE checkout_orders_created_total counter
+#   checkout_orders_created_total{application="checkout",checkout_payment_method="pix"} 3.0
+#   checkout_payment_duration_seconds_bucket{le="0.3",…}   ← sem _bucket = MET-10
+
+# 5. O valor anda? exercite e compare
+before=$(curl -s localhost:8080/actuator/prometheus | grep '^checkout_orders_created_total{' | awk '{s+=$2} END {print s}')
+curl -s -X POST localhost:8080/orders -d @pedido-pix.json -H 'content-type: application/json' >/dev/null
+after=$(curl -s localhost:8080/actuator/prometheus | grep '^checkout_orders_created_total{' | awk '{s+=$2} END {print s}')
+echo "antes=$before depois=$after"
+```
+
+```promql
+# 6. Chega no backend e dentro do orçamento?
+up{job="checkout"}
+sum by (checkout_payment_method) (rate(checkout_orders_created_total[5m]))
+histogram_quantile(0.99, sum by (le) (rate(checkout_payment_duration_seconds_bucket[5m])))
+count({__name__=~"checkout_.*"})
+```
+
+Se a métrica não aparece no passo 1: aspecto do `@Timed` ausente, código ainda não executado (métrica criada sob demanda), `MeterFilter` negando, ou classe instanciada fora do Spring com outro `MeterRegistry`. Aparece no passo 1 mas some no 2: tags inconsistentes (`MET-11` — procure "same set of tag keys" no log) ou filtro só no registry Prometheus. Rode também `python scripts/lint_metrics.py --scan src/` — reconhece Micrometer e lê `application*.yml|properties` para o histograma.
+
+Com **OTLP** (`micrometer-registry-otlp`) em vez de Prometheus: verifique no Collector (exporter `debug`) ou na stack local, não no `/actuator/prometheus`.

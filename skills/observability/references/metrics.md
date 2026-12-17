@@ -14,7 +14,7 @@ Leia nos modos `plan`, `instrument` e `audit` sempre que for criar, nomear ou re
 9. Exemplars
 10. Push vs pull
 11. Projeto com métricas existentes
-12. Testar métricas
+12. Testar e verificar métricas
 13. Anti-patterns
 
 ## 1. Tipos de instrumento
@@ -147,12 +147,24 @@ Um exemplar é um ponto da métrica que carrega o `trace_id` de uma medição re
 - Nunca renomeie sem **plano de migração**: emita as duas por um período, migre dashboards e alertas, remova a antiga.
 - Métricas novas seguem a semconv só se o projeto já usa o SDK OTel; senão, siga a convenção do cliente em uso.
 
-## 12. Testar métricas
+## 12. Testar e verificar métricas
 
-- Teste unitário com leitor/exporter em memória: execute a operação, colete, verifique nome, unidade, atributos e valor (código em `languages/`).
-- Rode `scripts/lint_metrics.py` sobre as definições novas: pega nome fora da convenção, unidade, buckets incoerentes, labels de alta cardinalidade e estouro de orçamento.
-- Verificação local: exporter de console ou stack local, e mostre a métrica aparecendo.
+"Criei a métrica — como sei que está saindo certo?" Siga os seis passos em ordem; cada um pega um tipo de falha que o anterior não vê. Os comandos de cada stack estão em `languages/<linguagem>.md`, seção "Verificar localmente".
+
+| # | Pergunta | Como verificar | Falha típica |
+|---|---|---|---|
+| 1 | **Existe?** | exporter de console, endpoint `/metrics` (ou `/actuator/prometheus`), ou a stack local | instrumento criado mas SDK/registry não configurado; métrica criada só dentro do handler (aparece só depois da 1ª chamada) |
+| 2 | **Nome, tipo e unidade certos?** | linha `# TYPE` e o nome final exportado (`checkout_orders_created_total`, `..._seconds_bucket`) | `_total_total` (`MET-05`); counter virou gauge; unidade em ms (`MET-09`) |
+| 3 | **Distribuição completa?** | histograma com séries `_bucket{le=…}` e uma fronteira no limite do SLO | só `_count`/`_sum`/`_max` (`MET-10`); buckets em ms com unidade `s` (`MET-02`) |
+| 4 | **Tags e valores esperados?** | rótulos de cada série; valores dentro da lista do catálogo (`attributes.yaml`) | ID, path ou e-mail em label (`MET-01`, `ATR-01`); chaves diferentes no mesmo nome (`MET-11`) |
+| 5 | **O valor anda ao exercitar?** | chame o endpoint/job e veja o valor mudar (counter sobe 1, histograma ganha 1 em `_count`) | incremento no caminho errado (só no sucesso, nunca no erro); `error.type` ausente quando falha |
+| 6 | **Chega no backend, dentro do orçamento?** | `up{job=…}` e `rate(<métrica>[5m])` no Prometheus/Grafana; contagem de séries | alvo fora do scrape; temporality errada (`MET-07`); séries acima do orçamento (`cost-and-cardinality.md`) |
+
+Automatize o que der:
+- **Teste unitário** com leitor/registry em memória: execute a operação, colete e verifique nome, unidade, atributos e valor — inclusive no caminho de erro (código em `languages/`).
+- **`scripts/lint_metrics.py`** sobre as definições (`observability/metrics.yaml`) e `--scan src/` sobre o código: pega nome fora da convenção, unidade, buckets incoerentes, Timer sem histograma, labels de alta cardinalidade, tags inconsistentes e estouro de orçamento.
+- Na resposta, mostre a saída real dos passos que rodou (a linha da métrica no `/metrics`, a query) e diga quais **não** rodou.
 
 ## 13. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `MET-01` (alta cardinalidade), `MET-02` (buckets em ms com unidade `s`), `MET-03` (latência média), `MET-04` (Summary), `MET-05` (`_total`/unidade à mão com SDK OTel), `MET-06` (renomear sem migração), `MET-07` (temporality errada), `MET-08` (counter Prometheus sem `_total`), `MET-09` (unidade fora da base com cliente Prometheus), `CST-02` (histograma com buckets demais).
+Detalhe em `anti-patterns.md`: `MET-01` (alta cardinalidade), `MET-02` (buckets em ms com unidade `s`), `MET-03` (latência média), `MET-04` (Summary), `MET-05` (`_total`/unidade à mão com SDK OTel), `MET-06` (renomear sem migração), `MET-07` (temporality errada), `MET-08` (counter Prometheus sem `_total`), `MET-09` (unidade fora da base com cliente Prometheus), `MET-10` (Timer do Micrometer sem histograma), `MET-11` (mesma métrica com tags diferentes), `CST-02` (histograma com buckets demais).

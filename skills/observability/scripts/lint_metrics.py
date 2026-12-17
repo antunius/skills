@@ -12,8 +12,12 @@ Dois modos:
   2. Varredura heurística de código:
        python lint_metrics.py --scan src/ [--target otel|prometheus]
      Procura criação de instrumentos OTel (Python, Go, Java/Kotlin, JS/TS, .NET) e de clientes Prometheus
-     (client_golang, prometheus_client, prom-client, simpleclient) e valida nome, unidade, buckets, Summary
-     e labels visíveis no código. Não estima cardinalidade — use o modo 1 para isso.
+     (client_golang, prometheus_client, prom-client, simpleclient) e Micrometer (Counter/Timer/
+     DistributionSummary/Gauge.builder, registry.counter/timer/summary/gauge, @Timed, @Counted) e valida
+     nome, unidade, buckets, Summary e labels visíveis no código. No Micrometer também acusa Timer sem
+     histograma (MET-10; considera management.metrics.distribution.percentiles-histogram.* em
+     application*.yml|properties) e a mesma métrica com conjuntos de tags diferentes (MET-11).
+     Não estima cardinalidade — use o modo 1 para isso.
 
 Saída: uma linha por achado (SEVERIDADE CÓDIGO alvo: mensagem). Códigos com prefixo MET/ATR/CST são IDs de
 references/anti-patterns.md. Código de saída 1 se houver erro, 0 caso contrário (avisos não falham).
@@ -398,15 +402,239 @@ def _scan_prometheus(text: str) -> List[tuple]:
     return found
 
 
+# Micrometer (Spring Boot, Quarkus, Micronaut). Nomes em minúsculas com ponto; o registry Prometheus
+# converte "." → "_" e acrescenta _total / _seconds sozinho.
+_MM_BUILDER = re.compile(r"\b(Counter|Timer|DistributionSummary|Gauge|LongTaskTimer|FunctionCounter|FunctionTimer)"
+                         r"\.builder\(\s*\"([^\"]+)\"")
+_MM_REGISTRY = re.compile(r"\b\w+\.(counter|timer|summary|gauge|more\(\)\.longTaskTimer)\(\s*\"([^\"]+)\"")
+_MM_ANNOTATION = re.compile(r"@(Timed|Counted)\(\s*(?:value\s*=\s*)?\"([^\"]+)\"")
+_MM_KIND = {"counter": "Counter", "timer": "Timer", "summary": "DistributionSummary", "gauge": "Gauge",
+            "more().longTaskTimer": "LongTaskTimer", "Timed": "Timer", "Counted": "Counter"}
+_MM_DISTRIBUTION = {"Timer", "DistributionSummary"}
+_MM_HISTOGRAM_INLINE = re.compile(r"publishPercentileHistogram\(\s*(?:true)?\s*\)|histogram\s*=\s*true|"
+                                  r"serviceLevelObjectives\(|\.sla\(")
+_MM_CLIENT_PERCENTILES = re.compile(r"publishPercentiles\(|percentiles\s*=\s*\{")
+_MM_NAME = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$")
+_MM_SUFFIX = re.compile(r"[._](total|count|seconds|second|secs|ms|millis|milliseconds|bytes|sum|max|bucket)$")
+_STRING_LIT = re.compile(r"^\s*\"([^\"]*)\"\s*$")
+_SPRING_CONFIG = re.compile(r"^application.*\.(ya?ml|properties)$")
+
+
+def _split_args(s: str) -> List[str]:
+    """Divide uma lista de argumentos nas vírgulas de nível 0 (respeita strings e parênteses)."""
+    args, depth, quote, cur, i = [], 0, None, [], 0
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < len(s):
+                cur.append(s[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            cur.append(ch)
+        elif ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if "".join(cur).strip():
+        args.append("".join(cur))
+    return args
+
+
+def _call_args(text: str, open_paren: int) -> List[str]:
+    end = _call_extent(text, open_paren)
+    # só a primeira chamada, sem o encadeamento
+    depth, i = 0, open_paren
+    while i < end:
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+    return _split_args(text[open_paren + 1:i])
+
+
+def _pair_keys(args: List[str]) -> Optional[List[str]]:
+    """Chaves de uma lista alternada chave, valor. None se alguma chave não for literal."""
+    keys = []
+    for k in args[0::2]:
+        m = _STRING_LIT.match(k)
+        if not m:
+            return None
+        keys.append(m.group(1))
+    return keys
+
+
+def _mm_tag_keys(snippet: str, extra_args: Optional[List[str]]) -> tuple:
+    """(chaves, completo). 'completo' = todas as tags foram lidas como literais."""
+    keys: List[str] = []
+    complete = True
+
+    def from_args(args: List[str]) -> None:
+        nonlocal complete
+        if not args:
+            return
+        first = args[0].strip()
+        if first.startswith(("Tags.of(", "Tags.empty(")) or first.startswith("listOf(Tag"):
+            for m in re.finditer(r"Tags\.of\(", first):
+                inner = _call_args(first, m.end() - 1)
+                ks = _pair_keys(inner)
+                if ks is None:
+                    complete = False
+                else:
+                    keys.extend(ks)
+            return
+        ks = _pair_keys(args)
+        if ks is None:
+            complete = False
+        else:
+            keys.extend(ks)
+
+    if extra_args is not None:
+        from_args(extra_args)
+    for m in re.finditer(r"\.tag\(\s*\"([^\"]+)\"", snippet):
+        keys.append(m.group(1))
+    for m in re.finditer(r"Tag\.of\(\s*\"([^\"]+)\"", snippet):
+        keys.append(m.group(1))
+    for m in re.finditer(r"\.tags\(", snippet):
+        from_args(_call_args(snippet, m.end() - 1))
+    for m in re.finditer(r"extraTags\s*=\s*\{([^}]*)\}", snippet):
+        ks = _pair_keys(_split_args(m.group(1)))
+        if ks is None:
+            complete = False
+        else:
+            keys.extend(ks)
+    if re.search(r"\.tag\(\s*[^\"\s]", snippet):
+        complete = False
+    return sorted(set(keys)), complete
+
+
+def _spring_histogram_config(root: str) -> List[str]:
+    """Prefixos com management.metrics.distribution.percentiles-histogram.<prefixo>=true
+    em application*.yml|properties. 'all' cobre tudo."""
+    prefixes: List[str] = []
+    start = root if os.path.isdir(root) else os.path.dirname(root)
+    for dirpath, dirnames, filenames in os.walk(start):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for f in filenames:
+            if not _SPRING_CONFIG.match(f):
+                continue
+            try:
+                with open(os.path.join(dirpath, f), encoding="utf-8", errors="replace") as fh:
+                    lines = fh.read().splitlines()
+            except OSError:
+                continue
+            for m in re.finditer(r"percentiles-histogram\.([\w.\-\[\]]+)\s*[=:]\s*true", "\n".join(lines)):
+                prefixes.append(m.group(1).strip("[]"))
+            for i, line in enumerate(lines):  # YAML aninhado
+                if re.match(r"^\s*percentiles-histogram:\s*$", line):
+                    indent = len(line) - len(line.lstrip())
+                    for nxt in lines[i + 1:]:
+                        if not nxt.strip() or nxt.lstrip().startswith("#"):
+                            continue
+                        if len(nxt) - len(nxt.lstrip()) <= indent:
+                            break
+                        km = re.match(r"^\s*[\"'\[]*([\w.\-]+)[\"'\]]*\s*:\s*true\b", nxt)
+                        if km:
+                            prefixes.append(km.group(1))
+    return prefixes
+
+
+def _histogram_configured(name: str, prefixes: List[str]) -> bool:
+    return any(p == "all" or name == p or name.startswith(p + ".") for p in prefixes)
+
+
+def check_micrometer(name: str, kind: str, tag_keys: List[str], has_histogram: bool,
+                     client_percentiles: bool) -> List[Finding]:
+    out: List[Finding] = []
+    if not _MM_NAME.match(name):
+        out.append(Finding(ERROR, "NAME", name,
+                           "Micrometer usa minúsculas separadas por ponto (checkout.orders.created); "
+                           "o registry converte para o formato de cada backend"))
+    elif "." not in name:
+        out.append(Finding(WARNING, "NAME", name,
+                           "sem namespace de domínio; use domínio.substantivo (ex.: checkout.orders.created)"))
+    if _MM_SUFFIX.search(name):
+        out.append(Finding(ERROR, "MET-05", name,
+                           "sufixo de unidade/tipo no nome; o registry Prometheus acrescenta _total, _seconds, "
+                           "_count, _sum, _max (evita checkout_orders_total_total)"))
+    if kind in _MM_DISTRIBUTION and not has_histogram:
+        out.append(Finding(WARNING, "MET-10", name,
+                           f"{kind} sem histograma: por padrão o Micrometer só exporta count, sum e max — sem "
+                           "_bucket não há p95/p99 nem SLO de latência. Use .publishPercentileHistogram(), "
+                           "@Timed(histogram = true) ou management.metrics.distribution.percentiles-histogram."
+                           f"{name}=true, e .serviceLevelObjectives(<limite do SLO>)"))
+    if client_percentiles:
+        out.append(Finding(WARNING, "MET-04", name,
+                           "percentis calculados na aplicação (publishPercentiles/percentiles) não agregam "
+                           "entre instâncias; prefira o histograma"))
+    for key in tag_keys:
+        target = f"{name} → {key}"
+        if key.lower() in ("path", "url", "uri", "endpoint", "full_path"):
+            out.append(Finding(ERROR, "ATR-01", target,
+                               "tag com path/URL: se vier de request.getRequestURI(), cada ID vira série; "
+                               "use o template da rota"))
+        elif key not in LOW_CARDINALITY_ALLOWLIST and HIGH_CARDINALITY.search(key):
+            out.append(Finding(ERROR, "MET-01", target,
+                               "tag de alta cardinalidade (id, user, email, session…); tire da métrica e leve "
+                               "para span/log"))
+    return out
+
+
+def _scan_micrometer(text: str) -> List[tuple]:
+    """Retorna (posição, nome, tipo, chaves de tag, completo, tem_histograma, percentis_no_cliente)."""
+    if "io.micrometer" not in text:
+        return []
+    found = []
+    for regex, registry in ((_MM_BUILDER, False), (_MM_REGISTRY, True), (_MM_ANNOTATION, False)):
+        for m in regex.finditer(text):
+            kind = m.group(1) if regex is _MM_BUILDER else _MM_KIND[m.group(1)]
+            open_paren = text.rindex("(", m.start(), m.start(2))  # o '(' logo antes do nome
+            snippet = text[m.start(): _call_extent(text, open_paren)]
+            args = _call_args(text, open_paren)
+            if registry and kind == "Gauge":
+                # gauge(nome, [tags,] objeto, função): só Tags.of(...) explícito conta como tag
+                tag_arg = args[1:2] if args[1:2] and args[1].strip().startswith("Tags.") else None
+                keys, _ = _mm_tag_keys("", tag_arg)
+                complete = False
+            else:
+                keys, complete = _mm_tag_keys(snippet, args[1:] if registry else None)
+            found.append((m.start(), m.group(2), kind, keys, complete,
+                          bool(_MM_HISTOGRAM_INLINE.search(snippet)), bool(_MM_CLIENT_PERCENTILES.search(snippet))))
+    return found
+
+
 def scan(root: str, target: str) -> List[Finding]:
     findings: List[Finding] = []
     base = root if os.path.isdir(root) else os.path.dirname(root)
+    spring_histograms = _spring_histogram_config(root)
+    mm_tagsets: Dict[str, Dict[tuple, str]] = {}
+    sources = []
     for path in _iter_sources(root):
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
+                sources.append((path, fh.read()))
         except OSError:
             continue
+    # MeterFilter global com DistributionStatisticConfig.builder().percentilesHistogram(true): não dá para
+    # saber a quais métricas se aplica, então MET-10 vira só um lembrete de conferir.
+    mm_filter = next((os.path.relpath(p, base) for p, t in sources
+                      if "io.micrometer" in t and re.search(r"percentilesHistogram\(\s*true\s*\)", t)), None)
+    for path, text in sources:
         for pattern, kinds in _PATTERNS:
             for match in pattern.finditer(text):
                 kind, name = match.group(1), match.group(2)
@@ -428,6 +656,26 @@ def scan(root: str, target: str) -> List[Finding]:
             for f in local:
                 f.location = loc
             findings += local
+        for pos, name, kind, keys, complete, inline_hist, client_pct in _scan_micrometer(text):
+            loc = f"{os.path.relpath(path, base)}:{text.count(chr(10), 0, pos) + 1}"
+            has_hist = inline_hist or _histogram_configured(name, spring_histograms)
+            local = check_micrometer(name, kind, keys, has_hist, client_pct)
+            if mm_filter:
+                for f in local:
+                    if f.code == "MET-10":
+                        f.message += f" (há um MeterFilter com percentilesHistogram(true) em {mm_filter}: confira se cobre esta métrica)"
+            for f in local:
+                f.location = loc
+            findings += local
+            if complete:
+                mm_tagsets.setdefault(name, {}).setdefault(tuple(keys), loc)
+    for name, sets in mm_tagsets.items():
+        if len(sets) > 1:
+            desc = "; ".join(f"{loc}: {{{', '.join(k) or '—'}}}" for k, loc in sets.items())
+            findings.append(Finding(ERROR, "MET-11", name,
+                                    "mesma métrica registrada com conjuntos de tags diferentes — o registry "
+                                    f"Prometheus rejeita ou descarta séries. Use as mesmas chaves em todo lugar: {desc}",
+                                    next(iter(sets.values()))))
     return findings
 
 

@@ -68,6 +68,16 @@ Ajuste a severidade ao contexto quando houver motivo (ex.: `MET-03` em métrica 
 - **Por quê:** Prometheus usa unidades base (segundos, bytes); misturar ms e s gera dashboards e SLOs errados, e `Milliseconds()` trunca tudo abaixo de 1 ms para 0.
 - **Correção:** `orders_request_latency_ms` → `orders_request_duration_seconds` observando `time.Since(start).Seconds()`. Origem: `metrics.md`.
 
+**MET-10 · Timer/DistributionSummary do Micrometer sem histograma · médio** (sobe para alto se a métrica alimenta um SLO de latência)
+- **Detectar:** `Timer.builder`, `registry.timer`, `@Timed` ou `DistributionSummary` sem `publishPercentileHistogram()`, `@Timed(histogram = true)` ou `management.metrics.distribution.percentiles-histogram.<nome>=true`; em `/actuator/prometheus` aparecem só `_count`, `_sum` e `_max`, sem `_bucket`; `lint_metrics.py --scan`.
+- **Por quê:** sem buckets não há p95/p99 no backend nem SLI "proporção abaixo do limite"; o `_max` é o máximo de uma janela curta e engana.
+- **Correção:** `Timer.builder("checkout.payment.duration").register(r)` → `.publishPercentileHistogram().serviceLevelObjectives(Duration.ofMillis(300))` (bucket no limite do SLO), ou habilite por propriedade. Origem: `metrics.md`, `languages/java-kotlin.md`.
+
+**MET-11 · Mesma métrica com conjuntos de tags diferentes · alto**
+- **Detectar:** o mesmo nome registrado em lugares diferentes com chaves de tag diferentes (`registry.counter("x", "method", m)` e `registry.counter("x", "method", m, "channel", c)`); erro ou aviso do registry Prometheus no log ("Prometheus requires that all meters with the same name have the same set of tag keys"); séries que somem; `lint_metrics.py --scan`.
+- **Por quê:** o Prometheus exige as mesmas chaves para todas as séries de um nome; o registro que chega depois é rejeitado ou descartado sem erro na requisição — a métrica parece emitida, mas parte dos dados nunca chega.
+- **Correção:** um único ponto de criação (campo/bean) com todas as chaves; quando um valor não se aplica, use um valor fixo (`"none"`) em vez de omitir a tag. Vale para qualquer cliente Prometheus. Origem: `metrics.md`.
+
 ## ATR — atributos
 
 **ATR-01 · Path cru em `http.route` · crítico**

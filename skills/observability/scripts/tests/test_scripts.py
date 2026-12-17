@@ -34,6 +34,7 @@ def read(path):
 
 
 def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
 
@@ -211,6 +212,78 @@ x = C("abc")
 const c = new client.Counter({ name: 'jobs_processed_total', help: 'x', labelNames: ['queue', 'session_id'] });
 ''')
         self.assertIn(("jobs_processed_total → session_id", "MET-01"), self.found())
+
+
+class TestScanMicrometer(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def found(self):
+        return {(f.target, f.code) for f in lint_metrics.scan(self.tmp, "otel")}
+
+    def test_builders_registry_and_annotations(self):
+        write(os.path.join(self.tmp, "src", "Checkout.java"), '''import io.micrometer.core.instrument.*;
+class Checkout {
+  Counter ok = Counter.builder("checkout.orders.created").tag("method", "pix").register(r);
+  Counter bad = Counter.builder("checkout.orders.total").tag("user_id", uid).register(r);
+  Timer pct = Timer.builder("checkout.payment.duration").publishPercentiles(0.99).register(r);
+  Timer good = Timer.builder("checkout.fraud.duration").publishPercentileHistogram()
+      .serviceLevelObjectives(Duration.ofMillis(300)).register(r);
+  void x() {
+    r.counter("checkout.orders.created", "method", m, "channel", c).increment();
+    r.timer("inventory.lookup.duration").record(d);
+    r.counter("checkout.requests", Tags.of("uri", req.getRequestURI())).increment();
+    r.gauge("checkout.queue.size", queue, Queue::size);
+    Metrics.counter("ORDERS-Created").increment();
+  }
+  @Timed(value = "checkout.api.duration", histogram = true) void a() {}
+  @Timed("checkout.slow.duration") void b() {}
+}
+''')
+        f = self.found()
+        self.assertIn(("checkout.orders.total → user_id", "MET-01"), f)
+        self.assertIn(("checkout.orders.total", "MET-05"), f)
+        self.assertIn(("checkout.requests → uri", "ATR-01"), f)
+        self.assertIn(("checkout.payment.duration", "MET-04"), f)
+        self.assertIn(("checkout.payment.duration", "MET-10"), f)
+        self.assertIn(("checkout.slow.duration", "MET-10"), f)
+        self.assertIn(("inventory.lookup.duration", "MET-10"), f)
+        self.assertIn(("checkout.orders.created", "MET-11"), f)
+        self.assertIn(("ORDERS-Created", "NAME"), f)
+        for clean in ("checkout.fraud.duration", "checkout.api.duration", "checkout.queue.size"):
+            self.assertFalse([x for x in f if x[0].startswith(clean)], clean)
+
+    def test_spring_property_enables_histogram(self):
+        write(os.path.join(self.tmp, "src", "A.kt"), '''import io.micrometer.core.instrument.Timer
+val t = Timer.builder("inventory.lookup.duration").register(registry)
+val u = Timer.builder("checkout.db.duration").register(registry)
+''')
+        write(os.path.join(self.tmp, "src", "main", "resources", "application.yml"), '''management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        inventory: true
+''')
+        write(os.path.join(self.tmp, "application.properties"),
+              "management.metrics.distribution.percentiles-histogram.checkout.db=true\n")
+        self.assertFalse([x for x in self.found() if x[1] == "MET-10"])
+
+    def test_ignores_files_without_micrometer(self):
+        write(os.path.join(self.tmp, "A.java"), '''class A { void x() { cache.counter("Bad-Name"); } }''')
+        self.assertEqual(set(), self.found())
+
+    def test_consistent_tags_are_fine(self):
+        write(os.path.join(self.tmp, "A.java"), '''import io.micrometer.core.instrument.*;
+class A {
+  void x() { r.counter("checkout.orders.created", "method", m).increment(); }
+  void y() { Counter.builder("checkout.orders.created").tag("method", "pix").register(r).increment(); }
+  void z() { r.counter("checkout.orders.created", tags).increment(); }
+}
+''')
+        self.assertFalse([x for x in self.found() if x[1] == "MET-11"])
 
 
 # --------------------------------------------------------------------------- Grafana falso

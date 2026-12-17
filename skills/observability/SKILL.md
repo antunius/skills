@@ -34,7 +34,7 @@ Cada regra tem um motivo; entenda o motivo para aplicar bem nos casos que a regr
 2. **Perguntar o mínimo** — só o que muda a decisão: "qual a jornada crítica?", "qual backend vocês usam?" quando não houver pista nenhuma.
 3. **Planejar** — inventarie os pontos de entrada e saída (`references/coverage.md`), depois: perguntas → sinais (`references/signals.md`) → atributos (`references/attributes.md`) → classificação de erros (`references/errors.md`) → custo estimado (`references/cost-and-cardinality.md`).
 4. **Implementar** — com `references/languages/<linguagem>.md`. Prefira auto-instrumentação; instrumente à mão só onde há lógica de negócio ou onde a auto-instrumentação falha.
-5. **Verificar** — exporter de console ou stack local (`templates/docker-compose.observability.yaml` + `templates/otel-collector.yaml`) e mostre o sinal chegando. Com métricas novas, rode `scripts/lint_metrics.py`.
+5. **Verificar** — exporter de console ou stack local (`templates/docker-compose.observability.yaml` + `templates/otel-collector.yaml`) e mostre o sinal chegando. Para métricas, siga os seis passos de `references/metrics.md` §12 e rode `scripts/lint_metrics.py` (definições e `--scan`, que reconhece OTel, clientes Prometheus e Micrometer).
 6. **Documentar** — o que foi instrumentado, como consultar, o que alertar, decisões pendentes.
 
 ## Detecção de stack
@@ -71,6 +71,8 @@ Reconheça o modo pelo pedido, explícito ou não.
 - **Leia:** `languages/<x>.md`, `metrics.md`, `tracing.md`, `logs.md`, `errors.md`.
 - **Entrega:** diff + comando para verificar localmente + o que apareceu na verificação.
 - **Checklist:** [ ] `service.name`/`deployment.environment.name` definidos · [ ] nenhum label de alta cardinalidade · [ ] buckets coerentes com a unidade · [ ] `trace_id` nos logs · [ ] shutdown/flush configurado · [ ] sinal visto saindo.
+
+**Verificar uma métrica específica** ("criei a métrica X, como sei se está saindo certo?", "não aparece no Grafana", "o p99 não funciona") **não** é `audit`: rode os seis passos de `metrics.md` §12 com os comandos de `languages/<x>.md` §13 (Spring/Micrometer: `/actuator/metrics` e `/actuator/prometheus`), mais `lint_metrics.py --scan` nos arquivos da métrica. Execute os comandos se a aplicação estiver rodando ou der para subir; senão, entregue-os prontos com o resultado esperado de cada um. Responda com o que foi visto em cada passo e o que está errado, sem gerar relatório.
 
 ### `audit`
 - **Pedidos típicos:** "revisa nossas métricas", "por que nossos alertas são ruidosos?", "isso está bem instrumentado?".

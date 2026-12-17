@@ -114,4 +114,6 @@ Se Crashlytics/Sentry/Datadog já estão no app, mantenha e use o OTel para trac
 
 ## 13. Verificar localmente
 
+Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+
 Aponte o exporter para o Collector local (via IP da máquina no simulador), percorra a jornada e confira o trace do app ao backend no Grafana.

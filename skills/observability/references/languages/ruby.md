@@ -130,6 +130,8 @@ expect(EXPORTER.finished_spans.first.name).to eq("checkout.payment.authorize")
 
 ## 13. Verificar localmente
 
+Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+
 ```bash
 OTEL_TRACES_EXPORTER=console bin/rails server
 # ou com a stack local e Grafana

@@ -112,4 +112,6 @@ Buffer em disco (módulo de disk buffering) com limite de tamanho e idade; envio
 
 ## 13. Verificar localmente
 
+Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+
 No emulador, aponte o exporter para `http://10.0.2.2:4318` (Collector local na máquina host), percorra a jornada e confira o trace do app ao backend no Grafana.

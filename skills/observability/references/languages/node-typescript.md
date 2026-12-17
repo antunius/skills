@@ -199,6 +199,8 @@ Métricas: `MeterProvider` com `PeriodicExportingMetricReader` + `InMemoryMetric
 
 ## 13. Verificar localmente
 
+Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+
 ```bash
 OTEL_TRACES_EXPORTER=console OTEL_METRICS_EXPORTER=console node --import ./instrumentation.mjs app.mjs
 # ou com a stack local (docker-compose.observability.yaml) e Grafana em http://localhost:3000

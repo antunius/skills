@@ -158,6 +158,8 @@ span.add_link(parent.span().span_context().clone());   // ou span.set_parent(par
 
 ## 13. Verificar localmente
 
+Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+
 ```bash
 OTEL_SERVICE_NAME=checkout OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 RUST_LOG=info cargo run
 ```
