@@ -1,0 +1,17 @@
+# Orçamento de cardinalidade — copie para observability/budget.yaml.
+# Lido por scripts/lint_metrics.py. Referência: references/cost-and-cardinality.md
+#
+# Séries de uma métrica ≈ produto da cardinalidade dos atributos × instâncias × (buckets + 2 para histogramas).
+# Exceções precisam de justificativa e devem ser revisadas no PR.
+
+defaults:
+  max_series_per_metric: 1000
+  max_series_per_service: 10000
+
+exceptions:
+  checkout.payment.duration:
+    max_series: 9000
+    reason: "4 métodos × 6 error.type × 17 séries de histograma × 20 pods; métrica do SLI de pagamento"
+  http.server.request.duration:
+    max_series: 5000
+    reason: "30 rotas × 5 métodos × 8 status × 16 (histograma); agregado sem service.instance.id no Collector"

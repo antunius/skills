@@ -1,0 +1,85 @@
+# Contact points, templates de mensagem e notification policy do Grafana (provisioning por arquivo).
+# Copie para observability/alerts/grafana/notifications.yaml.
+# Passo a passo: references/backends/prometheus-grafana.md, passos 4 e 4b.
+#
+# SEGREDOS: nunca no arquivo. As URLs/chaves vêm de variáveis de ambiente do Grafana ($VAR),
+# que o Grafana interpola ao carregar o provisioning (e o grafana_apply.py ao enviar pela API).
+#
+# ATENÇÃO: "policies" SUBSTITUI a árvore inteira de notification policies da organização.
+# Se outros times mantêm rotas, centralize a árvore num único arquivo dono ou remova a seção
+# "policies" e gerencie só as suas rotas de forma coordenada.
+# O grafana_apply.py só aplica "policies" com --include-policies.
+
+apiVersion: 1
+
+templates:
+  - orgId: 1
+    name: observability-defaults
+    template: |
+      {{ define "obs.title" }}[{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }} — {{ .CommonLabels.service }}{{ end }}
+      {{ define "obs.message" }}{{ range .Alerts }}
+      **{{ .Annotations.summary }}**
+      {{ if .Annotations.description }}{{ .Annotations.description }}{{ end }}
+      Severidade: {{ .Labels.severity }} · Time: {{ .Labels.team }} · Ambiente: {{ .Labels.env }}
+      {{ if .Annotations.runbook_url }}Runbook: {{ .Annotations.runbook_url }}{{ end }}
+      {{ if .DashboardURL }}Dashboard: {{ .DashboardURL }}{{ end }}
+      {{ end }}{{ end }}
+
+contactPoints:
+  # Plantão: ferramenta que acorda alguém (page).
+  - orgId: 1
+    name: payments-oncall
+    receivers:
+      - uid: payments-pagerduty
+        type: pagerduty
+        settings:
+          integrationKey: $PAGERDUTY_PAYMENTS_KEY
+          summary: '{{ template "obs.title" . }}'
+
+  # Microsoft Teams via Workflows (Power Automate). Os Office 365 Connectors
+  # (webhook.office.com) foram aposentados — não use essas URLs.
+  - orgId: 1
+    name: payments-teams
+    receivers:
+      - uid: payments-teams-workflow
+        type: teams
+        settings:
+          url: $TEAMS_PAYMENTS_WORKFLOW_URL
+          title: '{{ template "obs.title" . }}'
+          message: '{{ template "obs.message" . }}'
+
+  # Destino padrão obrigatório da árvore.
+  - orgId: 1
+    name: default-email
+    receivers:
+      - uid: default-email
+        type: email
+        settings:
+          addresses: alerts@example.com
+
+  # Dead man's switch para o alerta Watchdog (ex.: Healthchecks, PagerDuty heartbeat).
+  - orgId: 1
+    name: watchdog-heartbeat
+    receivers:
+      - uid: watchdog-webhook
+        type: webhook
+        settings:
+          url: $WATCHDOG_HEARTBEAT_URL
+
+policies:
+  - orgId: 1
+    receiver: default-email
+    group_by: [grafana_folder, alertname, service]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h
+    routes:
+      - receiver: watchdog-heartbeat
+        object_matchers: [["alertname", "=", "Watchdog"]]
+        repeat_interval: 1m
+      # page: plantão + cópia no Teams (continue: true faz a próxima rota também casar)
+      - receiver: payments-oncall
+        object_matchers: [["team", "=", "payments"], ["severity", "=", "page"]]
+        continue: true
+      - receiver: payments-teams
+        object_matchers: [["team", "=", "payments"], ["severity", "=~", "page|ticket"]]

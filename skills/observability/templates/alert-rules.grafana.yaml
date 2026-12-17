@@ -1,0 +1,139 @@
+# Alertas Grafana-managed no formato de provisioning por arquivo.
+# Copie para observability/alerts/grafana/<serviço>.yaml. Aplicar: montar em provisioning/alerting/,
+# Terraform (grafana_rule_group) ou scripts/grafana_apply.py (dry-run + confirmação).
+# Passo a passo: references/backends/prometheus-grafana.md, seção 5.1.
+#
+# Troque: datasourceUid (UID real do data source), folder, job/rota, 0.995 (meta do SLO),
+# volume mínimo (> 100), labels de roteamento, URLs, __dashboardUid__/__panelId__.
+# Templates de anotação no Grafana usam $values.<refId>.Value (não o $value do Prometheus).
+
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: checkout-slo
+    folder: Checkout
+    interval: 1m
+    rules:
+      - uid: checkout-burn-fast
+        title: CheckoutErrorBudgetBurnFast
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 3600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: |
+                (
+                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[1h]))
+                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[1h]))
+                ) / (1 - 0.995)
+                and on() sum(increase(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[1h])) > 100
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: B
+              instant: true
+              expr: |
+                (
+                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[5m]))
+                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[5m]))
+                ) / (1 - 0.995)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: math
+              expression: "$A > 14.4 && $B > 14.4"
+        for: 2m
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          env: production
+        annotations:
+          summary: Checkout consumindo o error budget 14x mais rápido que o normal
+          description: "Burn rate 1h = {{ humanize $values.A.Value }}, 5m = {{ humanize $values.B.Value }} (SLO 99,5%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+          __dashboardUid__: checkout-overview
+          __panelId__: "2"
+
+      - uid: checkout-burn-ticket
+        title: CheckoutErrorBudgetBurnTicket
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 259200, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: |
+                (
+                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[3d]))
+                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[3d]))
+                ) / (1 - 0.995)
+          - refId: B
+            relativeTimeRange: { from: 21600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: B
+              instant: true
+              expr: |
+                (
+                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[6h]))
+                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[6h]))
+                ) / (1 - 0.995)
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: math
+              expression: "$A > 1 && $B > 1"
+        for: 1h
+        noDataState: OK
+        execErrState: Error
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+          env: production
+        annotations:
+          summary: Checkout consumindo o error budget acima do ritmo sustentável
+          description: "Burn rate 3d = {{ humanize $values.A.Value }} (SLO 99,5%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+          __dashboardUid__: checkout-overview
+          __panelId__: "2"
+
+      - uid: checkout-telemetry-absent
+        title: CheckoutTelemetryAbsent
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: absent_over_time(target_info{job="checkout"}[10m])
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: "$A > 0"
+        for: 5m
+        noDataState: OK          # absent_over_time não retorna nada enquanto há dados
+        execErrState: Error
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+          env: production
+        annotations:
+          summary: Checkout parou de enviar telemetria
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/telemetry-absent.md

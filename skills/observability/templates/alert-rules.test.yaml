@@ -1,0 +1,103 @@
+# Testes unitários das regras de alert-rules.yaml.
+# Rodar: promtool test rules alert-rules.test.yaml
+#   (sem promtool local: docker run --rm -v "$PWD":/w -w /w --entrypoint promtool prom/prometheus test rules alert-rules.test.yaml)
+# Cada teste cobre "dispara" e "não dispara". Ao adaptar as regras, adapte as séries e os valores esperados.
+
+rule_files:
+  - alert-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # 1. Erro de 10% com tráfego normal → burn rate rápido dispara (limite: 14,4 × 0,5% = 7,2%).
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}'
+        values: '0+540x90'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type="500"}'
+        values: '0+60x90'
+      - series: 'target_info{job="checkout"}'
+        values: '1x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutErrorBudgetBurnFast
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+            exp_annotations:
+              summary: Checkout consumindo o error budget 14x mais rápido que o normal
+              description: "Taxa de erro de 10% na última hora (SLO 99,5%)."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+      - eval_time: 70m
+        alertname: CheckoutTelemetryAbsent
+        exp_alerts: []
+
+  # 2. Erro de 2% (abaixo de 7,2%) → burn rate rápido NÃO dispara.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}'
+        values: '0+588x90'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type="503"}'
+        values: '0+12x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutErrorBudgetBurnFast
+        exp_alerts: []
+
+  # 3. Pouco tráfego (60 req/h, 100% de erro) → volume mínimo impede o page.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type="500"}'
+        values: '0+1x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutErrorBudgetBurnFast
+        exp_alerts: []
+
+  # 4. Watchdog sempre disparado; telemetria ausente dispara.
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels:
+              severity: none
+              team: platform
+            exp_annotations:
+              summary: Watchdog do pipeline de alertas (deve estar sempre disparado)
+      - eval_time: 20m
+        alertname: CheckoutTelemetryAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: payments
+              service: checkout
+              job: checkout
+            exp_annotations:
+              summary: Checkout parou de enviar telemetria
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/telemetry-absent.md
+
+  # 5. Job noturno: último sucesso há 30h → dispara; há 2h → não dispara.
+  - interval: 1h
+    input_series:
+      # valor = unix time do último sucesso; o teste começa em t=0, então "time()" = segundos desde 0.
+      - series: 'reports_nightly_last_success_timestamp_seconds{job="reports"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: NightlyReportMissing
+        exp_alerts: []
+      - eval_time: 30h
+        alertname: NightlyReportMissing
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: data
+              service: reports
+            exp_annotations:
+              summary: Relatório noturno sem execução bem-sucedida há mais de 26 horas
+              runbook_url: https://git.example.com/org/reports/blob/main/observability/runbooks/nightly-report.md

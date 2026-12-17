@@ -1,0 +1,101 @@
+# Dashboards
+
+Leia nos modos `dashboard`, `plan` e `debug`. Objetivo: dashboards que respondem perguntas concretas para um público definido, da visão geral até o trace.
+
+## Sumário
+1. Uma pergunta e um público
+2. Dashboard padrão de serviço
+3. Regras de visualização
+4. Variáveis de filtro
+5. Marcações
+6. Navegação até o detalhe
+7. Dashboards de negócio
+8. Dashboard como código
+9. Como aplicar
+10. Desempenho das queries
+11. Higiene
+12. Anti-patterns
+
+## 1. Uma pergunta e um público
+
+| Tipo | Pergunta | Público |
+|---|---|---|
+| **Visão geral do serviço** | "o serviço está saudável? se não, onde?" | plantão — ponto de partida |
+| **SLO** | "quanto budget resta? estamos queimando rápido?" | time + produto |
+| **Componente / dependência** (USE) | "o banco/fila/pool está saturado?" | quem investiga |
+| **Debug** | "o que acontece nesta rota/versão/cliente?" | quem investiga |
+| **Negócio** | "o produto está funcionando?" | produto, negócio |
+| **Executivo** | "como estamos no trimestre?" | liderança (poucos números, tendência) |
+
+Hierarquia: **visão geral → componente → debug**, com links entre os níveis.
+
+## 2. Dashboard padrão de serviço
+
+**Obrigatório e idêntico para todos os serviços**, gerado a partir da `coverage.md`. Quem está de plantão abre qualquer serviço e sabe onde olhar. Dashboards específicos são complemento, não substituto. De cima para baixo:
+
+1. **SLOs** — status de cada SLO, budget restante, burn rate atual.
+2. **RED de entrada** — taxa de requisições, taxa de erro por `error.type`, latência p50/p95/p99 (por rota, top-k).
+3. **RED das dependências de saída** — uma linha por dependência da `coverage.md` (taxa, erro, latência), críticas primeiro.
+4. **Saturação** — CPU, memória, pools de conexão, threads/event loop, idade da mensagem mais antiga (se houver fila).
+5. **Links** — para traces filtrados por serviço, logs do serviço, runbooks.
+
+Deploys marcados em todos os gráficos. A especificação neutra pronta está em `templates/dashboard-spec.md`.
+
+## 3. Regras de visualização
+
+- **Percentis, nunca média** de latência. Para distribuição completa, **heatmap** dos buckets.
+- **Erro como taxa** (proporção), não contagem absoluta.
+- **Unidade em todo painel** (s, ms, req/s, %, By).
+- Mesmo intervalo de tempo e **cursor sincronizado** entre painéis.
+- **Linha da meta do SLO** nos gráficos de SLI.
+- **Vermelho só para o que é ruim**; cores consistentes para a mesma série em painéis diferentes.
+- **Top-k** para limitar séries (as 10 rotas mais lentas, não as 300).
+- Contadores sempre com `rate`/derivada — o valor bruto de um counter cumulativo não significa nada.
+- Evite pizza (comparação de ângulos é imprecisa); gauge com moderação (esconde a tendência).
+- Eixo Y de taxas começando em zero; de latência, escala log quando a cauda importa.
+
+## 4. Variáveis de filtro
+
+- `env`, `service`, `route`, `region`, `version` — com **valores padrão** sensatos (`production`).
+- **Nunca "All"** em variável de alta cardinalidade (gera queries enormes).
+- **Nunca misture ambientes** no mesmo gráfico.
+
+## 5. Marcações
+
+Deploys (`service.version` mudou), mudanças de feature flag, incidentes, manutenções. É a forma mais rápida de responder "o que mudou?".
+
+## 6. Navegação até o detalhe
+
+Painel de métrica → **exemplar** (ponto com `trace_id`) → **trace** → **logs** filtrados pelo `trace_id`. Os links usam os nomes de atributos de `attributes.md`; se os nomes divergirem entre sinais, a navegação quebra. Configure a correlação no backend (data links, derived fields) — ver `backends/`.
+
+## 7. Dashboards de negócio
+
+Coloque métricas de negócio junto das técnicas: "a queda de pedidos às 14h coincide com o aumento de erros no gateway de pagamento?". Pedidos criados, pagamentos recusados por motivo, logins, conversões — com as mesmas marcações de deploy.
+
+## 8. Dashboard como código
+
+- `templates/dashboard-spec.md` descreve os painéis de forma **neutra** (pergunta, sinal, métrica, agregação, atributos, visualização, unidade, limites, "o que observar").
+- A partir da spec, gere o formato do backend em uso e versione em `observability/dashboards/`.
+- **Grafana:** siga o formato que o projeto já usa (JSON, Grafonnet/Jsonnet, Terraform, Foundation SDK); em projeto novo, **JSON simples carregado via provisioning**.
+- Nada de editar só pela interface sem exportar: a próxima aplicação sobrescreve ou diverge.
+
+## 9. Como aplicar
+
+Os mesmos dois modos de `alerting.md`: como código pelo pipeline do projeto (padrão) ou `scripts/grafana_apply.py`/MCP do Grafana com **dry-run e confirmação**. **Grafana:** passo a passo de dashboards (JSON, provisioning, Terraform, API, marcações de deploy) em `backends/prometheus-grafana.md`, seção 6.1; aplicar dashboards e alertas juntos, na ordem certa, na seção 6.2.
+
+## 10. Desempenho das queries
+
+- **Recording rules** (resultados pré-calculados) para queries caras usadas em painéis e alertas.
+- Intervalos razoáveis por padrão (6–24h); `rate` com janela compatível com o intervalo de coleta.
+- Evite regex em labels de alta cardinalidade.
+
+## 11. Higiene
+
+- Todo dashboard tem **dono** e **descrição** (pergunta e público).
+- Cada painel diz **o que observar** ("se subir acima da linha vermelha, veja o painel de dependências").
+- No máximo **~15–20 painéis** por dashboard; o resto vai para dashboards de componente/debug com link.
+- Apague dashboards sem uso (estatísticas de acesso do backend) e os criados para um incidente específico.
+
+## 12. Anti-patterns
+
+Detalhe em `anti-patterns.md`: `DSH-01` (mais de 20 painéis), `DSH-02` (ambientes misturados), `DSH-03` (painel sem unidade), `DSH-04` (contagem sem taxa), `DSH-05` (edição só pela interface), `MET-03` (latência média).

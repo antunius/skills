@@ -1,0 +1,153 @@
+# OpenTelemetry Collector — AGENTE (um por host/pod). Distribuição: contrib, versão FIXADA.
+# Copie para observability/collector/otel-collector.yaml. Referência: references/collector.md
+# Validar: otelcol-contrib validate --config=otel-collector.yaml
+#
+# Fluxo: apps → (OTLP) → agente → enriquece, filtra, redige, deriva métricas de spans → gateway ou backend.
+# A amostragem (tail sampling) fica no GATEWAY (otel-collector-gateway.yaml); por isso o spanmetrics
+# roda AQUI, antes de qualquer amostragem.
+#
+# Variáveis de ambiente esperadas:
+#   OTLP_EXPORT_ENDPOINT   destino (gateway ou backend), ex.: otel-gateway:4317
+#   OTLP_EXPORT_INSECURE   "true" só em dev/rede local
+#   DEPLOYMENT_ENVIRONMENT production | staging | dev
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133                 # probe do orquestrador; não exponha fora do cluster
+  file_storage:
+    directory: /var/lib/otelcol/queue       # fila persistente: sobrevive a restart (monte um volume)
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317              # em k8s/docker precisa ouvir na rede do pod/container;
+      http:                                  # nunca exponha 4317/4318 à internet (Service interno apenas).
+        endpoint: 0.0.0.0:4318              # em máquina de dev sem container: 127.0.0.1
+
+  # Logs dos containers lidos do disco (padrão de logs: JSON no stdout).
+  filelog:
+    include: [/var/log/pods/*/*/*.log]
+    exclude: [/var/log/pods/*/otel-collector*/*.log]   # não leia os próprios logs
+    start_at: end
+    include_file_path: true
+    operators:
+      - type: container                     # entende o formato de log do runtime (containerd/docker/cri-o)
+      - type: json_parser                   # o corpo é JSON da aplicação
+        if: 'body matches "^\\{"'
+        parse_from: body
+        parse_to: attributes
+        timestamp:
+          parse_from: attributes.timestamp
+          layout_type: gotime
+          layout: '2006-01-02T15:04:05.999999999Z07:00'
+        severity:
+          parse_from: attributes.severity
+
+  hostmetrics:
+    collection_interval: 30s
+    scrapers:
+      cpu: {}
+      memory: {}
+      filesystem: {}
+      network: {}
+      load: {}
+
+processors:
+  # 1) SEMPRE o primeiro: recusa dados perto do limite de memória em vez de morrer por OOM.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+  # 2) Enriquecimento: host/cloud e (em k8s) pod, namespace, deployment.
+  resourcedetection:
+    detectors: [env, system]                # acrescente eks, ecs, gcp, aks, azure… conforme o ambiente
+    timeout: 5s
+  # k8sattributes:                          # habilite em k8s (precisa de RBAC para ler pods)
+  #   extract:
+  #     metadata: [k8s.namespace.name, k8s.pod.name, k8s.deployment.name, k8s.node.name]
+  resource/env:
+    attributes:
+      - key: deployment.environment.name
+        value: ${env:DEPLOYMENT_ENVIRONMENT}
+        action: insert                      # não sobrescreve o que a app já definiu
+
+  # 3) Filtro, redação, transformação.
+  filter/healthchecks:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["http.route"] == "/healthz" or attributes["http.route"] == "/readyz" or attributes["http.route"] == "/livez"'
+  transform/redact:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - replace_pattern(attributes["url.full"], "(?i)(token|access_token|api_key|key|sig|signature|password|secret|code)=[^&]*", "$$1=REDACTED")
+          - replace_pattern(attributes["url.query"], "(?i)(token|access_token|api_key|key|sig|signature|password|secret|code)=[^&]*", "$$1=REDACTED")
+          - delete_key(attributes, "http.request.header.authorization")
+          - delete_key(attributes, "http.request.header.cookie")
+    log_statements:
+      - context: log
+        statements:
+          - delete_key(attributes, "password")
+          - delete_key(attributes, "authorization")
+  transform/metrics_cardinality:
+    error_mode: ignore
+    metric_statements:
+      - context: datapoint
+        statements:                         # segunda barreira contra alta cardinalidade em métricas
+          - delete_key(attributes, "url.path")
+          - delete_key(attributes, "url.full")
+          - delete_key(attributes, "user.id")
+          - delete_key(attributes, "session.id")
+
+  # 4) SEMPRE o último antes de exportar.
+  batch:
+    send_batch_size: 8192
+    timeout: 5s
+
+connectors:
+  # RED a partir de spans, ANTES da amostragem (que acontece no gateway).
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [5ms, 10ms, 25ms, 50ms, 75ms, 100ms, 250ms, 500ms, 750ms, 1s, 2.5s, 5s, 7.5s, 10s]
+    dimensions:
+      - name: http.route
+      - name: http.request.method
+      - name: http.response.status_code
+      - name: error.type
+
+exporters:
+  otlp/out:
+    endpoint: ${env:OTLP_EXPORT_ENDPOINT}
+    tls:
+      insecure: ${env:OTLP_EXPORT_INSECURE}
+    sending_queue:
+      enabled: true
+      storage: file_storage
+    retry_on_failure:
+      enabled: true
+  debug:
+    verbosity: basic                        # "detailed" para depurar; tire do pipeline em produção
+
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      level: normal                         # métricas do próprio Collector (aceitos, recusados, falhas, fila)
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resourcedetection, resource/env, filter/healthchecks, transform/redact, batch]
+      exporters: [otlp/out, spanmetrics]
+    metrics:
+      receivers: [otlp, hostmetrics, spanmetrics]
+      processors: [memory_limiter, resourcedetection, resource/env, transform/metrics_cardinality, batch]
+      exporters: [otlp/out]
+    logs:
+      receivers: [otlp, filelog]
+      processors: [memory_limiter, resourcedetection, resource/env, transform/redact, batch]
+      exporters: [otlp/out]
