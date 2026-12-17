@@ -26,6 +26,22 @@ Leia sempre que for decidir que atributos colocar em métricas, spans ou logs, o
 | `cloud.region`, `cloud.provider` | `sa-east-1` | via detector |
 | `k8s.namespace.name`, `k8s.pod.name`, `k8s.deployment.name` | — | via `k8sattributes` |
 
+### Quando você não controla a infra
+
+Env vars e Collector são só formas de **entregar** os valores; quem monta o resource é o SDK, dentro do processo. Se o time de infra não define `OTEL_RESOURCE_ATTRIBUTES` nem roda `resourcedetection`/`k8sattributes`, não troque resource por label: suba um nível na lista abaixo até algum funcionar.
+
+1. **No código, na inicialização do SDK** (resolve quase sempre). Monte o resource explicitamente e faça merge com os detectores — a sintaxe de cada SDK está no guia da linguagem em `languages/`.
+   - `service.version`: gravado no build (git SHA via `ldflags`/build arg, `package.json`, `pom.xml`). Não depende de infra.
+   - `deployment.environment.name`: mapeie a variável que o app já lê (`APP_ENV`, `NODE_ENV`, `SPRING_PROFILES_ACTIVE`, `RAILS_ENV`, `ASPNETCORE_ENVIRONMENT`). Sem valor, use `unknown` — nunca deixe ausente nem chute `production`.
+   - `cloud.region`/`cloud.provider`: os resource detectors de nuvem (AWS EC2/ECS/EKS/Lambda, GCP, Azure) rodam **dentro do processo** e consultam o metadata endpoint; não precisam de Collector.
+   - Se o valor puder vir de env var no futuro, leia a env var primeiro e use o valor do código só como padrão, para a infra poder sobrescrever sem deploy.
+2. **O resource chega, mas o backend não mostra como label** (ex.: Prometheus sem `promote_resource_attributes`): os valores estão em `target_info`. Traga-os na query com join — receita em `backends/prometheus-grafana.md` (seção 3). Funciona sem mexer em infra; o custo é query mais verbosa.
+3. **Último recurso: label constante em todas as métricas** — opção do exporter Prometheus que converte resource em labels constantes (Go: `WithResourceAsConstantLabels`; Collector: `resource_to_telemetry_conversion`) ou `const_labels` do client. Não aumenta cardinalidade (um valor por processo), mas duplica dado. Regras:
+   - Use os **nomes semânticos** traduzidos (`deployment_environment_name`, `service_version`, `cloud_region`), nunca `env`, `region`, `version` inventados — assim, quando a infra passar a promover os atributos, queries e dashboards continuam iguais.
+   - Registre como dívida (no catálogo `observability/attributes.yaml` ou num TODO com dono), não como padrão.
+
+Nunca resolva isso com namespace no nome da métrica (`checkout_prod_requests`) nem com um label por métrica escolhido à mão — vira inconsistência entre serviços.
+
 **Atributos do sinal** descrevem **o evento**: a rota, o status, o erro, o cliente. Variam por requisição.
 
 ## 2. Cardinalidade por sinal

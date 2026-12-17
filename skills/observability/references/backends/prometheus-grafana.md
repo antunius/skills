@@ -46,6 +46,15 @@ Grafana Cloud: um endpoint OTLP único (gateway) com autenticação básica (ins
 - **Temporality:** Prometheus espera **cumulativa**. Delta precisa do processor `deltatocumulative` no Collector.
 - **Histogramas:** explícitos viram `_bucket{le=…}`; **exponenciais OTel → histogramas nativos** do Prometheus (habilite native histograms; queries sem `_bucket`).
 - **Resource attributes:** `service.name` (+ `service.namespace`) vira o label `job`; `service.instance.id` vira `instance`; os demais vão para a métrica `target_info`, a menos que sejam promovidos (`otlp.promote_resource_attributes` no Prometheus, `resource_to_telemetry_conversion` no exporter). Promova só o necessário (`deployment.environment.name`, `service.version`) — cada label promovido entra em todas as séries.
+- **Sem acesso para promover** (Prometheus/Collector de outro time): junte com `target_info` na query. `job`+`instance` identificam o processo nos dois lados:
+  ```promql
+  sum by (deployment_environment_name, http_route) (
+    rate(http_server_request_duration_seconds_count{job="checkout"}[5m])
+    * on (job, instance) group_left (deployment_environment_name)
+      target_info
+  )
+  ```
+  Para filtrar por ambiente, filtre em `target_info{deployment_environment_name="production"}`. Em dashboards, crie a variável com `label_values(target_info{job="$job"}, deployment_environment_name)`. Se `target_info` não existir, o resource não está chegando — corrija no SDK primeiro (`attributes.md`, "Quando você não controla a infra"). Em regras de recording/alerta o join funciona igual, mas grave o resultado numa recording rule se for usado em muitos painéis.
 - **Atributo ausente vs vazio:** `error_type!=""` seleciona séries com erro; séries sem erro não têm o label.
 - **Correlação:** Loki com `trace_id` em structured metadata; Tempo ↔ Loki ↔ Prometheus via data sources com "trace to logs", "trace to metrics", exemplars e derived fields.
 
