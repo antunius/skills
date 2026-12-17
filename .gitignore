@@ -3,3 +3,7 @@ skills/observability-workspace/
 
 # Prompts de especificação das skills (mantidos só localmente)
 prompts/
+
+# Configuração do IntelliJ
+.idea/
+*.iml
