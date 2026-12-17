@@ -77,6 +77,8 @@ Coloque métricas de negócio junto das técnicas: "a queda de pedidos às 14h c
 - `templates/dashboard-spec.md` descreve os painéis de forma **neutra** (pergunta, sinal, métrica, agregação, atributos, visualização, unidade, limites, "o que observar").
 - A partir da spec, gere o formato do backend em uso e versione em `observability/dashboards/`.
 - **Grafana:** siga o formato que o projeto já usa (JSON, Grafonnet/Jsonnet, Terraform, Foundation SDK); em projeto novo, **JSON simples carregado via provisioning**.
+- **Grafana + Prometheus/Mimir, gerado:** preencha `templates/dashboard.yaml` (serviço, seletor, `$env`, histograma de entrada, dependências da `coverage.md`, saturação, links) e rode `scripts/gen_dashboard.py`. Ele usa o **Grafana Foundation SDK** (schema atual: timeseries, stat, gauge, heatmap, table — nada de painel Angular legado), lê os SLOs OpenSLO para a faixa de SLOs e grava `dashboards/grafana/<uid>.json`. O YAML é a fonte de verdade; o JSON gerado também é versionado e `--check` no CI garante que os dois não divergem. Requer Python ≥ 3.11 e `grafana-foundation-sdk~=0.0.22` (versão fixa — ver SKILL.md). Para outros backends ou sem o SDK, gere o formato a partir da spec.
+- Evite geradores presos ao modelo antigo do Grafana (ex.: `grafana-dash-gen`: painéis `graph`/`singlestat`, alvos Graphite, alertas legados de painel) — o Grafana 11/12 removeu o Angular e esses alertas.
 - Nada de editar só pela interface sem exportar: a próxima aplicação sobrescreve ou diverge.
 
 ## 9. Como aplicar

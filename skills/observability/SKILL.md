@@ -97,7 +97,7 @@ Reconheça o modo pelo pedido, explícito ou não.
 
 ### `dashboard`
 - **Pedidos típicos:** "monta um dashboard", "o que colocar no Grafana?".
-- **Passos:** pergunta e público → dashboard padrão de serviço (sempre) → específicos → spec neutra → formato do backend.
+- **Passos:** pergunta e público → dashboard padrão de serviço (sempre) → específicos → spec neutra → formato do backend. Grafana + Prometheus/Mimir em projeto sem formato próprio: preencha `dashboard.yaml` e gere o JSON com `scripts/gen_dashboard.py`.
 - **Leia:** `dashboards.md`, `backends/<y>.md`.
 - **Entrega:** `observability/dashboards/` (spec + formato do backend, versionado).
 - **Checklist:** [ ] percentis, nunca média · [ ] erro como taxa · [ ] unidade em todo painel · [ ] deploys marcados · [ ] links até trace e logs.
@@ -160,6 +160,7 @@ Templates em `templates/` são modelos: copie para o projeto e preencha, nunca e
 | `alert-rules.yaml` + `alert-rules.test.yaml` | `observability/alerts/` | `alerts` com Prometheus/Mimir/Loki |
 | `alert-rules.grafana.yaml`, `grafana-notifications.yaml` | `observability/alerts/grafana/` | `alerts` Grafana-managed (inclui Teams) |
 | `dashboard-spec.md`, `grafana-dashboard.json`, `grafana-dashboard-provider.yaml` | `observability/dashboards/` e `dashboards/grafana/` | `dashboard` |
+| `dashboard.yaml` | `observability/dashboards/<serviço>.dashboard.yaml` (entrada do `gen_dashboard.py`) | `dashboard` com Grafana + Prometheus/Mimir |
 | `runbook.md` | `observability/runbooks/<alerta>.md` | todo alerta |
 | `otel-collector.yaml`, `otel-collector-gateway.yaml`, `docker-compose.observability.yaml` | `observability/collector/` | Collector e verificação local |
 | `audit-report.md` | `observability/audits/AAAA-MM-DD.md` | `audit` |
@@ -168,7 +169,8 @@ Scripts (só biblioteca padrão do Python 3.9+; usam PyYAML se instalado):
 
 - `python scripts/lint_metrics.py observability/metrics.yaml` — nomes, unidades, buckets, atributos (catálogo) e orçamento de séries. `--scan src/` faz uma varredura heurística do código. Sai com 1 se houver erro.
 - `python scripts/grafana_apply.py --path observability/` — **dry-run por padrão**: mostra CREATE/UPDATE/UNCHANGED/CONFLICT de pastas, dashboards, templates, contact points e regras, na ordem certa. Só rode com `--apply` depois de mostrar o dry-run e receber confirmação explícita; staging antes de produção. `--include-policies` só se o arquivo for o dono da árvore de notification policies (ela é substituída inteira). `--force` sobrescreve dashboards editados pela UI — peça confirmação específica.
-- Testes dos scripts: `python3 -m unittest discover -s scripts/tests`.
+- `python scripts/gen_dashboard.py observability/dashboards/<serviço>.dashboard.yaml` — gera o dashboard padrão de serviço (`dashboards/grafana/<uid>.json`) com o **Grafana Foundation SDK**, a partir do YAML e dos SLOs OpenSLO. Avisa DSH-01/03/04 e MET-03. `--check` (CI) sai com 1 se o JSON versionado estiver desatualizado. **Exceção à regra da biblioteca padrão:** requer Python ≥ 3.11 e `pip install 'grafana-foundation-sdk~=0.0.22'` — sempre com a versão fixa: sem ela, o pip instala uma release antiga com epoch (ex.: `1769699998!10.1.0`, para Grafana 10.1). Sem o SDK, use o `grafana-dashboard.json` como base.
+- Testes dos scripts: `python3 -m unittest discover -s scripts/tests` (os de geração de dashboard são pulados sem o SDK).
 
 ## Formato da resposta final
 

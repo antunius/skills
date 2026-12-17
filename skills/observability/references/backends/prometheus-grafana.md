@@ -464,7 +464,19 @@ Exemplo: o **dashboard padrão do serviço checkout** (`dashboards.md`, seção 
 
 ### Passo 1 — O JSON do dashboard
 
-Gere a partir de `observability/dashboards/checkout-overview.spec.md` (template `dashboard-spec.md`) e salve em `observability/dashboards/grafana/checkout-overview.json`. Esqueleto com os campos que importam:
+Gere a partir de `observability/dashboards/checkout-overview.spec.md` (template `dashboard-spec.md`) e salve em `observability/dashboards/grafana/checkout-overview.json`.
+
+**Caminho gerado (recomendado em projeto novo):** copie `templates/dashboard.yaml` para `observability/dashboards/checkout.dashboard.yaml`, ajuste e rode:
+
+```bash
+pip install 'grafana-foundation-sdk~=0.0.22'     # Python >= 3.11; versão fixa (sem ela o pip pega release antiga com epoch)
+python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml          # CREATE/UPDATE/UNCHANGED
+python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --check  # no CI
+```
+
+Avisos `DSH-*`/`MET-03` no stderr apontam painéis que fogem das regras (`dashboards.md`, seção 3). Siga para o Passo 2.
+
+**Caminho manual** (sem Python 3.11 ou sem o SDK) — esqueleto com os campos que importam:
 
 ```json
 {
