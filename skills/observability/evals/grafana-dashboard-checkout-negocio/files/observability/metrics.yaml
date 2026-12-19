@@ -1,0 +1,34 @@
+# Métricas próprias do checkout (lido por lint_metrics.py). Exportadas via OTLP → Prometheus
+# (nomes traduzidos: checkout.orders.created → checkout_orders_created_total, etc.).
+service: checkout
+target: otel
+instances: 6
+
+metrics:
+  - name: checkout.orders.started
+    type: counter
+    unit: "{order}"
+    description: Checkouts iniciados (POST /checkout válido)
+    attributes:
+      checkout.payment.method: 3
+  - name: checkout.orders.created
+    type: counter
+    unit: "{order}"
+    description: Pedidos criados com pagamento aprovado
+    attributes:
+      checkout.payment.method: 3
+  - name: checkout.payments.declined
+    type: counter
+    unit: "{payment}"
+    description: Pagamentos recusados pelo emissor (erro de negócio — não consome error budget)
+    attributes:
+      checkout.payment.method: 3
+      checkout.decline.reason: 4
+  - name: checkout.payment.duration
+    type: histogram
+    unit: s
+    description: Tempo para autorizar o pagamento
+    buckets: [0.05, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5]
+    attributes:
+      checkout.payment.method: 3
+      error.type: 4
