@@ -9,7 +9,7 @@ Leia nos modos `dashboard`, `plan` e `debug`. Objetivo: dashboards que respondem
 4. Variáveis de filtro
 5. Marcações
 6. Navegação até o detalhe
-7. Dashboards de negócio
+7. Dashboards de negócio — separados dos de serviço
 8. Dashboard como código
 9. Como aplicar
 10. Desempenho das queries
@@ -27,17 +27,17 @@ Leia nos modos `dashboard`, `plan` e `debug`. Objetivo: dashboards que respondem
 | **Negócio** | "o produto está funcionando?" | produto, negócio |
 | **Executivo** | "como estamos no trimestre?" | liderança (poucos números, tendência) |
 
-Hierarquia: **visão geral → componente → debug**, com links entre os níveis.
+Hierarquia: **visão geral → componente → debug**, com links entre os níveis. Negócio e executivo ficam **fora** dessa hierarquia técnica, em dashboards próprios ligados por link (seção 7): um dashboard responde a uma pergunta para um público.
 
 ## 2. Dashboard padrão de serviço
 
-**Obrigatório e idêntico para todos os serviços**, gerado a partir da `coverage.md`. Quem está de plantão abre qualquer serviço e sabe onde olhar. Dashboards específicos são complemento, não substituto. De cima para baixo:
+**Obrigatório e idêntico para todos os serviços**, gerado a partir da `coverage.md`. Quem está de plantão abre qualquer serviço e sabe onde olhar. Dashboards específicos são complemento, não substituto. **Só sinais técnicos**: métricas de negócio vão para o dashboard de negócio da jornada (seção 7), e daqui sai só um link até lá. De cima para baixo:
 
 1. **SLOs** — status de cada SLO, budget restante, burn rate atual.
 2. **RED de entrada** — taxa de requisições, taxa de erro por `error.type`, latência p50/p95/p99 (por rota, top-k).
 3. **RED das dependências de saída** — uma linha por dependência da `coverage.md` (taxa, erro, latência), críticas primeiro.
 4. **Saturação** — CPU, memória, pools de conexão, threads/event loop, idade da mensagem mais antiga (se houver fila).
-5. **Links** — para traces filtrados por serviço, logs do serviço, runbooks.
+5. **Links** — para traces filtrados por serviço, logs do serviço, runbooks e o dashboard de negócio da jornada (se houver).
 
 Deploys marcados em todos os gráficos. A especificação neutra pronta está em `templates/dashboard-spec.md`.
 
@@ -68,9 +68,32 @@ Deploys (`service.version` mudou), mudanças de feature flag, incidentes, manute
 
 Painel de métrica → **exemplar** (ponto com `trace_id`) → **trace** → **logs** filtrados pelo `trace_id`. Os links usam os nomes de atributos de `attributes.md`; se os nomes divergirem entre sinais, a navegação quebra. Configure a correlação no backend (data links, derived fields) — ver `backends/`.
 
-## 7. Dashboards de negócio
+## 7. Dashboards de negócio — separados dos de serviço
 
-Coloque métricas de negócio junto das técnicas: "a queda de pedidos às 14h coincide com o aumento de erros no gateway de pagamento?". Pedidos criados, pagamentos recusados por motivo, logins, conversões — com as mesmas marcações de deploy.
+**Regra: dashboard de serviço e dashboard de negócio são dashboards diferentes**, com dono, público, pasta e tags próprios. Nunca coloque painéis de negócio no dashboard padrão de serviço nem painéis técnicos num dashboard de negócio.
+
+**Por quê:** cada um responde a uma pergunta para um público (seção 1). O plantão abre o dashboard de serviço para achar a causa em segundos e precisa que ele seja idêntico em todos os serviços; pedidos por minuto ou conversão ali são ruído e quebram a padronização. Quem é de produto não sabe ler p99 nem burn rate. Misturar também confunde o error budget: pagamento recusado é sucesso técnico, e ao lado da taxa de erro parece incidente.
+
+**Como separar:**
+
+| | Dashboard de serviço | Dashboard de negócio |
+|---|---|---|
+| Pergunta | "o serviço está saudável? se não, onde?" | "o produto/jornada está funcionando?" |
+| Público | plantão, time do serviço | produto, negócio, liderança |
+| Recorte | um serviço | uma jornada ou domínio (checkout, onboarding), que atravessa vários serviços |
+| Sinais | SLOs, RED de entrada e dependências, saturação (USE) | métricas de negócio (`metrics.md` §8): pedidos, recusas por motivo, conversão, receita, logins |
+| UID / tags | `<serviço>-overview` · `service-overview` | `<jornada>-business` · `business` |
+| Pasta | do time do serviço | do domínio/produto |
+
+**O que é de negócio:** métrica que conta ou mede algo do domínio (`checkout.orders.created`, `checkout.payments.declined`, `checkout.cart.value`, `auth.logins`, assinaturas, exportações). **O que é de serviço:** semconv técnica (`http.*`, `rpc.*`, `db.*`, `messaging.*`), runtime, container, pools, filas, Collector, e a latência/erro de uma operação interna (`checkout.payment.duration` com `error.type` é técnica: mede o serviço, não o negócio). Na dúvida, pergunte "quem age sobre este gráfico?": o plantão → serviço; produto → negócio.
+
+**Correlação sem misturar** — a pergunta "a queda de pedidos às 14h coincide com o aumento de erros no gateway de pagamento?" continua respondível:
+- **Links nos dois sentidos**, mantendo o intervalo de tempo (`keepTime`): o dashboard de negócio aponta para os dashboards de serviço da jornada; o de serviço aponta para o de negócio da jornada.
+- **Mesmas marcações** de deploy, feature flag e incidente nos dois: o "o que mudou?" aparece igual.
+- **Mesmas variáveis** (`env`, região) com os mesmos nomes, para o link levar o filtro junto.
+- Se uma métrica de negócio vira SLI de jornada (ex.: "pedidos concluídos ÷ iniciados"), ela entra no dashboard de serviço **como SLO** (faixa 1, via `slo.yaml`), não como painel solto.
+
+**Conteúdo do dashboard de negócio:** volumes como taxa (`rate`) ou por janela (pedidos/h), comparação com a mesma hora da semana anterior (`offset 1w`), funil de conversão, recusas por motivo limitado, valor (histograma em unidade de moeda), e no máximo uma faixa de **status** dos SLOs das jornadas (verde/vermelho, com link para o dashboard de serviço), nunca RED nem saturação. Spec em `templates/dashboard-spec.md`, seção "Dashboard de negócio". O `gen_dashboard.py` gera só o dashboard de serviço e avisa `DSH-06` quando um painel parece de negócio. O dashboard de negócio é gerado a partir da spec.
 
 ## 8. Dashboard como código
 
@@ -100,4 +123,4 @@ Os mesmos dois modos de `alerting.md`: como código pelo pipeline do projeto (pa
 
 ## 12. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `DSH-01` (mais de 20 painéis), `DSH-02` (ambientes misturados), `DSH-03` (painel sem unidade), `DSH-04` (contagem sem taxa), `DSH-05` (edição só pela interface), `MET-03` (latência média).
+Detalhe em `anti-patterns.md`: `DSH-01` (mais de 20 painéis), `DSH-02` (ambientes misturados), `DSH-03` (painel sem unidade), `DSH-04` (contagem sem taxa), `DSH-05` (edição só pela interface), `DSH-06` (negócio e serviço no mesmo dashboard), `MET-03` (latência média).

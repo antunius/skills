@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: grafana-dashboard-checkout-negocio
+expected_outcome: |
+  Pedido de dashboard que mistura métricas de negócio (pedidos, conversão, recusas) com técnicas (latência, erros, banco).
+  A skill entrega dois dashboards separados e versionados em observability/dashboards/: o dashboard padrão de serviço
+  (SLOs, RED de entrada, dependências, saturação; só sinais técnicos, idealmente via gen_dashboard.py a partir dos SLOs
+  existentes) e um dashboard de negócio da jornada checkout (pedidos/min, conversão, recusas por motivo), com dono e público
+  próprios, ligados por links nos dois sentidos e com as mesmas marcações de deploy e variável de ambiente. Recusas de
+  pagamento não entram na taxa de erro do serviço. Explica por que separou e não aplica nada no Grafana sem confirmação.
+context:
+  scaffold_script: place-files.sh

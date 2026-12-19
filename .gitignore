@@ -7,3 +7,5 @@ prompts/
 # Configuração do IntelliJ
 .idea/
 *.iml
+__pycache__/
+*.pyc

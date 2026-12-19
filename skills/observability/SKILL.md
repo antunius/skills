@@ -97,10 +97,11 @@ Reconheça o modo pelo pedido, explícito ou não.
 
 ### `dashboard`
 - **Pedidos típicos:** "monta um dashboard", "o que colocar no Grafana?".
-- **Passos:** pergunta e público → dashboard padrão de serviço (sempre) → específicos → spec neutra → formato do backend. Grafana + Prometheus/Mimir em projeto sem formato próprio: preencha `dashboard.yaml` e gere o JSON com `scripts/gen_dashboard.py`.
+- **Passos:** pergunta e público → separe serviço de negócio → dashboard padrão de serviço (sempre, só sinais técnicos) → específicos técnicos → dashboard de negócio por jornada (se pedido ou se houver métricas de negócio) → spec neutra → formato do backend. Grafana + Prometheus/Mimir em projeto sem formato próprio: preencha `dashboard.yaml` e gere o JSON do dashboard de serviço com `scripts/gen_dashboard.py`.
+- **Serviço ≠ negócio:** um dashboard, uma pergunta, um público. Pedidos, conversão, receita, recusas e logins **nunca** entram no dashboard de serviço. Vão para `<jornada>-business`, com links nos dois sentidos e as mesmas marcações (`dashboards.md` §7, `DSH-06`). Se o usuário pedir para misturar, explique o custo e proponha o link. Se insistir, faça um dashboard à parte, sem mexer no padrão de serviço.
 - **Leia:** `dashboards.md`, `backends/<y>.md`.
-- **Entrega:** `observability/dashboards/` (spec + formato do backend, versionado).
-- **Checklist:** [ ] percentis, nunca média · [ ] erro como taxa · [ ] unidade em todo painel · [ ] deploys marcados · [ ] links até trace e logs.
+- **Entrega:** `observability/dashboards/` (spec + formato do backend, versionado); dashboards de negócio em `observability/dashboards/business/`.
+- **Checklist:** [ ] percentis, nunca média · [ ] erro como taxa · [ ] unidade em todo painel · [ ] deploys marcados · [ ] links até trace e logs · [ ] nenhum painel de negócio no dashboard de serviço (e nenhum técnico no de negócio) · [ ] link entre os dois.
 
 ### `debug`
 - **Pedidos típicos:** "a latência subiu", "por que esse erro?", "não vejo os dados no Grafana".
@@ -145,7 +146,8 @@ Templates em `templates/` são modelos: copie para o projeto e preencha, nunca e
    ├── attributes.yaml        # catálogo de atributos (lido pelo lint_metrics.py)
    ├── budget.yaml            # orçamento de cardinalidade (lido pelo lint_metrics.py)
    ├── audits/AAAA-MM-DD.md
-   ├── slo/  alerts/  dashboards/  runbooks/
+   ├── slo/  alerts/  runbooks/
+   ├── dashboards/            # serviço: <serviço>.dashboard.yaml + grafana/; negócio: business/
    └── collector/             # otel-collector*.yaml, docker-compose local
    ```
 3. Fora dessa pasta, só o código de instrumentação. Informe os caminhos criados.
@@ -185,5 +187,5 @@ Artefatos (alertas, runbooks) seguem o idioma do projeto; na dúvida, inglês. A
 
 - Depurar um bug sem relação com telemetria → `debugging-wizard`.
 - Métricas do Vercel com `@vercel/functions` → `vercel:custom-metrics`.
-- Gráficos de dados de negócio para relatório → `dataviz`.
+- Gráficos de dados de negócio para relatório (dados do data warehouse, planilha, BI) → `dataviz`. Dashboard de negócio no backend de observabilidade, feito com métricas de negócio emitidas pelo serviço, é desta skill, mas sempre separado do dashboard de serviço.
 - Pipelines de CI/CD em geral → `devops-engineer`.

@@ -302,6 +302,11 @@ Ajuste a severidade ao contexto quando houver motivo (ex.: `MET-03` em métrica 
 - **Por quê:** mudanças se perdem ou são sobrescritas.
 - **Correção:** dashboard como código; exportar e versionar. Origem: `dashboards.md`.
 
+**DSH-06 · Negócio e serviço no mesmo dashboard · médio**
+- **Detectar:** dashboard de serviço (`<serviço>-overview`, RED/USE/SLO) com painéis de métricas de domínio (pedidos, conversão, receita, recusas, logins); ou dashboard de negócio com RED, saturação, pools ou CPU; dashboard sem pergunta e público únicos.
+- **Por quê:** o dashboard de serviço deixa de ser igual em todos os serviços e o plantão perde tempo com ruído; produto não sabe ler p99. Erro de negócio (recusa) ao lado da taxa de erro parece incidente.
+- **Correção:** dois dashboards, com dono, público, pasta e tags próprios, ligados por link com `keepTime` e as mesmas marcações e variáveis. Métrica de negócio que é SLI de jornada entra no de serviço como SLO, não como painel. Origem: `dashboards.md` §7.
+
 ## COL — Collector
 
 **COL-01 · Sem `memory_limiter` ou fora da ordem · crítico**
