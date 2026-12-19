@@ -55,12 +55,53 @@ Cada painel: **pergunta** · **sinal/métrica** · **agregação** · **atributo
 
 | # | Painel | Conteúdo |
 |---|---|---|
-| 14 | Links | traces do serviço (filtro de erro), logs do serviço, runbooks, `coverage.md` |
+| 14 | Links | traces do serviço (filtro de erro), logs do serviço, runbooks, `coverage.md`, dashboard de negócio da jornada |
 
 ---
 
-## Painéis específicos (adicione abaixo)
+## Painéis específicos técnicos (adicione abaixo)
+
+> Só sinais técnicos do serviço (filas, caches, jobs, chamadas internas). Métricas de negócio (pedidos,
+> conversão, receita, recusas, logins) **não** entram aqui: vão para o dashboard de negócio abaixo (`DSH-06`).
 
 | # | Painel | Pergunta | Métrica / agregação | Atributos | Visualização | Unidade | Limites | O que observar | Links |
 |---|---|---|---|---|---|---|---|---|---|
 | | | | | | | | | | |
+
+---
+
+# Dashboard de negócio: <jornada> (documento separado; não junte com o de serviço)
+
+> Copie esta parte para `observability/dashboards/business/<jornada>.md`. Uma jornada pode depender de vários
+> serviços. Este dashboard mostra se o produto funciona, não onde o serviço quebrou. Referência: `references/dashboards.md` §7.
+
+| | |
+|---|---|
+| **UID** | `<jornada>-business` |
+| **Pergunta** | <"O checkout está vendendo normalmente?"> |
+| **Público** | <produto, negócio> |
+| **Dono** | <time de produto/domínio> |
+| **Pasta / tags** | <domínio> · `business`, `<jornada>` |
+| **Variáveis** | `env` (padrão `production`), `region`, com os mesmos nomes do dashboard de serviço |
+| **Marcações** | as mesmas do dashboard de serviço: deploys, feature flags, incidentes |
+| **Links** (com `keepTime`) | dashboards de serviço da jornada (`<serviço>-overview` de cada um) |
+
+### Faixa 1: volume e tendência
+
+| # | Painel | Métrica / agregação | Visualização | Unidade | O que observar |
+|---|---|---|---|---|---|
+| 1 | Pedidos criados | taxa de `checkout.orders.created` vs mesma hora há 1 semana (`offset 1w`) | timeseries | {order}/min | queda contra a semana anterior sem queda de tráfego |
+| 2 | Conversão | concluídos ÷ iniciados | timeseries | % | queda depois de deploy ou flag (marcação) |
+| 3 | Valor dos pedidos | p50/p95 de `checkout.cart.value` | timeseries | moeda | mudança brusca de ticket |
+
+### Faixa 2: resultado por motivo
+
+| # | Painel | Métrica / agregação | Atributos | Visualização | Unidade | O que observar |
+|---|---|---|---|---|---|---|
+| 4 | Recusas por motivo | taxa de `checkout.payments.declined` ÷ tentativas | `checkout.decline.reason` | timeseries | % | um motivo novo dominando = parceiro/regra mudou |
+
+### Faixa 3: status técnico (opcional, no máximo uma faixa)
+
+| # | Painel | Conteúdo | O que observar |
+|---|---|---|---|
+| 5 | SLOs da jornada | status verde/vermelho de cada SLO, com link para o `<serviço>-overview` | vermelho: abra o dashboard de serviço. Aqui **não** entram RED, latência, saturação nem CPU |

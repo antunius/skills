@@ -74,6 +74,54 @@ class TestConfig(unittest.TestCase):
         self.assertIn("viz", errors)
 
 
+class TestBusinessSeparation(unittest.TestCase):
+    """DSH-06: dashboard de serviço não leva métrica de negócio."""
+
+    def test_template_has_no_business_panels(self):
+        self.assertEqual(gen_dashboard.business_warnings(template_config()), [])
+
+    def test_business_panel_warns(self):
+        cfg = dict(template_config(), panels=[{
+            "title": "Pedidos por minuto", "unit": "short", "description": "x",
+            "expr": "sum(rate(checkout_orders_created_total{ {{selector}} }[5m]))"}])
+        warnings = gen_dashboard.business_warnings(cfg)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("DSH-06", warnings[0])
+        self.assertIn("checkout_orders_created_total", warnings[0])
+
+    def test_business_in_queries_list_warns(self):
+        cfg = dict(template_config(), panels=[{
+            "title": "Logins", "unit": "short", "description": "x",
+            "queries": [{"expr": "sum(rate(http_server_request_duration_seconds_count{ {{selector}} }[5m]))"},
+                        {"expr": "sum(rate(auth_logins_total{ {{selector}} }[5m]))"}]}])
+        warnings = gen_dashboard.business_warnings(cfg)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("auth_logins_total", warnings[0])
+        self.assertNotIn("http_server", warnings[0])
+
+    def test_technical_panels_do_not_warn(self):
+        cfg = dict(template_config(), panels=[
+            {"title": "Latência do pagamento", "unit": "s", "description": "x",
+             "expr": "histogram_quantile(0.95, sum by (le) (rate(checkout_payment_duration_seconds_bucket[5m])))"},
+            {"title": "Alvos", "unit": "short", "description": "x", "expr": "sum(up{job=\"checkout\"})"},
+            {"title": "Lag", "unit": "short", "description": "x",
+             "expr": "sum by (topic) (kafka_consumergroup_lag{group=\"x\"}) offset 1h"}])
+        self.assertEqual(gen_dashboard.business_warnings(cfg), [])
+
+    def test_technical_prefixes_silence(self):
+        panel = {"title": "Cache", "unit": "short", "description": "x",
+                 "expr": "sum(rate(cache_hits_total{ {{selector}} }[5m]))"}
+        cfg = dict(template_config(), panels=[panel])
+        self.assertEqual(len(gen_dashboard.business_warnings(cfg)), 1)
+        cfg["technical_prefixes"] = ["cache_"]
+        self.assertEqual(gen_dashboard.validate(cfg), [])
+        self.assertEqual(gen_dashboard.business_warnings(cfg), [])
+
+    def test_technical_prefixes_must_be_list(self):
+        cfg = dict(template_config(), technical_prefixes="cache_")
+        self.assertTrue(any("technical_prefixes" in e for e in gen_dashboard.validate(cfg)))
+
+
 class TestQueries(unittest.TestCase):
     def setUp(self):
         self.cfg = template_config()

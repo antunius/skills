@@ -81,5 +81,12 @@ links:
     url: /explore?left={"datasource":"loki","queries":[{"expr":"{service_name=\"checkout\"}"}]}
   - title: Runbooks
     url: https://git.example.com/checkout/tree/main/observability/runbooks
+  - title: Negócio — checkout                # dashboard de negócio da jornada (separado; DSH-06)
+    url: /d/checkout-business
 
-panels: []   # painéis específicos (mesmo formato de saturation); entram numa faixa própria
+# Painéis específicos TÉCNICOS (mesmo formato de saturation); entram numa faixa própria.
+# Métricas de negócio (pedidos, conversão, receita, recusas, logins) não entram aqui: vão para o dashboard
+# de negócio da jornada (references/dashboards.md §7). O gerador avisa DSH-06 quando um painel usa métrica que
+# não parece técnica; se ela for técnica (ex.: métrica interna de cache), declare o prefixo abaixo.
+technical_prefixes: []          # opcional: prefixos extras tratados como técnicos, ex.: [cache_, worker_]
+panels: []

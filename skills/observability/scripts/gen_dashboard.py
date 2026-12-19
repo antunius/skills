@@ -19,6 +19,9 @@ RED de entrada (taxa por rota, erro por error.type, p50/p95/p99, heatmap, rotas 
 dependência (erro e p95, críticas primeiro) → saturação → painéis específicos. Variáveis $env (+ $version),
 marcação de deploys (tags deploy + serviço) e links no topo.
 
+Só sinais técnicos: painel livre com métrica que parece de negócio gera aviso DSH-06 (dashboard de negócio é
+separado; references/dashboards.md §7). Prefixos técnicos próprios: campo 'technical_prefixes' do YAML.
+
 Códigos de saída: 0 ok · 1 --check encontrou diferença · 2 erro de configuração ou SDK ausente.
 """
 from __future__ import annotations
@@ -48,6 +51,19 @@ RATE_FUNCS = re.compile(r"\b(rate|irate|increase|delta|idelta|deriv)\s*\(")
 COUNTER_SERIES = re.compile(
     r"\b[a-zA-Z_:][a-zA-Z0-9_:]*(_total|_bucket|_(seconds|milliseconds|bytes|ratio)_(count|sum))\b")
 AVG_LATENCY = re.compile(r"_sum\b[^/]*\)\s*/\s*[^/]*_count\b", re.S)
+# DSH-06: o dashboard de serviço só tem sinais técnicos. Métrica cujo nome não casa com nenhum destes prefixos
+# (semconv técnica, runtime, infra) nem termina em unidade técnica é tratada como provável métrica de negócio.
+TECHNICAL_PREFIXES = (
+    "http_", "rpc_", "grpc_", "db_", "messaging_", "kafka_", "rabbitmq_", "redis_", "dns_", "tls_",
+    "process_", "system_", "container_", "kube_", "k8s_", "node_", "machine_", "cpu_", "memory_",
+    "jvm_", "go_", "python_", "nodejs_", "v8js_", "dotnet_", "aspnetcore_", "kestrel_", "ruby_", "beam_",
+    "erlang_", "rust_", "hikaricp_", "tomcat_", "executor_", "thread_", "otelcol_", "otel_", "prometheus_",
+    "nginx_", "envoy_", "haproxy_", "istio_", "gen_ai_", "faas_", "scrape_",
+)
+TECHNICAL_SUFFIX = re.compile(r"_(seconds|milliseconds|bytes|ratio|percent)(_bucket|_count|_sum|_total)?$")
+METRIC_REF = re.compile(r"\b([a-zA-Z_:][a-zA-Z0-9_:]*)\s*[{\[]")
+PROMQL_WORDS = {"by", "without", "on", "ignoring", "group_left", "group_right", "offset", "bool"}
+TECHNICAL_NAMES = {"up", "scrape_duration_seconds", "scrape_samples_scraped"}
 BURN_FAST, BURN_SLOW = 14.4, 6.0
 
 
@@ -112,6 +128,9 @@ def validate(cfg: Any) -> List[str]:
     for section in ("saturation", "panels"):
         for i, p in enumerate(cfg.get(section) or []):
             errors.extend(_validate_panel(p, f"{section}[{i}]"))
+    tp = cfg.get("technical_prefixes")
+    if tp is not None and not (isinstance(tp, list) and all(isinstance(x, str) and x for x in tp)):
+        errors.append("'technical_prefixes' precisa ser uma lista de prefixos (texto)")
     for i, link in enumerate(cfg.get("links") or []):
         if not isinstance(link, dict) or not link.get("title") or not link.get("url"):
             errors.append(f"links[{i}]: 'title' e 'url' são obrigatórios")
@@ -254,6 +273,36 @@ def lint_expr(expr: str) -> List[str]:
     if AVG_LATENCY.search(expr):
         problems.append("MET-03: _sum / _count é latência média — use histogram_quantile")
     return problems
+
+
+def business_warnings(cfg: Dict[str, Any]) -> List[str]:
+    """DSH-06: painéis livres (saturation/panels) que usam métrica com cara de negócio.
+
+    Heurística: uma métrica é técnica se o nome começa com um prefixo técnico (TECHNICAL_PREFIXES +
+    technical_prefixes do YAML) ou termina em unidade técnica (_seconds, _bytes, _ratio). O resto
+    (ex.: checkout_orders_created_total, auth_logins_total) gera aviso: vai para o dashboard de negócio.
+    """
+    extra = tuple(str(x) for x in (cfg.get("technical_prefixes") or []))
+    prefixes = TECHNICAL_PREFIXES + extra
+    warnings = []
+    for section in ("saturation", "panels"):
+        for p in cfg.get(section) or []:
+            if not isinstance(p, dict):
+                continue
+            exprs = [p.get("expr")] + [x.get("expr") for x in p.get("queries") or [] if isinstance(x, dict)]
+            names = set()
+            for expr in exprs:
+                for name in METRIC_REF.findall(str(expr or "").replace("{{selector}}", "")):
+                    if name in PROMQL_WORDS or name in TECHNICAL_NAMES or name.startswith(prefixes) or TECHNICAL_SUFFIX.search(name):
+                        continue
+                    names.add(name)
+            if names:
+                warnings.append(
+                    f"DSH-06: painel '{p.get('title') or '?'}' ({section}) usa {', '.join(sorted(names))}, "
+                    f"que parece métrica de negócio. Mova para o dashboard de negócio da jornada e deixe só um "
+                    f"link aqui (references/dashboards.md §7). Se for técnica, inclua o prefixo em "
+                    f"'technical_prefixes'")
+    return warnings
 
 
 # --------------------------------------------------------------------------- dashboard (SDK)
@@ -536,6 +585,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         cfg = load_config(args.config)
         slos, warnings = load_slos(_slo_paths(cfg, args.config, args.slo))
+        warnings += business_warnings(cfg)
         result = build(cfg, slos)
     except (ConfigError, obs_yaml.YamlError, OSError) as exc:
         print(f"erro: {exc}", file=sys.stderr)
