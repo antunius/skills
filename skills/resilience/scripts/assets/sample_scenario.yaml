@@ -1,0 +1,58 @@
+# Cenário válido (chaos.py scenario validate → exit 0): frete a 3 s e cobrança duplicada.
+name: frete-lento
+description: "Frete responde em 3 s; o checkout precisa degradar para frete estimado sem duplicar cobrança"
+maturity: L2
+target: http://localhost:8080
+hypothesis: "Com o frete a 3s, POST /checkout responde < 1500 ms com frete estimado e erro < 1%"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: toxic
+    proxy: frete
+    toxic: latency
+    stream: downstream
+    attributes: {latency: 3000, jitter: 200}
+  - type: wiremock
+    url: http://localhost:8089
+    mapping: {request: {method: POST, urlPath: /cotacoes}, response: {status: 503}}
+  - type: docker
+    action: pause
+    container: app-worker
+    when: during
+    delay_s: 2
+  - type: kafka-publish
+    broker: localhost:9092
+    topic: pagamentos
+    via: kcat
+    messages:
+      - {key: conta-1, value: '{"eventId":"e-1","contaId":"conta-1","valor":100}'}
+    repeat: 2
+load:
+  method: POST
+  path: /checkout
+  headers: {Content-Type: application/json}
+  body: {pedidoId: p-1, valor: 100}
+  requests: 200
+  concurrency: 20
+  client_timeout_s: 10
+  retries: 1
+  idempotency_key: same
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 1500
+  expect_status: [200, 201]
+invariants:
+  - name: no máximo 1 cobrança por pedido
+    sql: "select count(*) from cobranca where pedido_id = 'p-1'"
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 1
+  - name: estoque nunca negativo
+    http: GET http://localhost:8080/estoque/42
+    json_path: quantidade
+    expect_min: 0

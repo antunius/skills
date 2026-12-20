@@ -1,0 +1,48 @@
+# Timeout do cliente com sucesso no servidor: o cliente desiste em 1 s e refaz, mas o servidor já concluiu
+# (ou ainda está concluindo) o efeito da primeira tentativa. Domínio: references/faults/business-rules.md
+# Injeção: o load passa pelo proxy "app" do Toxiproxy (localhost:18080 -> app:8080). Um toxic latency na
+# RESPOSTA (downstream) segura a resposta por ~2 s: a app recebe a requisição na hora e grava o efeito, mas o
+# cliente só veria a resposta depois do seu timeout de 1 s. O cliente refaz até 3 vezes com o MESMO
+# Idempotency-Key (é a mesma requisição lógica).
+# Sem proteção: cada retry vira uma cobrança nova. Com proteção: idempotency key no servidor (o retry recebe
+# a resposta guardada, ou 409 enquanto a primeira ainda está IN_PROGRESS).
+# Pré-requisito: app no compose como serviço "app" (o proxy aponta para app:8080); app na máquina: troque o
+# upstream do proxy "app" no toxiproxy.json para host.docker.internal:8080.
+name: timeout-cliente-com-retry
+description: "Resposta da app atrasada 2 s pelo proxy; cliente com timeout de 1 s e 3 retries com a mesma chave; uma cobrança só"
+maturity: L2
+target: http://localhost:18080                     # proxy "app" (NÃO a porta direta 8080)  # AJUSTE se mudar a porta
+hypothesis: "Com a resposta atrasada em 2000 ms e o cliente desistindo em 1 s e refazendo 3 vezes com a mesma chave, existe exatamente 1 cobrança para o pedido"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # AJUSTE
+abort:
+  max_error_rate: 1.0                              # o cliente vai ver timeouts por desenho; quem decide é a invariante
+  max_p99_ms: 30000
+  min_requests: 20                                 # com 1 requisição o aborto não chega a avaliar; a falha é curta
+faults:
+  - type: toxic
+    proxy: app
+    toxic: latency
+    stream: downstream                             # atrasa só a resposta: o servidor processa normalmente
+    toxicity: 1.0
+    attributes: {latency: 2000, jitter: 0}         # AJUSTE: sempre maior que client_timeout_s
+    # Alternativa: toxic: timeout com attributes: {timeout: 0} (a resposta nunca chega ao cliente).
+load:
+  method: POST
+  path: /pagamentos                                # AJUSTE
+  headers: {Content-Type: application/json}
+  body: {pedidoId: p-timeout-1, valor: 100}        # AJUSTE
+  requests: 1                                      # uma requisição lógica...
+  concurrency: 1
+  client_timeout_s: 1                              # ...que o cliente abandona em 1 s...
+  retries: 3                                       # ...e refaz 3 vezes com a mesma chave
+  idempotency_key: unique                          # uma chave por requisição lógica, repetida nos retries
+assertions:
+  expect_status: [200, 201, 409]
+invariants:
+  - name: exatamente 1 cobrança apesar dos retries do cliente
+    sql: "select count(*) from cobranca where pedido_id = 'p-timeout-1'"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app   # Postgres DIRETO
+    expect: 1

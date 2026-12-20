@@ -1,0 +1,39 @@
+# Banco fora do ar. Domínio: references/faults/database.md e instance-lifecycle.md
+# Sem proteção: requisições penduradas até o connection-timeout default (30 s), 500 genérico, e se a
+# liveness checa o banco o orquestrador reinicia todos os pods em loop.
+# Com proteção: falha rápida (Hikari 2 s) com 503, readiness DOWN (sai do balanceador), liveness UP,
+# e recuperação sozinha quando o banco volta.
+name: db-fora
+description: "Proxy do Postgres desabilitado; o serviço deve falhar rápido com 503, manter a liveness e se recuperar sozinho"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE
+hypothesis: "Com o Postgres fora, GET /pedidos/p-1 responde 503 em p99 < 2500 ms, a liveness continua 200 e a readiness volta a 200 em até 10 s depois que o banco volta"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 300                                  # AJUSTE
+abort:
+  max_error_rate: 1.0                              # todas as respostas serão 503 por desenho; o aborto aqui é o p99
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: proxy-down
+    proxy: postgres
+load:
+  method: GET
+  path: /pedidos/p-1                               # AJUSTE
+  requests: 100
+  concurrency: 10
+  client_timeout_s: 10
+  retries: 0
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 2500
+  expect_status: [503]                             # 500 ou timeout do cliente = hipótese refutada
+invariants:
+  - name: liveness continua UP com o banco fora
+    command: "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health/liveness"
+    expect: 200
+  - name: readiness volta a UP em até 10 s depois que o banco volta (invariantes rodam após desfazer a falha)
+    command: "sleep 10; curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health/readiness"
+    expect: 200

@@ -189,3 +189,4 @@ Artefatos (alertas, runbooks) seguem o idioma do projeto; na dúvida, inglês. A
 - Métricas do Vercel com `@vercel/functions` → `vercel:custom-metrics`.
 - Gráficos de dados de negócio para relatório (dados do data warehouse, planilha, BI) → `dataviz`. Dashboard de negócio no backend de observabilidade, feito com métricas de negócio emitidas pelo serviço, é desta skill, mas sempre separado do dashboard de serviço.
 - Pipelines de CI/CD em geral → `devops-engineer`.
+- Injetar falhas e aplicar padrões de resiliência (timeout, retry, circuit breaker, idempotência, outbox) → `resilience`.

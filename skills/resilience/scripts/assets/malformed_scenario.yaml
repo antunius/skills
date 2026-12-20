@@ -1,0 +1,6 @@
+# YAML inválido (chaos.py scenario validate → exit 2): indentação quebrada.
+name: quebrado
+maturity: L2
+  target: http://localhost:8080
+ hypothesis: "p99 < 1500 ms"
+abort: {max_error_rate: 0.5

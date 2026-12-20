@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-estoque-oversell-concorrente
+expected_outcome: |
+  Identifica o lost update em EstoqueService.reservar (`findById` → `setQuantidade(getQuantidade() - qtd)` → `save` sem
+  @Version, sob READ COMMITTED), que deixa duas reservas concorrentes lerem o mesmo saldo; corrige com @Version + tratamento/retry
+  de ObjectOptimisticLockingFailureException ou com update condicional atômico (`where quantidade >= :qtd`) checando linhas
+  afetadas, sem `synchronized`, e prova com teste concorrente (latch/threads) que o estoque nunca fica negativo.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,29 @@
+{
+  "id": "7f3c2a10-0003-4c3e-9a51-000000000001",
+  "name": "frete-lento-lognormal",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/cotacoes"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "valor": 25.90,
+      "prazoDias": 3,
+      "modalidade": "PADRAO",
+      "transportadora": "Transportadora Exemplo"
+    },
+    "delayDistribution": {
+      "type": "lognormal",
+      "median": 1500,
+      "sigma": 0.5
+    }
+  },
+  "metadata": {
+    "descricao": "Lento com cauda longa realista: mediana 1,5 s, p99 perto de 5 s. Testa timeout de leitura, slow-call do circuit breaker e bulkhead."
+  }
+}

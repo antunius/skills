@@ -1,0 +1,97 @@
+# Profile "chaos": aponta as dependências para o Toxiproxy e deixa o Chaos Monkey pronto (DESLIGADO).
+# Copie para src/main/resources/application-chaos.yaml (ou src/test/resources) e rode com
+#   --spring.profiles.active=chaos   ou   SPRING_PROFILES_ACTIVE=chaos
+# NUNCA ative em produção.
+#
+# Chaos Monkey for Spring Boot só carrega com o profile "chaos-monkey" ativo. Para que "chaos" já o traga,
+# declare um grupo no application.yaml PRINCIPAL (não aqui: arquivo de profile não pode incluir profiles):
+#   spring.profiles.group.chaos: chaos-monkey
+# A dependência de.codecentric:chaos-monkey-spring-boot precisa estar no classpath (confira a versão
+# compatível com o seu Spring Boot). Sem ela, o bloco "chaos:" abaixo é só ignorado.
+#
+# Endereços abaixo = app rodando NA MÁQUINA. App no compose: o serviço "app" do docker-compose.chaos.yaml
+# sobrescreve com toxiproxy:15432 etc. via variáveis de ambiente.
+
+spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 20s # tempo máximo de drenagem; menor que o stop_grace_period/terminationGracePeriod
+  datasource:
+    url: jdbc:postgresql://localhost:15432/app?options=-c%20statement_timeout=5000   # AJUSTE: banco; porta = proxy "postgres"
+    username: app                                       # AJUSTE
+    password: app                                       # AJUSTE
+    hikari:
+      connection-timeout: 2000      # ms para obter conexão do pool; com o banco fora, falha em 2 s em vez de 30 s
+      maximum-pool-size: 10
+      validation-timeout: 1000
+  data:
+    redis:
+      host: localhost
+      port: 16379                   # proxy "redis"
+      timeout: 200ms                # comando; cache lento deve cair para a origem rápido
+      connect-timeout: 500ms
+  kafka:
+    bootstrap-servers: localhost:9092   # Kafka direto (ver ressalva do advertised listener no compose)
+    producer:
+      properties:
+        max.block.ms: 2000          # send() não bloqueia 60 s com o broker fora
+        delivery.timeout.ms: 10000
+        request.timeout.ms: 3000
+
+# AJUSTE: use os nomes de propriedade do projeto para as URLs dos clientes HTTP.
+frete:
+  url: http://localhost:8666        # proxy "frete" -> WireMock
+pagamento:
+  url: http://localhost:8089        # WireMock direto (sem proxy); crie um proxy no toxiproxy.json se for injetar rede aqui
+
+chaos:
+  monkey:
+    enabled: false                  # liga em tempo de execução: POST /actuator/chaosmonkey/enable (o chaos.py faz isso)
+    watcher:                        # onde os assaults podem acontecer
+      controller: false
+      rest-controller: false
+      service: true
+      repository: true
+      component: false
+      rest-template: false
+      web-client: false
+    assaults:                       # tudo desligado; o cenário liga o que precisa via /actuator/chaosmonkey/assaults
+      level: 5                      # 1 a cada 5 chamadas observadas
+      latency-active: false
+      latency-range-start: 1000
+      latency-range-end: 3000
+      exceptions-active: false
+      kill-application-active: false
+      memory-active: false
+      cpu-active: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus,chaosmonkey,circuitbreakers,circuitbreakerevents,retries,bulkheads,ratelimiters
+  endpoint:
+    chaosmonkey:
+      enabled: true                 # Spring Boot 3.4+: troque por "access: unrestricted"
+    health:
+      show-details: always          # só no profile chaos: ajuda a ver qual dependência caiu
+      probes:
+        enabled: true               # /actuator/health/liveness e /readiness também fora do Kubernetes
+      group:
+        liveness:
+          include: livenessState    # NUNCA db/redis/kafka: dependência fora não pode reiniciar o pod
+        readiness:
+          include: readinessState,db
+  health:
+    circuitbreakers:
+      enabled: true                 # aparece no /health, mas mantenha fora da liveness (ver resilience4j.application.yaml)
+  metrics:
+    tags:
+      application: ${spring.application.name:app}
+
+server:
+  shutdown: graceful                # termina as requisições em andamento no SIGTERM (ver spring.lifecycle acima)
+
+logging:
+  level:
+    io.github.resilience4j: INFO
+    de.codecentric.spring.boot.chaos.monkey: INFO

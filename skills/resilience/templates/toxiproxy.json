@@ -1,0 +1,26 @@
+[
+  {
+    "name": "frete",
+    "listen": "0.0.0.0:8666",
+    "upstream": "wiremock:8080",
+    "enabled": true
+  },
+  {
+    "name": "postgres",
+    "listen": "0.0.0.0:15432",
+    "upstream": "postgres:5432",
+    "enabled": true
+  },
+  {
+    "name": "redis",
+    "listen": "0.0.0.0:16379",
+    "upstream": "redis:6379",
+    "enabled": true
+  },
+  {
+    "name": "app",
+    "listen": "0.0.0.0:18080",
+    "upstream": "app:8080",
+    "enabled": true
+  }
+]

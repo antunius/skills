@@ -1,0 +1,54 @@
+# SIGTERM durante carga (deploy / rolling restart). Domínio: references/faults/instance-lifecycle.md
+# 20 requisições lentas em andamento quando o contêiner recebe TERM.
+# Sem proteção: requisições em andamento cortadas (conexão resetada), pedidos meio gravados.
+# Com proteção: server.shutdown=graceful + spring.lifecycle.timeout-per-shutdown-phase + stop_grace_period
+# maior que a drenagem; readiness OUT_OF_SERVICE ao receber o sinal.
+# O toxic de latência no Postgres só serve para manter as requisições EM ANDAMENTO no momento do sinal.
+# Pré-requisito: app rodando no compose como chaos-app (serviço "app" comentado no docker-compose.chaos.yaml).
+name: graceful-shutdown
+description: "SIGTERM 1 s após 20 requisições lentas começarem; todas devem terminar com sucesso e ser gravadas"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE
+hypothesis: "Com SIGTERM 1 s depois de 20 POST /pedidos em andamento (cada um levando ~2 s), 100% recebem 201 e os 20 pedidos estão no banco (0 perdidos, 0 pela metade)"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # AJUSTE
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 30000
+  min_requests: 20
+faults:
+  - type: toxic                                    # auxiliar: deixa cada requisição em ~2 s
+    proxy: postgres
+    toxic: latency
+    attributes: {latency: 500, jitter: 0}          # AJUSTE: ~4 idas ao banco por POST = ~2 s
+  - type: docker
+    action: signal
+    container: chaos-app                           # AJUSTE
+    signal: TERM
+    when: during
+    delay_s: 1
+    undo: true                                     # docker start se o contêiner parou
+load:
+  method: POST
+  path: /pedidos                                   # AJUSTE
+  headers: {Content-Type: application/json}
+  body: {clienteId: c-gs-1, valor: 100}            # AJUSTE
+  requests: 20                                     # todas em voo ao mesmo tempo: nenhuma chega depois do sinal
+  concurrency: 20
+  client_timeout_s: 30
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0
+  expect_status: [201]
+invariants:
+  - name: todos os pedidos aceitos foram gravados
+    sql: "select count(*) from pedido where cliente_id = 'c-gs-1' and criado_em > now() - interval '5 minutes'"   # AJUSTE (limpe pedidos de c-gs-1 entre execuções)
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 20
+  - name: nenhum pedido pela metade (sem itens)
+    sql: "select count(*) from pedido p where p.cliente_id = 'c-gs-1' and not exists (select 1 from item_pedido i where i.pedido_id = p.id)"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0

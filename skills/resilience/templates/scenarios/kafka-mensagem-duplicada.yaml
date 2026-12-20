@@ -1,0 +1,33 @@
+# Mensagem Kafka entregue duas vezes (at-least-once). Domínio: references/faults/messaging.md e business-rules.md
+# Sem proteção: o listener faz saldo = saldo + valor duas vezes.
+# Com proteção: idempotent consumer (inbox: processed_messages com unique no eventId, na MESMA transação do efeito).
+# Sem carga HTTP: publica as mensagens e espera hold_s para o consumer processar.
+name: kafka-mensagem-duplicada
+description: "Cada evento de pagamento é publicado 2 vezes; o efeito deve ser aplicado exatamente uma vez"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE: serviço que consome o tópico
+hypothesis: "Com cada evento publicado 2 vezes, 100% dos 3 eventIds são aplicados exatamente 1 vez (0 lançamentos duplicados) em até 15 s e o saldo bate com a soma dos lançamentos"
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+faults:
+  - type: kafka-publish
+    broker: localhost:9092
+    topic: pagamentos                              # AJUSTE
+    via: kcat                                      # ou docker:<contêiner> com kafka-console-producer no PATH
+    messages:                                      # AJUSTE: formato real do evento; a chave é o id do agregado
+      - {key: conta-1, value: '{"eventId":"dup-e-1","contaId":"conta-1","valor":100}'}
+      - {key: conta-1, value: '{"eventId":"dup-e-2","contaId":"conta-1","valor":50}'}
+      - {key: conta-1, value: '{"eventId":"dup-e-3","contaId":"conta-1","valor":25}'}
+    repeat: 2
+    order: as-is
+hold_s: 15                                         # tempo para o consumer processar antes das invariantes
+invariants:
+  - name: cada eventId aplicado exatamente uma vez
+    sql: "select count(*) from lancamento where event_id in ('dup-e-1', 'dup-e-2', 'dup-e-3')"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 3
+  - name: saldo igual à soma dos lançamentos
+    sql: "select abs(c.saldo - coalesce(sum(l.valor), 0)) from conta c left join lancamento l on l.conta_id = c.id where c.id = 'conta-1' group by c.saldo"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0

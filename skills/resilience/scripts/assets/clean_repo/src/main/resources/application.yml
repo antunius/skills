@@ -1,0 +1,67 @@
+server:
+  shutdown: graceful
+
+spring:
+  application:
+    name: loja
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  datasource:
+    url: jdbc:postgresql://localhost:5432/loja?options=-c%20statement_timeout=5000
+    username: app
+    hikari:
+      connection-timeout: 2000
+      maximum-pool-size: 10
+  transaction:
+    default-timeout: 10
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      timeout: 200ms
+      connect-timeout: 500ms
+  kafka:
+    bootstrap-servers: localhost:9092
+    producer:
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.block.ms: 2000
+    consumer:
+      group-id: loja
+      enable-auto-commit: false
+    listener:
+      ack-mode: manual
+  cloud:
+    openfeign:
+      client:
+        config:
+          frete:
+            connect-timeout: 500
+            read-timeout: 800
+
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,db
+
+resilience4j:
+  retry:
+    instances:
+      pagamento:
+        max-attempts: 3
+        wait-duration: 200ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        enable-randomized-wait: true
+  circuitbreaker:
+    instances:
+      pagamento:
+        sliding-window-size: 20
+        failure-rate-threshold: 50

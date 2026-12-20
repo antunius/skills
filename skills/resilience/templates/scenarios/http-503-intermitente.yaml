@@ -1,0 +1,43 @@
+# 503 intermitente (metade das chamadas falha). Domínio: references/faults/http-dependency.md
+# Sem proteção: metade dos checkouts falha. Com proteção: retry com backoff + jitter absorve a falha
+# transitória (o endpoint do frete é uma consulta, logo idempotente), dentro do orçamento de tempo.
+name: http-503-intermitente
+description: "WireMock alterna 503 e 200 no frete; o retry deve absorver sem estourar o orçamento"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE
+hypothesis: "Com 50% de 503 no frete, POST /checkout tem erro < 1% e p99 < 2000 ms, com no máximo 2 tentativas por chamada"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # AJUSTE
+abort:
+  max_error_rate: 0.6
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: wiremock
+    url: http://localhost:8089
+    # Arquivo com dois stubs (falha e sucesso) num cenário com estado; caminho relativo a ESTE arquivo.
+    mapping_file: ../wiremock/mappings/frete-503-intermitente.json
+load:
+  method: POST
+  path: /checkout                                  # AJUSTE
+  headers: {Content-Type: application/json}
+  body: {clienteId: c-1, itens: [{sku: SKU-1, quantidade: 1}], cep: "01001000"}   # AJUSTE
+  requests: 200
+  concurrency: 10
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 2000
+  expect_status: [200, 201]
+invariants:
+  - name: nenhum pedido criado sem frete
+    sql: "select count(*) from pedido where frete_valor is null and criado_em > now() - interval '10 minutes'"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: retry não multiplicou chamadas (até 2 por checkout, 200 checkouts)
+    http: "GET http://localhost:8080/actuator/metrics/http.client.requests?tag=uri:/cotacoes"   # AJUSTE: uri do cliente do frete
+    json_path: measurements.0.value
+    expect_max: 400
