@@ -1,0 +1,32 @@
+# Mensagem envenenada (não desserializa). Domínio: references/faults/messaging.md
+# Sem proteção: o consumer entra em loop na mesma mensagem, a partição para e o lag cresce sem fim.
+# Com proteção: ErrorHandlingDeserializer + DefaultErrorHandler com DeadLetterPublishingRecoverer;
+# exceções não recuperáveis vão direto para o DLT e a partição segue.
+name: kafka-poison-pill
+description: "Uma mensagem inválida entre duas válidas; a inválida vai para o DLT e a seguinte é processada"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE
+hypothesis: "Com 1 mensagem inválida no meio, em até 20 s a mensagem seguinte é aplicada (1 lançamento) e pelo menos 1 mensagem chega a pagamentos-dlt"
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+faults:
+  - type: kafka-publish
+    broker: localhost:9092
+    topic: pagamentos                              # AJUSTE
+    via: kcat
+    messages:
+      - {key: conta-2, value: '{"eventId":"pp-e-1","contaId":"conta-2","valor":10}'}
+      - {key: conta-2, value: 'isto-nao-e-json'}
+      - {key: conta-2, value: '{"eventId":"pp-e-2","contaId":"conta-2","valor":20}'}
+    repeat: 1
+    order: as-is
+hold_s: 20
+invariants:
+  - name: mensagem depois da poison pill foi processada (partição não travou)
+    sql: "select count(*) from lancamento where event_id = 'pp-e-2'"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 1
+  - name: poison pill foi para o DLT
+    command: "kcat -b localhost:9092 -t pagamentos-dlt -C -o beginning -e -q | wc -l"   # AJUSTE: nome do DLT (Spring Kafka 3: <topic>-dlt)
+    expect_min: 1

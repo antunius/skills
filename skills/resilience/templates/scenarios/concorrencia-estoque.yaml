@@ -1,0 +1,46 @@
+# Atualização concorrente (oversell / lost update). Domínio: references/faults/business-rules.md e database.md
+# Estoque inicial 10; 100 reservas de 1 unidade com 50 concorrentes.
+# Sem proteção: findById -> decrementa -> save sem @Version: estoque negativo ou mais de 10 reservas.
+# Com proteção: update condicional (where quantidade >= :qtd) ou @Version + retry do conflito.
+name: concorrencia-estoque
+description: "100 reservas concorrentes de 1 unidade com estoque 10; estoque nunca negativo e no máximo 10 reservas"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE
+hypothesis: "Com 100 reservas concorrentes (50 em paralelo) para um estoque de 10, o estoque termina em 0 (nunca negativo), existem exatamente 10 reservas e as recusas são 409/422, sem 500"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 500                                  # AJUSTE
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: command                                  # prepara o estado inicial (não é falha); undo limpa as reservas do teste
+    run: "psql postgresql://app:app@localhost:5432/app -c \"delete from reserva where produto_id = 42; update estoque set quantidade = 10 where produto_id = 42\""   # AJUSTE
+    undo: "true"
+load:
+  method: POST
+  path: /estoque/42/reservas                       # AJUSTE
+  headers: {Content-Type: application/json}
+  body: {quantidade: 1}
+  requests: 100
+  concurrency: 50
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique                          # cada reserva é uma intenção diferente
+assertions:
+  max_error_rate: 0
+  expect_status: [200, 201, 409, 422]              # 409/422 = estoque insuficiente; 500 = conflito não tratado
+invariants:
+  - name: estoque nunca negativo
+    sql: "select quantidade from estoque where produto_id = 42"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect_min: 0
+  - name: estoque nunca negativo (pela API)
+    http: "GET http://localhost:8080/estoque/42"   # AJUSTE
+    json_path: quantidade
+    expect_min: 0
+  - name: reservas não passam do estoque inicial
+    sql: "select count(*) from reserva where produto_id = 42"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 10

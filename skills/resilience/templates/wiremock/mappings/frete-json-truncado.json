@@ -1,0 +1,20 @@
+{
+  "id": "7f3c2a10-0005-4c3e-9a51-000000000001",
+  "name": "frete-json-truncado",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/cotacoes"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"valor\": 25.90, \"prazoDias\": 3, \"modali"
+  },
+  "metadata": {
+    "descricao": "200 com corpo JSON cortado no meio. O cliente deve tratar erro de desserialização como falha da dependência (fallback/CB), não como 500 genérico.",
+    "alternativa": "Para corte no nível do protocolo troque body por \"fault\": \"MALFORMED_RESPONSE_CHUNK\" (ou RANDOM_DATA_THEN_CLOSE)."
+  }
+}

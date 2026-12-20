@@ -1,0 +1,30 @@
+{
+  "id": "7f3c2a10-0001-4c3e-9a51-000000000001",
+  "name": "frete-ok",
+  "priority": 10,
+  "request": {
+    "method": "POST",
+    "urlPath": "/cotacoes"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "valor": 25.90,
+      "prazoDias": 3,
+      "modalidade": "PADRAO",
+      "transportadora": "Transportadora Exemplo"
+    },
+    "delayDistribution": {
+      "type": "lognormal",
+      "median": 80,
+      "sigma": 0.3
+    }
+  },
+  "metadata": {
+    "descricao": "Resposta saudável da API de frete (default). Prioridade 10: qualquer stub de falha com prioridade menor (1) ganha enquanto existir.",
+    "ajuste": "Troque urlPath, método e corpo pelo contrato real da dependência."
+  }
+}

@@ -1,0 +1,47 @@
+# Consumer morto no meio do processamento (crash antes do commit do offset). Domínio: messaging.md e business-rules.md
+# A API cria cobranças que geram eventos; o worker que consome é morto com SIGKILL no meio da carga e
+# volta (undo = start). A partição reentrega desde o último offset comitado.
+# Sem proteção: efeitos aplicados em dobro (reentrega) ou perdidos (offset comitado antes do efeito).
+# Com proteção: inbox na mesma transação do efeito + commit do offset depois do efeito.
+# Pré-requisito: worker rodando como contêiner chaos-worker (ver serviço "app" comentado no compose).
+name: consumer-morto-no-meio
+description: "Worker Kafka recebe SIGKILL 3 s após o início da carga e reinicia; nenhum efeito duplicado nem perdido"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE: API que gera os eventos
+hypothesis: "Com o worker morto (KILL) no meio de 200 pedidos, em até 30 s depois de voltar todos os pedidos aceitos têm exatamente 1 lançamento (0 duplicados, 0 faltando)"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # AJUSTE
+abort:
+  max_error_rate: 0.3                              # a API não depende do worker; erro alto aqui é outro problema
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: docker
+    action: kill
+    container: chaos-worker                        # AJUSTE: contêiner do consumer
+    signal: KILL
+    when: during
+    delay_s: 3
+    undo: true                                     # docker start no final
+load:
+  method: POST
+  path: /pedidos                                   # AJUSTE: endpoint cujo efeito gera o evento consumido
+  headers: {Content-Type: application/json}
+  body: {clienteId: c-kill-1, valor: 100}          # AJUSTE
+  requests: 200
+  concurrency: 10
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.01
+  expect_status: [200, 201]
+invariants:
+  - name: nenhum pedido com lançamento duplicado
+    sql: "select count(*) from (select pedido_id from lancamento group by pedido_id having count(*) > 1) d"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: nenhum pedido aceito ficou sem lançamento (espera o worker drenar)
+    command: 'sleep 30; psql postgresql://app:app@localhost:5432/app -tAc "select count(*) from pedido p left join lancamento l on l.pedido_id = p.id where l.id is null and p.cliente_id = ''c-kill-1''"'   # AJUSTE
+    expect: 0

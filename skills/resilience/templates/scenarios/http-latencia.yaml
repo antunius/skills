@@ -1,0 +1,43 @@
+# Dependência HTTP lenta (frete a 3 s). Domínio: references/faults/http-dependency.md
+# Sem proteção: threads do Tomcat presas esperando o frete, p99 explode e o erro vaza para o checkout.
+# Com proteção: timeout no cliente + circuit breaker (slow-call) + bulkhead + fallback de frete estimado.
+# Pré-requisito: docker-compose.chaos.yaml de pé e app no profile "chaos" (frete via proxy localhost:8666).
+name: http-latencia
+description: "Frete responde em 3 s (± 200 ms); o checkout deve continuar respondendo dentro do orçamento com frete estimado"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE: base URL da app
+hypothesis: "Com o frete a 3000 ms, POST /checkout responde com p99 < 2000 ms, erro < 1% e frete estimado; nenhum pedido fica sem frete"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # AJUSTE: p99 saudável medido hoje
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: toxic
+    proxy: frete
+    toxic: latency
+    stream: downstream
+    toxicity: 1.0
+    attributes: {latency: 3000, jitter: 200}
+load:
+  method: POST
+  path: /checkout                                  # AJUSTE: endpoint que chama o frete
+  headers: {Content-Type: application/json}
+  body: {clienteId: c-1, itens: [{sku: SKU-1, quantidade: 1}], cep: "01001000"}   # AJUSTE
+  requests: 200
+  concurrency: 20
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 2000                                 # orçamento do checkout (ver resilience4j.application.yaml)
+  expect_status: [200, 201]
+invariants:
+  - name: nenhum pedido criado sem frete (real ou estimado)
+    sql: "select count(*) from pedido where frete_valor is null and criado_em > now() - interval '10 minutes'"   # AJUSTE: tabela/colunas
+    dsn: postgresql://app:app@localhost:5432/app   # Postgres DIRETO (5432), não o proxy
+    expect: 0

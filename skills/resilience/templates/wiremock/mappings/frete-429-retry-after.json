@@ -1,0 +1,23 @@
+{
+  "id": "7f3c2a10-0004-4c3e-9a51-000000000001",
+  "name": "frete-429-retry-after",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/cotacoes"
+  },
+  "response": {
+    "status": 429,
+    "headers": {
+      "Content-Type": "application/json",
+      "Retry-After": "2"
+    },
+    "jsonBody": {
+      "erro": "limite_de_requisicoes",
+      "mensagem": "Cota excedida, tente novamente em 2 segundos"
+    }
+  },
+  "metadata": {
+    "descricao": "Cota estourada. O cliente deve respeitar Retry-After (ou desistir e usar fallback), nunca martelar com retry imediato."
+  }
+}

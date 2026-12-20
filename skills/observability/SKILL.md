@@ -187,3 +187,4 @@ Artefatos (alertas, runbooks) seguem o idioma do projeto; na dúvida, inglês. A
 - Métricas do Vercel com `@vercel/functions` → `vercel:custom-metrics`.
 - Gráficos de dados de negócio para relatório → `dataviz`.
 - Pipelines de CI/CD em geral → `devops-engineer`.
+- Injetar falhas e aplicar padrões de resiliência (timeout, retry, circuit breaker, idempotência, outbox) → `resilience`.

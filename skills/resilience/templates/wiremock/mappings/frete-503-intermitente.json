@@ -1,0 +1,52 @@
+{
+  "mappings": [
+    {
+      "id": "7f3c2a10-0002-4c3e-9a51-000000000001",
+      "name": "frete-503-intermitente-falha",
+      "priority": 1,
+      "scenarioName": "frete-intermitente",
+      "requiredScenarioState": "Started",
+      "newScenarioState": "falhou",
+      "request": {
+        "method": "POST",
+        "urlPath": "/cotacoes"
+      },
+      "response": {
+        "status": 503,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "erro": "servico_indisponivel"
+        }
+      },
+      "metadata": {
+        "descricao": "Alterna 503 e 200 a cada chamada (cenário com estado). Dois stubs: carregue os dois e apague os dois pelo id."
+      }
+    },
+    {
+      "id": "7f3c2a10-0002-4c3e-9a51-000000000002",
+      "name": "frete-503-intermitente-sucesso",
+      "priority": 1,
+      "scenarioName": "frete-intermitente",
+      "requiredScenarioState": "falhou",
+      "newScenarioState": "Started",
+      "request": {
+        "method": "POST",
+        "urlPath": "/cotacoes"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "valor": 25.90,
+          "prazoDias": 3,
+          "modalidade": "PADRAO",
+          "transportadora": "Transportadora Exemplo"
+        }
+      }
+    }
+  ]
+}

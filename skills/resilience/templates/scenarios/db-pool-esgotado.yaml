@@ -1,0 +1,38 @@
+# Pool de conexões esgotado (Hikari). Domínio: references/faults/database.md
+# Injeção: cada ida ao banco ganha 300 ms; com 50 requisições concorrentes e pool de 10, as conexões acabam.
+# Sem proteção: requisições esperam 30 s (connection-timeout default) e as threads do Tomcat se esgotam.
+# Com proteção: connection-timeout curto (2 s), bulkhead/limite de concorrência e 503 rápido no excedente.
+name: db-pool-esgotado
+description: "Postgres com +300 ms por round-trip sob 50 concorrentes; o serviço deve rejeitar o excedente rápido em vez de travar"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE
+hypothesis: "Com +300 ms por ida ao banco e 50 concorrentes, GET /pedidos/p-1 responde com p99 < 3000 ms, só 200 ou 503 (nenhum 500 nem timeout do cliente) e a liveness continua 200"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 300                                  # AJUSTE
+abort:
+  max_error_rate: 0.7
+  max_p99_ms: 15000
+  min_requests: 20
+faults:
+  - type: toxic
+    proxy: postgres
+    toxic: latency
+    stream: downstream
+    attributes: {latency: 300, jitter: 50}
+load:
+  method: GET
+  path: /pedidos/p-1                               # AJUSTE: endpoint que usa o banco
+  requests: 500
+  concurrency: 50                                  # AJUSTE: bem acima de spring.datasource.hikari.maximum-pool-size
+  client_timeout_s: 10
+  retries: 0
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 3000                                 # connection-timeout (2000) + margem
+  expect_status: [200, 503]                        # 503 = rejeição explícita do excedente; 500 conta como erro
+invariants:
+  - name: liveness continua UP (pool esgotado não pode reiniciar o pod)
+    command: "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health/liveness"
+    expect: 200
