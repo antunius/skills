@@ -40,7 +40,9 @@ public class SagaOrchestrator {
 
     private static final Logger log = LoggerFactory.getLogger(SagaOrchestrator.class);
 
-    private static final int MAX_TENTATIVAS = 8;                        // AJUSTE: por passo
+    // AJUSTE: por passo. Com este backoff, 20 tentativas cobrem uns 45 min de parceiro fora (8 cobririam só 2 min).
+    // Antes do ponto sem volta, o prazo da SagaDefinition pode encerrar a espera primeiro.
+    private static final int MAX_TENTATIVAS = 20;
     private static final Duration BACKOFF_INICIAL = Duration.ofSeconds(1);
     private static final Duration BACKOFF_MAXIMO = Duration.ofMinutes(5);
     private static final Duration LEASE = Duration.ofSeconds(60);       // AJUSTE: > timeout total de UM passo
