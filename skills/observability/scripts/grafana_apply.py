@@ -1,30 +1,30 @@
 #!/usr/bin/env python3
-"""Aplica dashboards e alertas versionados em observability/ num Grafana, via API — sem dependências externas.
+"""Applies the dashboards and alerts versioned in observability/ to a Grafana, through the API — no external dependencies.
 
-DRY-RUN É O PADRÃO: sem --apply, nada é alterado; o script mostra o plano (CREATE/UPDATE/UNCHANGED/CONFLICT).
-A skill só usa --apply depois de mostrar o dry-run e receber confirmação explícita do usuário.
+DRY-RUN IS THE DEFAULT: without --apply nothing is changed; the script shows the plan (CREATE/UPDATE/UNCHANGED/CONFLICT).
+The skill only uses --apply after showing the dry-run and getting explicit confirmation from the user.
 
-    export GRAFANA_URL=https://grafana-staging.example.com GRAFANA_TOKEN=...   # token de service account
+    export GRAFANA_URL=https://grafana-staging.example.com GRAFANA_TOKEN=...   # service account token
     python grafana_apply.py --path observability/                    # dry-run
-    python grafana_apply.py --path observability/ --apply            # aplica (staging antes de produção)
+    python grafana_apply.py --path observability/ --apply            # applies (staging before production)
 
-Arquivos lidos (dentro de --path):
-    dashboards/grafana/*.json              dashboards (campo "uid" obrigatório e estável)
-    dashboards/grafana/provider.yaml       opcional: folder / folderUid dos dashboards (formato de provisioning)
-    alerts/grafana/*.yaml                  formato de provisioning do Grafana: groups, contactPoints,
-                                           templates, policies (templates/alert-rules.grafana.yaml e
+Files read (inside --path):
+    dashboards/grafana/*.json              dashboards (field "uid" required and stable)
+    dashboards/grafana/provider.yaml       optional: folder / folderUid of the dashboards (provisioning format)
+    alerts/grafana/*.yaml                  Grafana provisioning format: groups, contactPoints,
+                                           templates, policies (templates/alert-rules.grafana.yaml and
                                            templates/grafana-notifications.yaml)
 
-Ordem (cada passo depende do anterior): data sources (só checa) → pastas → dashboards → templates de
-mensagem → contact points → grupos de regras → notification policies (só com --include-policies, porque
-SUBSTITUI a árvore inteira da organização).
+Order (each step depends on the previous one): data sources (check only) → folders → dashboards → message
+templates → contact points → rule groups → notification policies (only with --include-policies, because it
+REPLACES the organization's whole tree).
 
-Detecção de edição manual em dashboards: cada aplicação grava a mensagem de versão
-"grafana_apply sha256:<hash>". Se a última versão no Grafana não tem essa marca, alguém salvou pela UI:
-o script marca CONFLICT e só sobrescreve com --force.
+Detecting manual edits in dashboards: each apply records the version message
+"grafana_apply sha256:<hash>". If the latest version in Grafana does not have that mark, someone saved through the UI:
+the script flags CONFLICT and only overwrites with --force.
 
-Segredos: valores $VAR / ${VAR} nos contact points vêm de variáveis de ambiente (como no provisioning do
-Grafana) e nunca são impressos.
+Secrets: $VAR / ${VAR} values in contact points come from environment variables (as in Grafana's
+provisioning) and are never printed.
 """
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class ApplyError(RuntimeError):
     pass
 
 
-# --------------------------------------------------------------------------- utilidades
+# --------------------------------------------------------------------------- utilities
 
 
 def read_text(path: str) -> str:
@@ -82,17 +82,17 @@ def slug(text: str) -> str:
 
 
 def subset_diff(local: Any, remote: Any, path: str = "") -> List[str]:
-    """Diferenças em que `local` não está contido em `remote` (o Grafana acrescenta campos; ignoramos)."""
+    """Differences where `local` is not contained in `remote` (Grafana adds fields; we ignore them)."""
     if isinstance(local, dict):
         if not isinstance(remote, dict):
-            return [f"{path or '/'}: tipo diferente"]
+            return [f"{path or '/'}: different type"]
         out: List[str] = []
         for k, v in local.items():
             out += subset_diff(v, remote.get(k), f"{path}/{k}")
         return out
     if isinstance(local, list):
         if not isinstance(remote, list) or len(local) != len(remote):
-            return [f"{path}: lista diferente"]
+            return [f"{path}: different list"]
         out = []
         for i, (a, b) in enumerate(zip(local, remote)):
             out += subset_diff(a, b, f"{path}[{i}]")
@@ -129,7 +129,7 @@ def mask_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     return {k: ("***" if SECRET_KEYS.search(k) else v) for k, v in (settings or {}).items()}
 
 
-# --------------------------------------------------------------------------- cliente HTTP
+# --------------------------------------------------------------------------- HTTP client
 
 
 class Grafana:
@@ -159,7 +159,7 @@ class Grafana:
                 payload = raw.decode(errors="replace")
             return e.code, payload
         except urllib.error.URLError as e:
-            raise ApplyError(f"não foi possível conectar em {self.base}: {e.reason}") from e
+            raise ApplyError(f"could not connect to {self.base}: {e.reason}") from e
 
     def get(self, path: str) -> Tuple[int, Any]:
         return self.request("GET", path)
@@ -172,7 +172,7 @@ def expect(status: int, payload: Any, ok: Tuple[int, ...], what: str) -> Any:
     return payload
 
 
-# --------------------------------------------------------------------------- plano
+# --------------------------------------------------------------------------- plan
 
 
 @dataclass
@@ -192,7 +192,7 @@ class Action:
         for c in self.changes[:8]:
             line += f"\n{'':27}{c}"
         if len(self.changes) > 8:
-            line += f"\n{'':27}… +{len(self.changes) - 8} diferença(s)"
+            line += f"\n{'':27}… +{len(self.changes) - 8} difference(s)"
         return line
 
 
@@ -272,24 +272,24 @@ def datasource_uids(proj: Project) -> List[str]:
 def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Action]:
     plan: List[Action] = []
 
-    # 0) variáveis de ambiente
+    # 0) environment variables
     if proj.missing_env:
         plan.append(Action("env", ", ".join(sorted(proj.missing_env)), "ERROR",
-                           "variáveis de ambiente referenciadas nos contact points não estão definidas"))
+                           "environment variables referenced in the contact points are not set"))
 
     # 1) data sources
     for uid in datasource_uids(proj):
         st, _ = gf.get(f"/api/datasources/uid/{urllib.parse.quote(uid)}")
         if st == 200:
-            plan.append(Action("datasource", uid, "CHECK", "existe"))
+            plan.append(Action("datasource", uid, "CHECK", "exists"))
         elif st == 404:
-            plan.append(Action("datasource", uid, "ERROR", "UID não existe neste Grafana — corrija o datasourceUid"))
+            plan.append(Action("datasource", uid, "ERROR", "UID does not exist in this Grafana — fix the datasourceUid"))
         else:
-            plan.append(Action("datasource", uid, "ERROR", f"HTTP {st} ao consultar (permissão do token?)"))
+            plan.append(Action("datasource", uid, "ERROR", f"HTTP {st} on lookup (token permission?)"))
 
-    # 2) pastas
+    # 2) folders
     st, folders = gf.get("/api/folders?limit=1000")
-    folders = expect(st, folders, (200,), "listar pastas") or []
+    folders = expect(st, folders, (200,), "list folders") or []
     by_title = {f["title"]: f["uid"] for f in folders}
     by_uid = {f["uid"]: f["title"] for f in folders}
     folder_uid_for: Dict[str, str] = {}
@@ -311,7 +311,7 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
         folder_uid_for[title] = new_uid
 
         def mk(u: str = new_uid, t: str = title) -> None:
-            expect(*gf.request("POST", "/api/folders", {"uid": u, "title": t}), (200,), f"criar pasta {t}")
+            expect(*gf.request("POST", "/api/folders", {"uid": u, "title": t}), (200,), f"create folder {t}")
         plan.append(Action("folder", f"{title} ({new_uid})", "CREATE", run=mk))
 
     # 3) dashboards
@@ -319,7 +319,7 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
     for path, dash in proj.dashboards:
         uid = dash.get("uid")
         if not uid:
-            plan.append(Action("dashboard", os.path.basename(path), "ERROR", "sem 'uid' — defina um UID estável"))
+            plan.append(Action("dashboard", os.path.basename(path), "ERROR", "no 'uid' — set a stable UID"))
             continue
         local = {k: v for k, v in dash.items() if k not in ("id", "version")}
         h = canonical_hash(local)
@@ -332,12 +332,12 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
                 body["dashboard"]["version"] = version
             if dash_folder_uid:
                 body["folderUid"] = dash_folder_uid
-            expect(*gf.request("POST", "/api/dashboards/db", body), (200,), f"salvar dashboard {d.get('uid')}")
+            expect(*gf.request("POST", "/api/dashboards/db", body), (200,), f"save dashboard {d.get('uid')}")
 
         if st == 404:
             plan.append(Action("dashboard", uid, "CREATE", title, run=lambda p=push: p(False, None)))
             continue
-        remote = expect(st, remote, (200,), f"ler dashboard {uid}")
+        remote = expect(st, remote, (200,), f"read dashboard {uid}")
         rversion = (remote.get("dashboard") or {}).get("version")
         last_msg = _last_version_message(gf, uid)
         if last_msg is not None and last_msg.startswith(MARKER):
@@ -348,17 +348,17 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
                                       remote.get("dashboard") or {})
                 n_local, n_remote = len(local.get("panels") or []), len((remote.get("dashboard") or {}).get("panels") or [])
                 if n_local != n_remote:
-                    changes.append(f"/panels: {n_remote} → {n_local} painéis")
-                plan.append(Action("dashboard", uid, "UPDATE", title, changes or ["conteúdo alterado"],
+                    changes.append(f"/panels: {n_remote} → {n_local} panels")
+                plan.append(Action("dashboard", uid, "UPDATE", title, changes or ["content changed"],
                                    run=lambda p=push, v=rversion: p(False, v)))
         else:
             who = (remote.get("meta") or {}).get("updatedBy", "?")
             plan.append(Action("dashboard", uid, "CONFLICT",
-                               f"última versão salva fora do grafana_apply (por {who}); exporte as mudanças para o "
-                               "JSON versionado ou use --force para sobrescrever",
+                               f"latest version saved outside grafana_apply (by {who}); export the changes to the "
+                               "versioned JSON or use --force to overwrite",
                                force_run=lambda p=push: p(True, None)))
 
-    # 4) templates de mensagem
+    # 4) message templates
     for t in proj.templates:
         name = t.get("name")
         body = {"template": t.get("template", "")}
@@ -366,7 +366,7 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
 
         def put_t(n: str = name, b: Dict[str, Any] = body) -> None:
             expect(*gf.request("PUT", f"/api/v1/provisioning/templates/{urllib.parse.quote(n)}", b),
-                   (200, 202), f"salvar template {n}")
+                   (200, 202), f"save template {n}")
         if st == 404:
             plan.append(Action("template", name, "CREATE", run=put_t))
         elif st == 200 and (remote or {}).get("template", "").strip() == body["template"].strip():
@@ -377,28 +377,28 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
     # 5) contact points
     if proj.contact_points:
         st, remote_cps = gf.get("/api/v1/provisioning/contact-points")
-        remote_cps = expect(st, remote_cps, (200,), "listar contact points") or []
+        remote_cps = expect(st, remote_cps, (200,), "list contact points") or []
         by_cp_uid = {c.get("uid"): c for c in remote_cps}
         for cp in proj.contact_points:
             ident = f"{cp['name']} / {cp['type']} ({cp['uid']})"
             if not cp.get("uid"):
-                plan.append(Action("contact-point", ident, "ERROR", "receiver sem 'uid' — defina um UID estável"))
+                plan.append(Action("contact-point", ident, "ERROR", "receiver without 'uid' — set a stable UID"))
                 continue
             payload = {k: cp[k] for k in ("uid", "name", "type", "settings", "disableResolveMessage")}
 
             def save_cp(p: Dict[str, Any] = payload, exists: bool = cp["uid"] in by_cp_uid) -> None:
                 if exists:
                     expect(*gf.request("PUT", f"/api/v1/provisioning/contact-points/{p['uid']}", p),
-                           (200, 202), f"atualizar contact point {p['uid']}")
+                           (200, 202), f"update contact point {p['uid']}")
                 else:
                     expect(*gf.request("POST", "/api/v1/provisioning/contact-points", p),
-                           (200, 201, 202), f"criar contact point {p['uid']}")
+                           (200, 201, 202), f"create contact point {p['uid']}")
             remote = by_cp_uid.get(cp["uid"])
             if remote is None:
                 plan.append(Action("contact-point", ident, "CREATE", f"settings: {mask_settings(cp['settings'])}",
                                    run=save_cp))
                 continue
-            # segredos voltam redigidos da API: compara só os campos não secretos
+            # secrets come back redacted from the API: compare only the non-secret fields
             public_local = {k: v for k, v in cp["settings"].items() if not SECRET_KEYS.search(k)}
             changes = subset_diff({"name": cp["name"], "type": cp["type"], "settings": public_local},
                                   {"name": remote.get("name"), "type": remote.get("type"),
@@ -407,10 +407,10 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
                 plan.append(Action("contact-point", ident, "UPDATE", "", changes, run=save_cp))
             else:
                 plan.append(Action("contact-point", ident, "UNCHANGED",
-                                   "campos secretos não são comparáveis (use --rotate-secrets para reenviar)",
+                                   "secret fields cannot be compared (use --rotate-secrets to resend)",
                                    force_run=save_cp))
 
-    # 6) grupos de regras
+    # 6) rule groups
     for g in proj.groups:
         name, title = g.get("name"), g.get("folder") or "General"
         fuid = folder_uid_for.get(title, "")
@@ -424,26 +424,26 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
         missing_uid = [r.get("title") for r in rules if not r.get("uid")]
         ident = f"{title}/{name}"
         if missing_uid:
-            plan.append(Action("rule-group", ident, "ERROR", f"regras sem 'uid' estável: {missing_uid}"))
+            plan.append(Action("rule-group", ident, "ERROR", f"rules without a stable 'uid': {missing_uid}"))
             continue
         body = {"title": name, "folderUid": fuid, "interval": interval, "rules": rules}
         path = f"/api/v1/provisioning/folder/{urllib.parse.quote(fuid)}/rule-groups/{urllib.parse.quote(name)}"
 
         def put_group(p: str = path, b: Dict[str, Any] = body) -> None:
             st2, payload = gf.request("PUT", p, b)
-            if st2 == 404:  # versões que não criam grupo pelo PUT: cria regra a regra, depois ajusta o grupo
+            if st2 == 404:  # versions that do not create a group through PUT: create rule by rule, then adjust the group
                 for rule in b["rules"]:
                     expect(*gf.request("POST", "/api/v1/provisioning/alert-rules", rule), (200, 201),
-                           f"criar regra {rule['uid']}")
+                           f"create rule {rule['uid']}")
                 st2, payload = gf.request("PUT", p, b)
-            expect(st2, payload, (200, 202), f"salvar grupo {b['title']}")
+            expect(st2, payload, (200, 202), f"save group {b['title']}")
 
         st, remote = gf.get(path) if fuid in by_uid else (404, None)
         if st == 404:
-            plan.append(Action("rule-group", ident, "CREATE", f"{len(rules)} regra(s), intervalo {interval}s",
+            plan.append(Action("rule-group", ident, "CREATE", f"{len(rules)} rule(s), interval {interval}s",
                                run=put_group))
             continue
-        remote = expect(st, remote, (200,), f"ler grupo {ident}") or {}
+        remote = expect(st, remote, (200,), f"read group {ident}") or {}
         changes: List[str] = []
         if duration_seconds(remote.get("interval")) != interval:
             changes.append(f"/interval: {remote.get('interval')} → {interval}")
@@ -451,37 +451,37 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
         for rule in rules:
             rr = remote_rules.get(rule["uid"])
             if rr is None:
-                changes.append(f"+ regra {rule['uid']}")
+                changes.append(f"+ rule {rule['uid']}")
                 continue
             local_cmp = {k: v for k, v in rule.items() if k not in ("folderUID", "ruleGroup", "orgID", "for")}
             changes += [f"{rule['uid']}{c}" for c in subset_diff(local_cmp, rr)]
             if duration_seconds(rule.get("for")) != duration_seconds(rr.get("for")):
                 changes.append(f"{rule['uid']}/for: {rr.get('for')} → {rule.get('for')}")
         for uid in set(remote_rules) - {r["uid"] for r in rules}:
-            changes.append(f"- regra {uid} (será removida do grupo)")
+            changes.append(f"- rule {uid} (will be removed from the group)")
         if changes:
             plan.append(Action("rule-group", ident, "UPDATE", "", changes, run=put_group))
         else:
-            plan.append(Action("rule-group", ident, "UNCHANGED", f"{len(rules)} regra(s)"))
+            plan.append(Action("rule-group", ident, "UNCHANGED", f"{len(rules)} rule(s)"))
 
     # 7) notification policies
     if proj.policies is not None:
         if not include_policies:
-            plan.append(Action("policies", "árvore da organização", "SKIP",
-                               "não aplicado: substitui a árvore INTEIRA; use --include-policies se este arquivo "
-                               "for o dono da árvore"))
+            plan.append(Action("policies", "organization tree", "SKIP",
+                               "not applied: it replaces the WHOLE tree; use --include-policies if this file "
+                               "owns the tree"))
         else:
             st, remote = gf.get("/api/v1/provisioning/policies")
-            remote = expect(st, remote, (200,), "ler policies") or {}
+            remote = expect(st, remote, (200,), "read policies") or {}
             changes = subset_diff(proj.policies, remote)
 
             def put_p(b: Dict[str, Any] = proj.policies) -> None:
-                expect(*gf.request("PUT", "/api/v1/provisioning/policies", b), (200, 202), "salvar policies")
+                expect(*gf.request("PUT", "/api/v1/provisioning/policies", b), (200, 202), "save policies")
             if changes:
-                plan.append(Action("policies", "árvore da organização", "UPDATE",
-                                   "SUBSTITUI a árvore inteira", changes, run=put_p))
+                plan.append(Action("policies", "organization tree", "UPDATE",
+                                   "REPLACES the whole tree", changes, run=put_p))
             else:
-                plan.append(Action("policies", "árvore da organização", "UNCHANGED"))
+                plan.append(Action("policies", "organization tree", "UNCHANGED"))
     return plan
 
 
@@ -500,39 +500,39 @@ def _last_version_message(gf: Grafana, uid: str) -> Optional[str]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Aplica dashboards e alertas de observability/ no Grafana (dry-run por padrão).")
-    ap.add_argument("--url", default=os.environ.get("GRAFANA_URL"), help="URL do Grafana (ou GRAFANA_URL)")
-    ap.add_argument("--path", default="observability", help="pasta observability/ do projeto")
+    ap = argparse.ArgumentParser(description="Applies dashboards and alerts from observability/ to Grafana (dry-run by default).")
+    ap.add_argument("--url", default=os.environ.get("GRAFANA_URL"), help="Grafana URL (or GRAFANA_URL)")
+    ap.add_argument("--path", default="observability", help="the project's observability/ folder")
     ap.add_argument("--org-id", type=int, default=1)
-    ap.add_argument("--only", choices=["dashboards", "alerts"], help="aplica só uma parte")
-    ap.add_argument("--apply", action="store_true", help="executa o plano (sem isto: dry-run)")
-    ap.add_argument("--force", action="store_true", help="sobrescreve dashboards editados pela UI (CONFLICT)")
+    ap.add_argument("--only", choices=["dashboards", "alerts"], help="applies only one part")
+    ap.add_argument("--apply", action="store_true", help="executes the plan (without it: dry-run)")
+    ap.add_argument("--force", action="store_true", help="overwrites dashboards edited through the UI (CONFLICT)")
     ap.add_argument("--include-policies", action="store_true",
-                    help="aplica notification policies (SUBSTITUI a árvore inteira da organização)")
-    ap.add_argument("--rotate-secrets", action="store_true", help="reenvia contact points mesmo sem mudança visível")
+                    help="applies notification policies (REPLACES the organization's whole tree)")
+    ap.add_argument("--rotate-secrets", action="store_true", help="resends contact points even without a visible change")
     args = ap.parse_args(argv)
 
     token = os.environ.get("GRAFANA_TOKEN")
     if not args.url or not token:
-        print("Defina --url (ou GRAFANA_URL) e a variável de ambiente GRAFANA_TOKEN (service account, permissão mínima).",
+        print("Set --url (or GRAFANA_URL) and the GRAFANA_TOKEN environment variable (service account, least privilege).",
               file=sys.stderr)
         return 2
     if not os.path.isdir(args.path):
-        print(f"Pasta não encontrada: {args.path}", file=sys.stderr)
+        print(f"Folder not found: {args.path}", file=sys.stderr)
         return 2
 
     try:
         proj = load_project(args.path, args.only)
         if not (proj.dashboards or proj.groups or proj.contact_points or proj.templates or proj.policies):
-            print(f"Nada para aplicar em {args.path} (dashboards/grafana/*.json, alerts/grafana/*.yaml).")
+            print(f"Nothing to apply in {args.path} (dashboards/grafana/*.json, alerts/grafana/*.yaml).")
             return 0
         gf = Grafana(args.url, token, args.org_id)
         plan = build_plan(gf, proj, args.include_policies)
     except (ApplyError, obs_yaml.YamlError, json.JSONDecodeError) as e:
-        print(f"ERRO: {e}", file=sys.stderr)
+        print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
-    mode = "APLICAR" if args.apply else "DRY-RUN (nada será alterado)"
+    mode = "APPLY" if args.apply else "DRY-RUN (nothing will be changed)"
     print(f"Grafana: {args.url}  ·  org {args.org_id}  ·  {mode}\n")
     for a in plan:
         print(a.render())
@@ -544,14 +544,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     blocking = [a for a in plan if a.op == "ERROR" or (a.op == "CONFLICT" and not args.force)]
     if not args.apply:
         if blocking:
-            print("\nHá itens ERROR/CONFLICT: resolva antes de aplicar.")
-        print("\nDry-run concluído. Para aplicar: repita com --apply (staging antes de produção).")
+            print("\nThere are ERROR/CONFLICT items: resolve them before applying.")
+        print("\nDry-run finished. To apply: repeat with --apply (staging before production).")
         return 1 if any(a.op == "ERROR" for a in plan) else 0
     if blocking:
-        print("\nNada aplicado: há itens ERROR ou CONFLICT (CONFLICT exige --force).", file=sys.stderr)
+        print("\nNothing applied: there are ERROR or CONFLICT items (CONFLICT requires --force).", file=sys.stderr)
         return 1
 
-    print("\nAplicando…")
+    print("\nApplying…")
     for a in plan:
         fn = a.run
         if a.op == "CONFLICT" and args.force:
@@ -564,11 +564,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn()
             print(f"  ok   {a.kind} {a.ident}")
         except ApplyError as e:
-            print(f"  FALHOU {a.kind} {a.ident}: {e}", file=sys.stderr)
-            print("Interrompido; itens anteriores já foram aplicados. Rode o dry-run de novo para ver o estado.",
+            print(f"  FAILED {a.kind} {a.ident}: {e}", file=sys.stderr)
+            print("Stopped; earlier items have already been applied. Run the dry-run again to see the state.",
                   file=sys.stderr)
             return 1
-    print("Concluído.")
+    print("Done.")
     return 0
 
 

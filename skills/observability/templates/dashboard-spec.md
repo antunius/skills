@@ -1,107 +1,107 @@
-# Dashboard: <título>
+# Dashboard: <title>
 
-> Especificação neutra (independente de backend). A skill gera a partir dela o formato do backend
-> (ex.: JSON do Grafana em `observability/dashboards/grafana/<uid>.json`). Referência: `references/dashboards.md`.
+> Neutral specification (backend-independent). The skill generates the backend's format from it
+> (e.g. Grafana JSON in `observability/dashboards/grafana/<uid>.json`). Reference: `references/dashboards.md`.
 
 | | |
 |---|---|
-| **UID** | `<serviço>-overview` (fixo; alertas referenciam) |
-| **Pergunta** | <"O serviço está saudável? Se não, onde?"> |
-| **Público** | <plantão> |
-| **Dono** | <time> |
-| **Variáveis** | `env` (padrão `production`), `route` (top-k), `version` |
-| **Marcações** | deploys (tags `deploy`, `<serviço>`), feature flags, incidentes |
+| **UID** | `<service>-overview` (fixed; alerts reference it) |
+| **Question** | <"Is the service healthy? If not, where?"> |
+| **Audience** | <on-call> |
+| **Owner** | <team> |
+| **Variables** | `env` (default `production`), `route` (top-k), `version` |
+| **Annotations** | deploys (tags `deploy`, `<service>`), feature flags, incidents |
 
-Cada painel: **pergunta** · **sinal/métrica** · **agregação** · **atributos** · **visualização** · **unidade** · **limites** · **o que observar** · **links**.
+Each panel: **question** · **signal/metric** · **aggregation** · **attributes** · **visualization** · **unit** · **thresholds** · **what to look for** · **links**.
 
 ---
 
-## Dashboard padrão de serviço (preenchido — use como está, trocando `checkout`)
+## Default service dashboard (filled in — use as is, replacing `checkout`)
 
-### Faixa 1 — SLOs
+### Row 1 — SLOs
 
-| # | Painel | Métrica / agregação | Visualização | Unidade | Limites | O que observar |
+| # | Panel | Metric / aggregation | Visualization | Unit | Thresholds | What to look for |
 |---|---|---|---|---|---|---|
-| 1 | Disponibilidade (28d) | SLI de `slo.yaml` | stat | % | vermelho abaixo da meta | abaixo da meta = budget estourado |
-| 2 | Budget restante | 1 − (erro observado ÷ erro permitido) | gauge | % | amarelo < 25%, vermelho < 0 | segue a política de error budget |
-| 3 | Burn rate (1h, 6h) | razão de erro ÷ (1 − meta) | timeseries | x | linhas em 14,4 e 6 | acima das linhas = alertas de page |
+| 1 | Availability (28d) | SLI from `slo.yaml` | stat | % | red below the target | below the target = budget exhausted |
+| 2 | Remaining budget | 1 − (observed error ÷ allowed error) | gauge | % | yellow < 25%, red < 0 | follow the error budget policy |
+| 3 | Burn rate (1h, 6h) | error ratio ÷ (1 − target) | timeseries | x | lines at 14.4 and 6 | above the lines = page alerts |
 
-### Faixa 2 — RED de entrada
+### Row 2 — Inbound RED
 
-| # | Painel | Métrica / agregação | Atributos | Visualização | Unidade | O que observar |
+| # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|---|
-| 4 | Requisições | taxa de `http.server.request.duration` (count) | por `http.route` (top 10) | timeseries | req/s | queda brusca = problema antes do serviço (LB, DNS) |
-| 5 | Taxa de erro | com `error.type` ÷ total | por `error.type` | timeseries | % | um `error.type` novo após deploy |
-| 6 | Latência p50/p95/p99 | percentis do histograma | total | timeseries | s | p99 acima do limite do SLO (linha) |
-| 7 | Distribuição de latência | buckets do histograma | — | heatmap | s | bimodal = dois caminhos (cache/sem cache) |
-| 8 | Rotas mais lentas | p95 por rota | `http.route` (top 10) | table | s | rota nova no topo |
+| 4 | Requests | rate of `http.server.request.duration` (count) | by `http.route` (top 10) | timeseries | req/s | sudden drop = problem before the service (LB, DNS) |
+| 5 | Error rate | with `error.type` ÷ total | by `error.type` | timeseries | % | a new `error.type` after a deploy |
+| 6 | Latency p50/p95/p99 | histogram percentiles | total | timeseries | s | p99 above the SLO threshold (line) |
+| 7 | Latency distribution | histogram buckets | — | heatmap | s | bimodal = two paths (cached/uncached) |
+| 8 | Slowest routes | p95 by route | `http.route` (top 10) | table | s | a new route at the top |
 
-### Faixa 3 — Dependências de saída (uma linha por dependência da `coverage.md`, críticas primeiro)
+### Row 3 — Outbound dependencies (one line per dependency in `coverage.md`, critical ones first)
 
-| # | Painel | Métrica / agregação | Atributos | Visualização | Unidade | O que observar |
+| # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|---|
-| 9 | Erro por dependência | `http.client.request.duration`, `db.client.operation.duration`, `messaging.client.operation.duration` com `error.type` ÷ total | `server.address` / `db.system.name` / `messaging.destination.name` | timeseries | % | dependência crítica com erro = causa provável |
-| 10 | Latência p95 por dependência | percentil | idem | timeseries | s | dependência lenta antes do serviço ficar lento |
+| 9 | Errors by dependency | `http.client.request.duration`, `db.client.operation.duration`, `messaging.client.operation.duration` with `error.type` ÷ total | `server.address` / `db.system.name` / `messaging.destination.name` | timeseries | % | critical dependency with errors = probable cause |
+| 10 | p95 latency by dependency | percentile | same | timeseries | s | dependency slow before the service becomes slow |
 
-### Faixa 4 — Saturação
+### Row 4 — Saturation
 
-| # | Painel | Métrica | Visualização | Unidade | O que observar |
+| # | Panel | Metric | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|
-| 11 | CPU e memória por instância | runtime/container | timeseries | %, By | memória subindo sem cair = vazamento |
-| 12 | Pool de conexões | em uso vs máximo; espera | timeseries | {connection}, s | espera > 0 sustentada |
-| 13 | Idade da mensagem mais antiga | por fila | timeseries | s | subindo = consumidores não acompanham |
+| 11 | CPU and memory per instance | runtime/container | timeseries | %, By | memory rising without falling = leak |
+| 12 | Connection pool | in use vs maximum; wait | timeseries | {connection}, s | sustained wait > 0 |
+| 13 | Age of the oldest message | per queue | timeseries | s | rising = consumers are not keeping up |
 
-### Faixa 5 — Links
+### Row 5 — Links
 
-| # | Painel | Conteúdo |
+| # | Panel | Content |
 |---|---|---|
-| 14 | Links | traces do serviço (filtro de erro), logs do serviço, runbooks, `coverage.md`, dashboard de negócio da jornada |
+| 14 | Links | service traces (error filter), service logs, runbooks, `coverage.md`, the journey's business dashboard |
 
 ---
 
-## Painéis específicos técnicos (adicione abaixo)
+## Specific technical panels (add below)
 
-> Só sinais técnicos do serviço (filas, caches, jobs, chamadas internas). Métricas de negócio (pedidos,
-> conversão, receita, recusas, logins) **não** entram aqui: vão para o dashboard de negócio abaixo (`DSH-06`).
+> Only the service's technical signals (queues, caches, jobs, internal calls). Business metrics (orders,
+> conversion, revenue, declines, logins) do **not** go here: they go in the business dashboard below (`DSH-06`).
 
-| # | Painel | Pergunta | Métrica / agregação | Atributos | Visualização | Unidade | Limites | O que observar | Links |
+| # | Panel | Question | Metric / aggregation | Attributes | Visualization | Unit | Thresholds | What to look for | Links |
 |---|---|---|---|---|---|---|---|---|---|
 | | | | | | | | | | |
 
 ---
 
-# Dashboard de negócio: <jornada> (documento separado; não junte com o de serviço)
+# Business dashboard: <journey> (separate document; do not merge with the service one)
 
-> Copie esta parte para `observability/dashboards/business/<jornada>.md`. Uma jornada pode depender de vários
-> serviços. Este dashboard mostra se o produto funciona, não onde o serviço quebrou. Referência: `references/dashboards.md` §7.
+> Copy this part to `observability/dashboards/business/<journey>.md`. A journey may depend on several
+> services. This dashboard shows whether the product works, not where the service broke. Reference: `references/dashboards.md` §7.
 
 | | |
 |---|---|
-| **UID** | `<jornada>-business` |
-| **Pergunta** | <"O checkout está vendendo normalmente?"> |
-| **Público** | <produto, negócio> |
-| **Dono** | <time de produto/domínio> |
-| **Pasta / tags** | <domínio> · `business`, `<jornada>` |
-| **Variáveis** | `env` (padrão `production`), `region`, com os mesmos nomes do dashboard de serviço |
-| **Marcações** | as mesmas do dashboard de serviço: deploys, feature flags, incidentes |
-| **Links** (com `keepTime`) | dashboards de serviço da jornada (`<serviço>-overview` de cada um) |
+| **UID** | `<journey>-business` |
+| **Question** | <"Is checkout selling normally?"> |
+| **Audience** | <product, business> |
+| **Owner** | <product/domain team> |
+| **Folder / tags** | <domain> · `business`, `<journey>` |
+| **Variables** | `env` (default `production`), `region`, with the same names as in the service dashboard |
+| **Annotations** | the same as in the service dashboard: deploys, feature flags, incidents |
+| **Links** (with `keepTime`) | service dashboards of the journey (`<service>-overview` of each one) |
 
-### Faixa 1: volume e tendência
+### Row 1: volume and trend
 
-| # | Painel | Métrica / agregação | Visualização | Unidade | O que observar |
+| # | Panel | Metric / aggregation | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|
-| 1 | Pedidos criados | taxa de `checkout.orders.created` vs mesma hora há 1 semana (`offset 1w`) | timeseries | {order}/min | queda contra a semana anterior sem queda de tráfego |
-| 2 | Conversão | concluídos ÷ iniciados | timeseries | % | queda depois de deploy ou flag (marcação) |
-| 3 | Valor dos pedidos | p50/p95 de `checkout.cart.value` | timeseries | moeda | mudança brusca de ticket |
+| 1 | Orders created | rate of `checkout.orders.created` vs same time 1 week ago (`offset 1w`) | timeseries | {order}/min | drop against the previous week without a drop in traffic |
+| 2 | Conversion | completed ÷ started | timeseries | % | drop after a deploy or flag (annotation) |
+| 3 | Order value | p50/p95 of `checkout.cart.value` | timeseries | currency | sudden change in ticket size |
 
-### Faixa 2: resultado por motivo
+### Row 2: outcome by reason
 
-| # | Painel | Métrica / agregação | Atributos | Visualização | Unidade | O que observar |
+| # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|---|
-| 4 | Recusas por motivo | taxa de `checkout.payments.declined` ÷ tentativas | `checkout.decline.reason` | timeseries | % | um motivo novo dominando = parceiro/regra mudou |
+| 4 | Declines by reason | rate of `checkout.payments.declined` ÷ attempts | `checkout.decline.reason` | timeseries | % | a new reason dominating = partner/rule changed |
 
-### Faixa 3: status técnico (opcional, no máximo uma faixa)
+### Row 3: technical status (optional, one row at most)
 
-| # | Painel | Conteúdo | O que observar |
+| # | Panel | Content | What to look for |
 |---|---|---|---|
-| 5 | SLOs da jornada | status verde/vermelho de cada SLO, com link para o `<serviço>-overview` | vermelho: abra o dashboard de serviço. Aqui **não** entram RED, latência, saturação nem CPU |
+| 5 | Journey SLOs | green/red status of each SLO, with a link to `<service>-overview` | red: open the service dashboard. RED, latency, saturation and CPU do **not** go here |

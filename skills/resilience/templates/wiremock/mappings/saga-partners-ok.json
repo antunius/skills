@@ -1,0 +1,27 @@
+{
+  "mappings": [
+    {
+      "id": "7f3c2a10-0010-4c3e-9a51-000000000001",
+      "name": "saga-partners-ok",
+      "priority": 10,
+      "request": {
+        "method": "POST",
+        "urlPathPattern": "/(stock/reservations|stock/reservations/cancellations|charges|charges/refunds|deliveries)"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "status": "OK"
+        },
+        "fixedDelayMilliseconds": 80
+      },
+      "metadata": {
+        "description": "Healthy partners of the order saga (templates/patterns/saga). Must be loaded BEFORE the baseline: mount this file in the compose wiremock service, next to shipping-ok.json.",
+        "adjust": "Replace the paths with the real contract."
+      }
+    }
+  ]
+}

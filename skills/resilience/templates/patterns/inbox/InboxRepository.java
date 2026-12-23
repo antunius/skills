@@ -1,4 +1,4 @@
-package com.exemplo.app.inbox; // AJUSTE
+package com.example.app.inbox; // ADJUST
 
 import java.time.Duration;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -7,11 +7,11 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Registro de mensagens já processadas (idempotent consumer).
+ * Record of messages already processed (idempotent consumer).
  *
- * {@link #registrar} usa insert ... on conflict do nothing: 1 = primeira vez (aplique o efeito),
- * 0 = já processada (ignore). A unique key faz a dedupe mesmo com duas instâncias processando a mesma
- * mensagem ao mesmo tempo: a segunda espera o commit da primeira e recebe 0.
+ * {@link #register} uses insert ... on conflict do nothing: 1 = first time (apply the effect),
+ * 0 = already processed (ignore). The unique key does the dedupe even with two instances processing the same
+ * message at the same time: the second waits for the first one's commit and gets 0.
  */
 @Repository
 public class InboxRepository {
@@ -22,9 +22,9 @@ public class InboxRepository {
         this.jdbc = jdbc;
     }
 
-    /** MANDATORY: falha se chamado fora de transação — o registro precisa commitar junto com o efeito. */
+    /** MANDATORY: fails if called outside a transaction — the record must commit together with the effect. */
     @Transactional(propagation = Propagation.MANDATORY)
-    public int registrar(String consumer, String eventId, String topic, int partition, long offset) {
+    public int register(String consumer, String eventId, String topic, int partition, long offset) {
         return jdbc.update("""
                 insert into processed_messages (consumer, event_id, topic, kafka_partition, kafka_offset)
                 values (?, ?, ?, ?, ?)
@@ -32,10 +32,10 @@ public class InboxRepository {
                 """, consumer, eventId, topic, partition, offset);
     }
 
-    /** Limpeza periódica (chame de um @Scheduled). Retenção > janela máxima de reentrega. */
+    /** Periodic cleanup (call it from a @Scheduled). Retention > maximum redelivery window. */
     @Transactional
-    public int limparAntigos(Duration retencao) {
+    public int cleanUpOld(Duration retention) {
         return jdbc.update("delete from processed_messages where processed_at < now() - ? * interval '1 second'",
-                retencao.toSeconds());
+                retention.toSeconds());
     }
 }

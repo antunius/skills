@@ -1,0 +1,47 @@
+# Consumer killed in the middle of processing (crash before the offset commit). Domain: messaging.md and business-rules.md
+# The API creates charges that generate events; the worker that consumes them is killed with SIGKILL mid-load and
+# comes back (undo = start). The partition redelivers from the last committed offset.
+# Without protection: effects applied twice (redelivery) or lost (offset committed before the effect).
+# With protection: inbox in the same transaction as the effect + offset commit after the effect.
+# Prerequisite: worker running as the chaos-worker container (see the commented "app" service in the compose).
+name: consumer-killed-midway
+description: "Kafka worker receives SIGKILL 3 s after the load starts and restarts; no effect duplicated or lost"
+maturity: L2
+target: http://localhost:8080                      # ADJUST: API that generates the events
+hypothesis: "With the worker killed (KILL) in the middle of 200 orders, within 30 s of coming back every accepted order has exactly 1 ledger entry (0 duplicates, 0 missing)"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 0.3                              # the API does not depend on the worker; a high error rate here is another problem
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: docker
+    action: kill
+    container: chaos-worker                        # ADJUST: the consumer's container
+    signal: KILL
+    when: during
+    delay_s: 3
+    undo: true                                     # docker start at the end
+load:
+  method: POST
+  path: /orders                                    # ADJUST: endpoint whose effect generates the consumed event
+  headers: {Content-Type: application/json}
+  body: {customerId: c-kill-1, amount: 100}        # ADJUST
+  requests: 200
+  concurrency: 10
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.01
+  expect_status: [200, 201]
+invariants:
+  - name: no order with a duplicate ledger entry
+    sql: "select count(*) from (select order_id from ledger_entry group by order_id having count(*) > 1) d"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: no accepted order was left without a ledger entry (waits for the worker to drain)
+    command: 'sleep 30; psql postgresql://app:app@localhost:5432/app -tAc "select count(*) from orders o left join ledger_entry l on l.order_id = o.id where l.id is null and o.customer_id = ''c-kill-1''"'   # ADJUST
+    expect: 0

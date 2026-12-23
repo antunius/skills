@@ -1,126 +1,126 @@
 # Dashboards
 
-Leia nos modos `dashboard`, `plan` e `debug`. Objetivo: dashboards que respondem perguntas concretas para um público definido, da visão geral até o trace.
+Read in the `dashboard`, `plan` and `debug` modes. Goal: dashboards that answer concrete questions for a defined audience, from the overview down to the trace.
 
-## Sumário
-1. Uma pergunta e um público
-2. Dashboard padrão de serviço
-3. Regras de visualização
-4. Variáveis de filtro
-5. Marcações
-6. Navegação até o detalhe
-7. Dashboards de negócio — separados dos de serviço
-8. Dashboard como código
-9. Como aplicar
-10. Desempenho das queries
-11. Higiene
+## Contents
+1. One question and one audience
+2. Standard service dashboard
+3. Visualization rules
+4. Filter variables
+5. Annotations
+6. Navigating to the detail
+7. Business dashboards — separate from the service ones
+8. Dashboard as code
+9. How to apply
+10. Query performance
+11. Hygiene
 12. Anti-patterns
 
-## 1. Uma pergunta e um público
+## 1. One question and one audience
 
-| Tipo | Pergunta | Público |
+| Type | Question | Audience |
 |---|---|---|
-| **Visão geral do serviço** | "o serviço está saudável? se não, onde?" | plantão — ponto de partida |
-| **SLO** | "quanto budget resta? estamos queimando rápido?" | time + produto |
-| **Componente / dependência** (USE) | "o banco/fila/pool está saturado?" | quem investiga |
-| **Debug** | "o que acontece nesta rota/versão/cliente?" | quem investiga |
-| **Negócio** | "o produto está funcionando?" | produto, negócio |
-| **Executivo** | "como estamos no trimestre?" | liderança (poucos números, tendência) |
+| **Service overview** | "is the service healthy? if not, where?" | on-call — starting point |
+| **SLO** | "how much budget is left? are we burning it fast?" | team + product |
+| **Component / dependency** (USE) | "is the database/queue/pool saturated?" | whoever is investigating |
+| **Debug** | "what is happening on this route/version/customer?" | whoever is investigating |
+| **Business** | "is the product working?" | product, business |
+| **Executive** | "how are we doing this quarter?" | leadership (few numbers, trend) |
 
-Hierarquia: **visão geral → componente → debug**, com links entre os níveis. Negócio e executivo ficam **fora** dessa hierarquia técnica, em dashboards próprios ligados por link (seção 7): um dashboard responde a uma pergunta para um público.
+Hierarchy: **overview → component → debug**, with links between the levels. Business and executive stay **outside** this technical hierarchy, in their own dashboards connected by a link (section 7): one dashboard answers one question for one audience.
 
-## 2. Dashboard padrão de serviço
+## 2. Standard service dashboard
 
-**Obrigatório e idêntico para todos os serviços**, gerado a partir da `coverage.md`. Quem está de plantão abre qualquer serviço e sabe onde olhar. Dashboards específicos são complemento, não substituto. **Só sinais técnicos**: métricas de negócio vão para o dashboard de negócio da jornada (seção 7), e daqui sai só um link até lá. De cima para baixo:
+**Mandatory and identical for every service**, generated from `coverage.md`. Whoever is on call opens any service and knows where to look. Specific dashboards are a complement, not a replacement. **Technical signals only**: business metrics go to the journey's business dashboard (section 7), and only a link to it leaves from here. From top to bottom:
 
-1. **SLOs** — status de cada SLO, budget restante, burn rate atual.
-2. **RED de entrada** — taxa de requisições, taxa de erro por `error.type`, latência p50/p95/p99 (por rota, top-k).
-3. **RED das dependências de saída** — uma linha por dependência da `coverage.md` (taxa, erro, latência), críticas primeiro.
-4. **Saturação** — CPU, memória, pools de conexão, threads/event loop, idade da mensagem mais antiga (se houver fila).
-5. **Links** — para traces filtrados por serviço, logs do serviço, runbooks e o dashboard de negócio da jornada (se houver).
+1. **SLOs** — status of each SLO, remaining budget, current burn rate.
+2. **Inbound RED** — request rate, error rate by `error.type`, p50/p95/p99 latency (per route, top-k).
+3. **RED of outbound dependencies** — one row per dependency in `coverage.md` (rate, errors, latency), critical ones first.
+4. **Saturation** — CPU, memory, connection pools, threads/event loop, age of the oldest message (if there is a queue).
+5. **Links** — to traces filtered by service, service logs, runbooks and the journey's business dashboard (if there is one).
 
-Deploys marcados em todos os gráficos. A especificação neutra pronta está em `templates/dashboard-spec.md`.
+Deploys annotated on every chart. The ready-made neutral specification is in `templates/dashboard-spec.md`.
 
-## 3. Regras de visualização
+## 3. Visualization rules
 
-- **Percentis, nunca média** de latência. Para distribuição completa, **heatmap** dos buckets.
-- **Erro como taxa** (proporção), não contagem absoluta.
-- **Unidade em todo painel** (s, ms, req/s, %, By).
-- Mesmo intervalo de tempo e **cursor sincronizado** entre painéis.
-- **Linha da meta do SLO** nos gráficos de SLI.
-- **Vermelho só para o que é ruim**; cores consistentes para a mesma série em painéis diferentes.
-- **Top-k** para limitar séries (as 10 rotas mais lentas, não as 300).
-- Contadores sempre com `rate`/derivada — o valor bruto de um counter cumulativo não significa nada.
-- Evite pizza (comparação de ângulos é imprecisa); gauge com moderação (esconde a tendência).
-- Eixo Y de taxas começando em zero; de latência, escala log quando a cauda importa.
+- **Percentiles, never averages** for latency. For the full distribution, a **heatmap** of the buckets.
+- **Errors as a rate** (proportion), not an absolute count.
+- **Unit on every panel** (s, ms, req/s, %, By).
+- Same time range and **synchronized cursor** across panels.
+- **SLO target line** on the SLI charts.
+- **Red only for what is bad**; consistent colors for the same series in different panels.
+- **Top-k** to limit series (the 10 slowest routes, not all 300).
+- Counters always with `rate`/derivative — the raw value of a cumulative counter means nothing.
+- Avoid pie charts (comparing angles is imprecise); use gauges sparingly (they hide the trend).
+- Y axis of rates starting at zero; for latency, a log scale when the tail matters.
 
-## 4. Variáveis de filtro
+## 4. Filter variables
 
-- `env`, `service`, `route`, `region`, `version` — com **valores padrão** sensatos (`production`).
-- **Nunca "All"** em variável de alta cardinalidade (gera queries enormes).
-- **Nunca misture ambientes** no mesmo gráfico.
+- `env`, `service`, `route`, `region`, `version` — with sensible **default values** (`production`).
+- **Never "All"** on a high-cardinality variable (it generates huge queries).
+- **Never mix environments** in the same chart.
 
-## 5. Marcações
+## 5. Annotations
 
-Deploys (`service.version` mudou), mudanças de feature flag, incidentes, manutenções. É a forma mais rápida de responder "o que mudou?".
+Deploys (`service.version` changed), feature flag changes, incidents, maintenance. It is the fastest way to answer "what changed?".
 
-## 6. Navegação até o detalhe
+## 6. Navigating to the detail
 
-Painel de métrica → **exemplar** (ponto com `trace_id`) → **trace** → **logs** filtrados pelo `trace_id`. Os links usam os nomes de atributos de `attributes.md`; se os nomes divergirem entre sinais, a navegação quebra. Configure a correlação no backend (data links, derived fields) — ver `backends/`.
+Metric panel → **exemplar** (point with `trace_id`) → **trace** → **logs** filtered by `trace_id`. The links use the attribute names from `attributes.md`; if the names diverge between signals, navigation breaks. Configure the correlation in the backend (data links, derived fields) — see `backends/`.
 
-## 7. Dashboards de negócio — separados dos de serviço
+## 7. Business dashboards — separate from the service ones
 
-**Regra: dashboard de serviço e dashboard de negócio são dashboards diferentes**, com dono, público, pasta e tags próprios. Nunca coloque painéis de negócio no dashboard padrão de serviço nem painéis técnicos num dashboard de negócio.
+**Rule: the service dashboard and the business dashboard are different dashboards**, each with its own owner, audience, folder and tags. Never put business panels in the standard service dashboard or technical panels in a business dashboard.
 
-**Por quê:** cada um responde a uma pergunta para um público (seção 1). O plantão abre o dashboard de serviço para achar a causa em segundos e precisa que ele seja idêntico em todos os serviços; pedidos por minuto ou conversão ali são ruído e quebram a padronização. Quem é de produto não sabe ler p99 nem burn rate. Misturar também confunde o error budget: pagamento recusado é sucesso técnico, e ao lado da taxa de erro parece incidente.
+**Why:** each one answers one question for one audience (section 1). On-call opens the service dashboard to find the cause in seconds and needs it to be identical across all services; orders per minute or conversion there are noise and break the standardization. Product people cannot read p99 or burn rate. Mixing them also confuses the error budget: a declined payment is a technical success, and next to the error rate it looks like an incident.
 
-**Como separar:**
+**How to separate them:**
 
-| | Dashboard de serviço | Dashboard de negócio |
+| | Service dashboard | Business dashboard |
 |---|---|---|
-| Pergunta | "o serviço está saudável? se não, onde?" | "o produto/jornada está funcionando?" |
-| Público | plantão, time do serviço | produto, negócio, liderança |
-| Recorte | um serviço | uma jornada ou domínio (checkout, onboarding), que atravessa vários serviços |
-| Sinais | SLOs, RED de entrada e dependências, saturação (USE) | métricas de negócio (`metrics.md` §8): pedidos, recusas por motivo, conversão, receita, logins |
-| UID / tags | `<serviço>-overview` · `service-overview` | `<jornada>-business` · `business` |
-| Pasta | do time do serviço | do domínio/produto |
+| Question | "is the service healthy? if not, where?" | "is the product/journey working?" |
+| Audience | on-call, service team | product, business, leadership |
+| Scope | one service | one journey or domain (checkout, onboarding), which spans several services |
+| Signals | SLOs, inbound and dependency RED, saturation (USE) | business metrics (`metrics.md` §8): orders, declines by reason, conversion, revenue, logins |
+| UID / tags | `<service>-overview` · `service-overview` | `<journey>-business` · `business` |
+| Folder | the service team's | the domain/product's |
 
-**O que é de negócio:** métrica que conta ou mede algo do domínio (`checkout.orders.created`, `checkout.payments.declined`, `checkout.cart.value`, `auth.logins`, assinaturas, exportações). **O que é de serviço:** semconv técnica (`http.*`, `rpc.*`, `db.*`, `messaging.*`), runtime, container, pools, filas, Collector, e a latência/erro de uma operação interna (`checkout.payment.duration` com `error.type` é técnica: mede o serviço, não o negócio). Na dúvida, pergunte "quem age sobre este gráfico?": o plantão → serviço; produto → negócio.
+**What is business:** a metric that counts or measures something in the domain (`checkout.orders.created`, `checkout.payments.declined`, `checkout.cart.value`, `auth.logins`, subscriptions, exports). **What is service:** technical semconv (`http.*`, `rpc.*`, `db.*`, `messaging.*`), runtime, container, pools, queues, Collector, and the latency/errors of an internal operation (`checkout.payment.duration` with `error.type` is technical: it measures the service, not the business). When in doubt, ask "who acts on this chart?": on-call → service; product → business.
 
-**Correlação sem misturar** — a pergunta "a queda de pedidos às 14h coincide com o aumento de erros no gateway de pagamento?" continua respondível:
-- **Links nos dois sentidos**, mantendo o intervalo de tempo (`keepTime`): o dashboard de negócio aponta para os dashboards de serviço da jornada; o de serviço aponta para o de negócio da jornada.
-- **Mesmas marcações** de deploy, feature flag e incidente nos dois: o "o que mudou?" aparece igual.
-- **Mesmas variáveis** (`env`, região) com os mesmos nomes, para o link levar o filtro junto.
-- Se uma métrica de negócio vira SLI de jornada (ex.: "pedidos concluídos ÷ iniciados"), ela entra no dashboard de serviço **como SLO** (faixa 1, via `slo.yaml`), não como painel solto.
+**Correlation without mixing** — the question "does the drop in orders at 2 p.m. coincide with the rise in payment gateway errors?" can still be answered:
+- **Links both ways**, keeping the time range (`keepTime`): the business dashboard points to the service dashboards of the journey; the service one points to the journey's business dashboard.
+- **Same annotations** for deploys, feature flags and incidents in both: "what changed?" looks the same.
+- **Same variables** (`env`, region) with the same names, so the link carries the filter along.
+- If a business metric becomes a journey SLI (e.g. "orders completed ÷ started"), it goes in the service dashboard **as an SLO** (row 1, through `slo.yaml`), not as a loose panel.
 
-**Conteúdo do dashboard de negócio:** volumes como taxa (`rate`) ou por janela (pedidos/h), comparação com a mesma hora da semana anterior (`offset 1w`), funil de conversão, recusas por motivo limitado, valor (histograma em unidade de moeda), e no máximo uma faixa de **status** dos SLOs das jornadas (verde/vermelho, com link para o dashboard de serviço), nunca RED nem saturação. Spec em `templates/dashboard-spec.md`, seção "Dashboard de negócio". O `gen_dashboard.py` gera só o dashboard de serviço e avisa `DSH-06` quando um painel parece de negócio. O dashboard de negócio é gerado a partir da spec.
+**Content of the business dashboard:** volumes as a rate (`rate`) or per window (orders/h), comparison with the same time the previous week (`offset 1w`), conversion funnel, declines by limited reason, value (histogram in a currency unit), and at most one row with the **status** of the journeys' SLOs (green/red, with a link to the service dashboard), never RED or saturation. Spec in `templates/dashboard-spec.md`, "Business dashboard" section. `gen_dashboard.py` only generates the service dashboard and warns with `DSH-06` when a panel looks like business. The business dashboard is generated from the spec.
 
-## 8. Dashboard como código
+## 8. Dashboard as code
 
-- `templates/dashboard-spec.md` descreve os painéis de forma **neutra** (pergunta, sinal, métrica, agregação, atributos, visualização, unidade, limites, "o que observar").
-- A partir da spec, gere o formato do backend em uso e versione em `observability/dashboards/`.
-- **Grafana:** siga o formato que o projeto já usa (JSON, Grafonnet/Jsonnet, Terraform, Foundation SDK); em projeto novo, **JSON simples carregado via provisioning**.
-- **Grafana + Prometheus/Mimir, gerado:** preencha `templates/dashboard.yaml` (serviço, seletor, `$env`, histograma de entrada, dependências da `coverage.md`, saturação, links) e rode `scripts/gen_dashboard.py`. Ele usa o **Grafana Foundation SDK** (schema atual: timeseries, stat, gauge, heatmap, table — nada de painel Angular legado), lê os SLOs OpenSLO para a faixa de SLOs e grava `dashboards/grafana/<uid>.json`. O YAML é a fonte de verdade; o JSON gerado também é versionado e `--check` no CI garante que os dois não divergem. Requer Python ≥ 3.11 e `grafana-foundation-sdk~=0.0.22` (versão fixa — ver SKILL.md). Para outros backends ou sem o SDK, gere o formato a partir da spec.
-- Evite geradores presos ao modelo antigo do Grafana (ex.: `grafana-dash-gen`: painéis `graph`/`singlestat`, alvos Graphite, alertas legados de painel) — o Grafana 11/12 removeu o Angular e esses alertas.
-- Nada de editar só pela interface sem exportar: a próxima aplicação sobrescreve ou diverge.
+- `templates/dashboard-spec.md` describes the panels in a **neutral** way (question, signal, metric, aggregation, attributes, visualization, unit, thresholds, "what to look for").
+- From the spec, generate the format of the backend in use and version it in `observability/dashboards/`.
+- **Grafana:** follow the format the project already uses (JSON, Grafonnet/Jsonnet, Terraform, Foundation SDK); in a new project, **plain JSON loaded through provisioning**.
+- **Grafana + Prometheus/Mimir, generated:** fill in `templates/dashboard.yaml` (service, selector, `$env`, inbound histogram, dependencies from `coverage.md`, saturation, links) and run `scripts/gen_dashboard.py`. It uses the **Grafana Foundation SDK** (current schema: timeseries, stat, gauge, heatmap, table — no legacy Angular panels), reads the OpenSLO SLOs for the SLO row and writes `dashboards/grafana/<uid>.json`. The YAML is the source of truth; the generated JSON is versioned too, and `--check` in CI ensures the two do not diverge. Requires Python ≥ 3.11 and `grafana-foundation-sdk~=0.0.22` (pinned version — see SKILL.md). For other backends or without the SDK, generate the format from the spec.
+- Avoid generators tied to the old Grafana model (e.g. `grafana-dash-gen`: `graph`/`singlestat` panels, Graphite targets, legacy panel alerts) — Grafana 11/12 removed Angular and those alerts.
+- No editing only in the UI without exporting: the next apply overwrites it or diverges.
 
-## 9. Como aplicar
+## 9. How to apply
 
-Os mesmos dois modos de `alerting.md`: como código pelo pipeline do projeto (padrão) ou `scripts/grafana_apply.py`/MCP do Grafana com **dry-run e confirmação**. **Grafana:** passo a passo de dashboards (JSON, provisioning, Terraform, API, marcações de deploy) em `backends/prometheus-grafana.md`, seção 6.1; aplicar dashboards e alertas juntos, na ordem certa, na seção 6.2.
+The same two ways as in `alerting.md`: as code through the project's pipeline (default) or `scripts/grafana_apply.py`/Grafana MCP with **dry-run and confirmation**. **Grafana:** dashboards step by step (JSON, provisioning, Terraform, API, deploy annotations) in `backends/prometheus-grafana.md`, section 6.1; applying dashboards and alerts together, in the right order, in section 6.2.
 
-## 10. Desempenho das queries
+## 10. Query performance
 
-- **Recording rules** (resultados pré-calculados) para queries caras usadas em painéis e alertas.
-- Intervalos razoáveis por padrão (6–24h); `rate` com janela compatível com o intervalo de coleta.
-- Evite regex em labels de alta cardinalidade.
+- **Recording rules** (precomputed results) for expensive queries used in panels and alerts.
+- Reasonable default ranges (6–24h); `rate` with a window compatible with the collection interval.
+- Avoid regex on high-cardinality labels.
 
-## 11. Higiene
+## 11. Hygiene
 
-- Todo dashboard tem **dono** e **descrição** (pergunta e público).
-- Cada painel diz **o que observar** ("se subir acima da linha vermelha, veja o painel de dependências").
-- No máximo **~15–20 painéis** por dashboard; o resto vai para dashboards de componente/debug com link.
-- Apague dashboards sem uso (estatísticas de acesso do backend) e os criados para um incidente específico.
+- Every dashboard has an **owner** and a **description** (question and audience).
+- Each panel says **what to look for** ("if it rises above the red line, see the dependencies panel").
+- At most **~15–20 panels** per dashboard; the rest goes to linked component/debug dashboards.
+- Delete unused dashboards (backend access statistics) and those created for a specific incident.
 
 ## 12. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `DSH-01` (mais de 20 painéis), `DSH-02` (ambientes misturados), `DSH-03` (painel sem unidade), `DSH-04` (contagem sem taxa), `DSH-05` (edição só pela interface), `DSH-06` (negócio e serviço no mesmo dashboard), `MET-03` (latência média).
+Details in `anti-patterns.md`: `DSH-01` (more than 20 panels), `DSH-02` (mixed environments), `DSH-03` (panel without a unit), `DSH-04` (count without a rate), `DSH-05` (edited only in the UI), `DSH-06` (business and service in the same dashboard), `MET-03` (average latency).

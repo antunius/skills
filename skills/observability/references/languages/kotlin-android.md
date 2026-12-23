@@ -1,23 +1,23 @@
 # Kotlin (Android)
 
-Aplicações foco: Jetpack Compose/Views com OkHttp/Retrofit. Regras gerais (crash-free, ANR, privacidade, consentimento): `frontend-mobile.md`. Kotlin no servidor (JVM): `java-kotlin.md`.
+Focus applications: Jetpack Compose/Views with OkHttp/Retrofit. General rules (crash-free, ANR, privacy, consent): `frontend-mobile.md`. Kotlin on the server (JVM): `java-kotlin.md`.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11, contra a documentação do `opentelemetry-android`.
-- **Versões:** `io.opentelemetry.android` (OpenTelemetry Android) — API de inicialização (`OpenTelemetryRum`) e módulos de instrumentação ainda mudam entre versões. Confira o README/CHANGELOG antes de escrever código.
+- **Checked in:** 2026-11, against the `opentelemetry-android` documentation.
+- **Versions:** `io.opentelemetry.android` (OpenTelemetry Android) — the initialization API (`OpenTelemetryRum`) and instrumentation modules still change between versions. Check the README/CHANGELOG before writing code.
 - **Docs:** https://opentelemetry.io/docs/platforms/android/ · https://github.com/open-telemetry/opentelemetry-android
 
-## 1. Detectar
+## 1. Detect
 
-- **Manifestos:** `build.gradle(.kts)` com `com.android.application`, `settings.gradle`, `libs.versions.toml`.
-- **Instrumentação existente:** `io.opentelemetry.android`, Firebase Crashlytics/Performance, `io.sentry`, `com.datadoghq`, New Relic, Embrace.
-- **Pontos:** `Activity`/`Fragment`/destinos de navegação Compose, OkHttp/Retrofit, Room, WorkManager (jobs), FCM.
+- **Manifests:** `build.gradle(.kts)` with `com.android.application`, `settings.gradle`, `libs.versions.toml`.
+- **Existing instrumentation:** `io.opentelemetry.android`, Firebase Crashlytics/Performance, `io.sentry`, `com.datadoghq`, New Relic, Embrace.
+- **Points:** `Activity`/`Fragment`/Compose navigation destinations, OkHttp/Retrofit, Room, WorkManager (jobs), FCM.
 
 ## 2. Setup
 
 ```kotlin
-// Application.onCreate — forma ilustrativa; os nomes exatos mudam entre versões
+// Application.onCreate — illustrative form; the exact names change between versions
 class CheckoutApp : Application() {
     lateinit var rum: OpenTelemetryRum
 
@@ -28,33 +28,33 @@ class CheckoutApp : Application() {
                 stringKey("service.version"), BuildConfig.VERSION_NAME,
                 stringKey("deployment.environment.name"), BuildConfig.BUILD_TYPE))
         rum = OpenTelemetryRum.builder(this, config)
-            // exporter OTLP/HTTP para um endpoint público dedicado, só escrita
+            // OTLP/HTTP exporter to a dedicated, write-only public endpoint
             .build()
     }
 }
 ```
 
-A biblioteca traz, conforme os módulos incluídos: detecção de **crash**, **ANR**, ciclo de vida de Activity/Fragment, renderização lenta/congelada, tempo de abertura e **buffer em disco**.
+The library provides, depending on the modules included: **crash** detection, **ANR**, Activity/Fragment lifecycle, slow/frozen rendering, startup time and **disk buffering**.
 
 ## 3. Resource attributes
 
-`service.name` do app, `service.version` (`VERSION_NAME`), `os.version`, `device.model.name` — limitados. Nunca IDs de usuário em resource.
+The app's `service.name`, `service.version` (`VERSION_NAME`), `os.version`, `device.model.name` — limited. Never user IDs in the resource.
 
-## 4. Auto-instrumentação
+## 4. Auto-instrumentation
 
-| Tipo | Como | Observação |
+| Type | How | Note |
 |---|---|---|
-| Crash | módulo de crash do OpenTelemetry Android ou Crashlytics/Sentry | **mapping do R8/ProGuard** enviado no build |
-| ANR | módulo de ANR | app travado > 5 s |
-| Rede | instrumentação OkHttp (biblioteca `okhttp-3.0` do OTel Java, por bytecode/plugin ou interceptor) | propague `traceparent` **só** para as próprias APIs |
-| Telas | ciclo de vida de Activity/Fragment; Compose: span por destino de navegação | nome da tela como template |
-| Jank | renderização lenta/congelada; `JankStats` (AndroidX) | |
+| Crash | OpenTelemetry Android crash module or Crashlytics/Sentry | **R8/ProGuard mapping** uploaded in the build |
+| ANR | ANR module | app frozen > 5 s |
+| Network | OkHttp instrumentation (OTel Java `okhttp-3.0` library, through bytecode/plugin or interceptor) | propagate `traceparent` **only** to your own APIs |
+| Screens | Activity/Fragment lifecycle; Compose: span per navigation destination | screen name as a template |
+| Jank | slow/frozen rendering; `JankStats` (AndroidX) | |
 
-## 5. Métricas
+## 5. Metrics
 
-- **Sessões sem crash**, **ANR rate**, **tempo de abertura**, **frames lentos/congelados** por versão do app.
-- Atributos limitados: versão do app, versão do Android (API level), classe do dispositivo, tela.
-- Métricas próprias com a API OTel (`meter.histogramBuilder(...).setUnit("s")...`, como em `java-kotlin.md`) quando o módulo suportar; senão, eventos agregados no backend.
+- **Crash-free sessions**, **ANR rate**, **startup time**, **slow/frozen frames** per app version.
+- Limited attributes: app version, Android version (API level), device class, screen.
+- Custom metrics with the OTel API (`meter.histogramBuilder(...).setUnit("s")...`, as in `java-kotlin.md`) when the module supports it; otherwise, events aggregated in the backend.
 
 ## 6. Traces
 
@@ -80,38 +80,38 @@ suspend fun buy(cart: Cart) {
 }
 ```
 
-**Coroutines:** o contexto OTel não atravessa troca de dispatcher sozinho — use `Context.current().asContextElement()`.
+**Coroutines:** the OTel context does not cross a dispatcher switch by itself — use `Context.current().asContextElement()`.
 
 ## 7. Logs
 
-`Log`/Timber para diagnóstico local; telemetria como eventos estruturados (mensagem constante + atributos), sem PII.
+`Log`/Timber for local diagnosis; telemetry as structured events (constant message + attributes), without PII.
 
-## 8. Erros
+## 8. Errors
 
-- `error.type` = `e::class.qualifiedName`; erros de rede com valores fixos (`network`, `timeout`).
-- `Thread.setDefaultUncaughtExceptionHandler` é usado pelo módulo de crash — não substitua sem encadear o anterior.
+- `error.type` = `e::class.qualifiedName`; network errors with fixed values (`network`, `timeout`).
+- `Thread.setDefaultUncaughtExceptionHandler` is used by the crash module — do not replace it without chaining the previous one.
 
-## 9. Convivência
+## 9. Coexistence
 
-Crashlytics + OTel: possível (crash pela Crashlytics, traces pelo OTel), mas **encadeie** os handlers de exceção. Não instrumente OkHttp com dois SDKs.
+Crashlytics + OTel: possible (crashes through Crashlytics, traces through OTel), but **chain** the exception handlers. Do not instrument OkHttp with two SDKs.
 
-## 10. Offline e envio
+## 10. Offline and sending
 
-Buffer em disco (módulo de disk buffering) com limite de tamanho e idade; envio em lote; WorkManager para reenviar; respeite economia de dados/bateria.
+Disk buffer (disk buffering module) with a size and age limit; batched sending; WorkManager to resend; respect data/battery saver.
 
-## 11. Testes
+## 11. Tests
 
-`InMemorySpanExporter` (opentelemetry-sdk-testing) em testes unitários/instrumentados; verifique que chamadas a terceiros não levam `traceparent`.
+`InMemorySpanExporter` (opentelemetry-sdk-testing) in unit/instrumented tests; check that calls to third parties do not carry `traceparent`.
 
-## 12. Armadilhas
+## 12. Pitfalls
 
-- Build release sem upload do **mapping** → stack traces ofuscados.
-- Interceptor OkHttp propagando para todos os hosts.
-- Inicializar a telemetria antes do consentimento.
-- Spans por recomposição do Compose (cardinalidade e volume) — instrumente navegação e ações, não composições.
+- Release build without uploading the **mapping** → obfuscated stack traces.
+- OkHttp interceptor propagating to every host.
+- Initializing telemetry before consent.
+- Spans per Compose recomposition (cardinality and volume) — instrument navigation and actions, not compositions.
 
-## 13. Verificar localmente
+## 13. Verify locally
 
-Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+For one specific metric, follow the six steps in `metrics.md` §12 (exists → name/type/unit → distribution → tags → value moves → reaches the backend); the commands below cover steps 1–5.
 
-No emulador, aponte o exporter para `http://10.0.2.2:4318` (Collector local na máquina host), percorra a jornada e confira o trace do app ao backend no Grafana.
+In the emulator, point the exporter to `http://10.0.2.2:4318` (local Collector on the host machine), go through the journey and check the trace from the app to the backend in Grafana.

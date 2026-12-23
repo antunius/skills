@@ -1,9 +1,0 @@
-schema_version: "1.1"
-name: java-consumer-passos-com-inbox
-expected_outcome: |
-  Mostra que a inbox está correta para efeitos no banco, mas não protege as chamadas remotas: quando acesso.liberar falha, o rollback
-  apaga também o registro da inbox, a reentrega repete reserva e cobrança (até 5 vezes com o backoff atual) e, na DLT, os efeitos
-  ficam. Corrige fazendo o listener só gravar inbox + matrícula + saga numa transação, com passos executados fora dela, estado
-  persistido, chave idempotente por passo e compensação da vaga e da taxa; não propõe tirar a inbox da transação como solução.
-context:
-  scaffold_script: place-files.sh

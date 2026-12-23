@@ -1,0 +1,48 @@
+# Client timeout with success on the server: the client gives up after 1 s and redoes, but the server has already
+# completed (or is still completing) the effect of the first attempt. Domain: references/faults/business-rules.md
+# Injection: the load goes through Toxiproxy's "app" proxy (localhost:18080 -> app:8080). A latency toxic on the
+# RESPONSE (downstream) holds the response for ~2 s: the app receives the request right away and writes the effect, but
+# the client would only see the response after its 1 s timeout. The client redoes up to 3 times with the SAME
+# Idempotency-Key (it is the same logical request).
+# Without protection: each retry becomes a new charge. With protection: idempotency key on the server (the retry gets
+# the stored response, or 409 while the first one is still IN_PROGRESS).
+# Prerequisite: app in compose as the "app" service (the proxy points to app:8080); app on the host: change the
+# upstream of the "app" proxy in toxiproxy.json to host.docker.internal:8080.
+name: client-timeout-with-retry
+description: "App response delayed 2 s by the proxy; client with a 1 s timeout and 3 retries with the same key; a single charge"
+maturity: L2
+target: http://localhost:18080                     # "app" proxy (NOT the direct port 8080)  # ADJUST if you change the port
+hypothesis: "With the response delayed by 2000 ms and the client giving up after 1 s and redoing 3 times with the same key, there is exactly 1 charge for the order"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 1.0                              # the client will see timeouts by design; the invariant is what decides
+  max_p99_ms: 30000
+  min_requests: 20                                 # with 1 request the abort never gets evaluated; the failure is short
+faults:
+  - type: toxic
+    proxy: app
+    toxic: latency
+    stream: downstream                             # delays only the response: the server processes normally
+    toxicity: 1.0
+    attributes: {latency: 2000, jitter: 0}         # ADJUST: always greater than client_timeout_s
+    # Alternative: toxic: timeout with attributes: {timeout: 0} (the response never reaches the client).
+load:
+  method: POST
+  path: /payments                                  # ADJUST
+  headers: {Content-Type: application/json}
+  body: {orderId: p-timeout-1, amount: 100}        # ADJUST
+  requests: 1                                      # one logical request...
+  concurrency: 1
+  client_timeout_s: 1                              # ...that the client abandons after 1 s...
+  retries: 3                                       # ...and redoes 3 times with the same key
+  idempotency_key: unique                          # one key per logical request, repeated on the retries
+assertions:
+  expect_status: [200, 201, 409]
+invariants:
+  - name: exactly 1 charge despite the client's retries
+    sql: "select count(*) from charge where order_id = 'p-timeout-1'"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app   # Postgres DIRECT
+    expect: 1

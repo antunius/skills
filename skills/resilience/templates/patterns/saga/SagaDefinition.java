@@ -1,4 +1,4 @@
-package com.exemplo.app.saga; // AJUSTE
+package com.example.app.saga; // ADJUST
 
 import java.time.Duration;
 import java.util.HashSet;
@@ -7,82 +7,82 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Passos de uma saga, em ordem: COMPENSAVEL* → PONTO_SEM_VOLTA? → REPETIVEL*.
+ * Steps of a saga, in order: COMPENSABLE* → POINT_OF_NO_RETURN? → RETRIABLE*.
  *
- * - COMPENSAVEL: dá para desfazer (reserva). Fica antes do ponto sem volta.
- * - PONTO_SEM_VOLTA: concluiu, a saga só anda para frente (cobrança). Também precisa de compensação, para
- *   o caso em que o resultado ficou desconhecido (timeout) e as tentativas acabaram.
- * - REPETIVEL: tem que terminar; insiste até conseguir. Se o destino pode recusar de vez, o passo não é
- *   repetível: ponha-o (ou uma pré-reserva dele) antes do ponto sem volta.
+ * - COMPENSABLE: can be undone (reservation). Comes before the point of no return.
+ * - POINT_OF_NO_RETURN: once completed, the saga only moves forward (charge). It also needs a compensation, for
+ *   the case in which the result was left unknown (timeout) and the attempts ran out.
+ * - RETRIABLE: must finish; keeps trying until it succeeds. If the destination can refuse for good, the step is
+ *   not retriable: put it (or a pre-reservation of it) before the point of no return.
  *
- * O nome do passo é gravado no banco: não renomeie nem remova passo com saga em andamento. Mudou o fluxo?
- * Crie outro tipo (ex.: "pedido-v2") e mantenha o antigo até esvaziar.
+ * The step's name is stored in the database: do not rename or remove a step with sagas in progress. Did the flow
+ * change? Create another type (e.g. "order-v2") and keep the old one until it drains.
  */
-public record SagaDefinition(String tipo, Duration prazo, List<Passo> passos) {
+public record SagaDefinition(String type, Duration deadline, List<Step> steps) {
 
-    public enum Tipo { COMPENSAVEL, PONTO_SEM_VOLTA, REPETIVEL }
+    public enum Type { COMPENSABLE, POINT_OF_NO_RETURN, RETRIABLE }
 
-    public interface Passo {
-        String nome();
+    public interface Step {
+        String name();
 
-        Tipo tipo();
-
-        /**
-         * Pode rodar mais de uma vez (crash, timeout): envie ctx.chave() como Idempotency-Key.
-         * Devolve um resultado opcional para os passos seguintes. Exceções: {@link RecusaDefinitiva} = o
-         * negócio disse não (4xx), não adianta repetir; qualquer outra = transitória ou desconhecida, repete.
-         */
-        String executar(Contexto ctx);
+        Type type();
 
         /**
-         * Desfaz pelo ctx.chave() original, não por um id que talvez nunca tenha chegado. Precisa aceitar:
-         * rodar duas vezes; passo que nunca aconteceu (o destino responde ok E passa a recusar essa chave,
-         * senão a requisição original atrasada chega depois do cancelamento e aplica o efeito).
+         * May run more than once (crash, timeout): send ctx.key() as the Idempotency-Key.
+         * Returns an optional result for the next steps. Exceptions: {@link PermanentRejection} = the
+         * business said no (4xx), repeating is useless; any other = transient or unknown, retry.
          */
-        void compensar(Contexto ctx);
+        String execute(Context ctx);
+
+        /**
+         * Undoes by the original ctx.key(), not by an id that may never have arrived. Must accept:
+         * running twice; a step that never happened (the destination answers ok AND from then on refuses that key,
+         * otherwise the delayed original request arrives after the cancellation and applies the effect).
+         */
+        void compensate(Context ctx);
     }
 
-    /** @param resultados resultado dos passos já concluídos, por nome */
-    public record Contexto(UUID sagaId, String chaveNegocio, String payload, String passo,
-                           Map<String, String> resultados) {
+    /** @param results result of the steps already completed, by name */
+    public record Context(UUID sagaId, String businessKey, String payload, String step,
+                          Map<String, String> results) {
 
-        /** Estável entre tentativas e reinícios: a mesma chave em toda repetição deste passo. */
-        public String chave() {
-            return sagaId + ":" + passo;
+        /** Stable across attempts and restarts: the same key in every repetition of this step. */
+        public String key() {
+            return sagaId + ":" + step;
         }
 
-        /** Idempotency-Key da própria compensação (dois estornos com a mesma chave = um estorno). */
-        public String chaveCompensacao() {
-            return chave() + ":compensacao";
+        /** Idempotency-Key of the compensation itself (two refunds with the same key = one refund). */
+        public String compensationKey() {
+            return key() + ":compensation";
         }
     }
 
-    /** O destino recusou por regra de negócio: sem saldo, sem estoque, dado inválido. */
-    public static class RecusaDefinitiva extends RuntimeException {
-        public RecusaDefinitiva(String motivo) {
-            super(motivo);
+    /** The destination refused because of a business rule: no balance, no stock, invalid data. */
+    public static class PermanentRejection extends RuntimeException {
+        public PermanentRejection(String reason) {
+            super(reason);
         }
 
-        public RecusaDefinitiva(String motivo, Throwable causa) {
-            super(motivo, causa);
+        public PermanentRejection(String reason, Throwable cause) {
+            super(reason, cause);
         }
     }
 
     public SagaDefinition {
-        passos = List.copyOf(passos);
-        var nomes = new HashSet<String>();
-        Tipo anterior = Tipo.COMPENSAVEL;
-        for (Passo p : passos) {
-            if (!nomes.add(p.nome())) {
-                throw new IllegalArgumentException("passo repetido: " + p.nome());
+        steps = List.copyOf(steps);
+        var names = new HashSet<String>();
+        Type previous = Type.COMPENSABLE;
+        for (Step p : steps) {
+            if (!names.add(p.name())) {
+                throw new IllegalArgumentException("duplicate step: " + p.name());
             }
-            boolean foraDeOrdem = p.tipo().compareTo(anterior) < 0;
-            boolean doisPontosSemVolta = p.tipo() == Tipo.PONTO_SEM_VOLTA && anterior == Tipo.PONTO_SEM_VOLTA;
-            if (foraDeOrdem || doisPontosSemVolta) {
-                throw new IllegalArgumentException("ordem inválida em '" + p.nome()
-                        + "': use COMPENSAVEL* → PONTO_SEM_VOLTA? → REPETIVEL*");
+            boolean outOfOrder = p.type().compareTo(previous) < 0;
+            boolean twoPointsOfNoReturn = p.type() == Type.POINT_OF_NO_RETURN && previous == Type.POINT_OF_NO_RETURN;
+            if (outOfOrder || twoPointsOfNoReturn) {
+                throw new IllegalArgumentException("invalid order at '" + p.name()
+                        + "': use COMPENSABLE* → POINT_OF_NO_RETURN? → RETRIABLE*");
             }
-            anterior = p.tipo();
+            previous = p.type();
         }
     }
 }

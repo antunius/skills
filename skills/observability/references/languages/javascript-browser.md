@@ -1,24 +1,24 @@
-# JavaScript no navegador
+# JavaScript in the browser
 
-Aplicações foco: SPAs (React, Vue, Angular, Svelte) e Next.js/Nuxt no cliente. Regras gerais (privacidade, Core Web Vitals, CORS, custo): `frontend-mobile.md`.
+Focus applications: SPAs (React, Vue, Angular, Svelte) and Next.js/Nuxt on the client. General rules (privacy, Core Web Vitals, CORS, cost): `frontend-mobile.md`.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11, contra opentelemetry.io/docs/languages/js (browser) e a documentação da biblioteca `web-vitals`.
-- **Versões:** `@opentelemetry/sdk-trace-web` e instrumentações web 0.x/2.x — o suporte de navegador ainda amadurece (traces mais maduros que métricas e logs) e a API do provider mudou entre majors (`spanProcessors` no construtor vs `addSpanProcessor`). `web-vitals` 4.x/5.x. Confira no npm.
+- **Checked in:** 2026-11, against opentelemetry.io/docs/languages/js (browser) and the `web-vitals` library documentation.
+- **Versions:** `@opentelemetry/sdk-trace-web` and web instrumentations 0.x/2.x — browser support is still maturing (traces more mature than metrics and logs) and the provider API changed between majors (`spanProcessors` in the constructor vs `addSpanProcessor`). `web-vitals` 4.x/5.x. Check on npm.
 - **Docs:** https://opentelemetry.io/docs/languages/js/getting-started/browser/ · https://github.com/GoogleChrome/web-vitals
 
-## 1. Detectar
+## 1. Detect
 
-- **Manifestos:** `package.json` com `react`, `vue`, `@angular/core`, `svelte`, `next`, `nuxt`, `vite`.
-- **Instrumentação existente:** `@opentelemetry/sdk-trace-web`, `@grafana/faro-*`, `@sentry/browser`/`@sentry/react`, `@datadog/browser-rum`, `newrelic` browser agent, `web-vitals`, Google Analytics.
-- **Entradas:** rotas do router (`react-router` `<Route path>`, `vue-router`, `app/` do Next.js) — use o **template** da rota.
-- **Saídas:** `fetch`, `XMLHttpRequest`, `axios`, clientes GraphQL.
+- **Manifests:** `package.json` with `react`, `vue`, `@angular/core`, `svelte`, `next`, `nuxt`, `vite`.
+- **Existing instrumentation:** `@opentelemetry/sdk-trace-web`, `@grafana/faro-*`, `@sentry/browser`/`@sentry/react`, `@datadog/browser-rum`, `newrelic` browser agent, `web-vitals`, Google Analytics.
+- **Entries:** router routes (`react-router` `<Route path>`, `vue-router`, Next.js `app/`) — use the route **template**.
+- **Exits:** `fetch`, `XMLHttpRequest`, `axios`, GraphQL clients.
 
 ## 2. Setup
 
 ```ts
-// telemetry.ts — carregue o mais cedo possível no bundle
+// telemetry.ts — load as early as possible in the bundle
 import { WebTracerProvider, BatchSpanProcessor } from '@opentelemetry/sdk-trace-web';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { ZoneContextManager } from '@opentelemetry/context-zone';
@@ -26,9 +26,9 @@ import { registerInstrumentations } from '@opentelemetry/instrumentation';
 import { DocumentLoadInstrumentation } from '@opentelemetry/instrumentation-document-load';
 import { FetchInstrumentation } from '@opentelemetry/instrumentation-fetch';
 import { UserInteractionInstrumentation } from '@opentelemetry/instrumentation-user-interaction';
-import { resourceFromAttributes } from '@opentelemetry/resources';   // versões antigas: new Resource({...})
+import { resourceFromAttributes } from '@opentelemetry/resources';   // older versions: new Resource({...})
 
-const OWN_APIS = [/^https:\/\/api\.example\.com\//];   // propagar SÓ para as próprias APIs
+const OWN_APIS = [/^https:\/\/api\.example\.com\//];   // propagate ONLY to your own APIs
 
 const provider = new WebTracerProvider({
   resource: resourceFromAttributes({
@@ -37,7 +37,7 @@ const provider = new WebTracerProvider({
     'deployment.environment.name': import.meta.env.MODE,
   }),
   spanProcessors: [new BatchSpanProcessor(new OTLPTraceExporter({
-    url: 'https://otel-rum.example.com/v1/traces',      // endpoint público dedicado, só escrita
+    url: 'https://otel-rum.example.com/v1/traces',      // dedicated public endpoint, write-only
   }))],
 });
 provider.register({ contextManager: new ZoneContextManager() });
@@ -51,33 +51,33 @@ registerInstrumentations({
 });
 ```
 
-Não há variáveis de ambiente no navegador: configure no build (`import.meta.env`, `process.env.NEXT_PUBLIC_*`).
+There are no environment variables in the browser: configure at build time (`import.meta.env`, `process.env.NEXT_PUBLIC_*`).
 
 ## 3. Resource attributes
 
-`service.name` próprio do frontend (ex.: `checkout-web`), `service.version` do build (para source maps e comparação de releases), `deployment.environment.name`. Atributos do dispositivo (`browser.*`, tipo de dispositivo) limitados.
+The frontend's own `service.name` (e.g. `checkout-web`), `service.version` from the build (for source maps and release comparison), `deployment.environment.name`. Limited device attributes (`browser.*`, device type).
 
-## 4. Auto-instrumentação
+## 4. Auto-instrumentation
 
-| Tipo | Pacote | Observação |
+| Type | Package | Note |
 |---|---|---|
-| Carga do documento | `instrumentation-document-load` | timings de navegação e recursos |
-| fetch / XHR | `instrumentation-fetch`, `instrumentation-xml-http-request` | **`propagateTraceHeaderCorsUrls`** só com as próprias APIs |
-| Interações | `instrumentation-user-interaction` | limite os eventos; um span por clique pode ser muito |
-| Navegação SPA | depende do router — crie span por troca de rota com o template | |
+| Document load | `instrumentation-document-load` | navigation and resource timings |
+| fetch / XHR | `instrumentation-fetch`, `instrumentation-xml-http-request` | **`propagateTraceHeaderCorsUrls`** only with your own APIs |
+| Interactions | `instrumentation-user-interaction` | limit the events; one span per click may be too much |
+| SPA navigation | depends on the router — create a span per route change with the template | |
 
-## 5. Métricas (Core Web Vitals)
+## 5. Metrics (Core Web Vitals)
 
 ```ts
 import { onLCP, onINP, onCLS, onTTFB, onFCP, type Metric } from 'web-vitals';
 
-const route = () => currentRouteTemplate();          // '/produto/{id}', nunca location.pathname
+const route = () => currentRouteTemplate();          // '/product/{id}', never location.pathname
 const device = () => (matchMedia('(max-width: 768px)').matches ? 'mobile' : 'desktop');
 
 function report(metric: Metric) {
   queue.push({
     name: `web_vital.${metric.name.toLowerCase()}`,   // lcp, inp, cls, ttfb, fcp
-    value: metric.name === 'CLS' ? metric.value : metric.value / 1000,   // segundos, exceto CLS
+    value: metric.name === 'CLS' ? metric.value : metric.value / 1000,   // seconds, except CLS
     attributes: { 'http.route': route(), 'device.type': device(), 'web_vital.rating': metric.rating },
   });
 }
@@ -88,7 +88,7 @@ addEventListener('visibilitychange', () => {
 });
 ```
 
-Envie para um endpoint próprio (que converte em histograma) ou use `@opentelemetry/sdk-metrics` com exporter OTLP/HTTP no navegador (confira a maturidade). O SLI usa **p75** (`frontend-mobile.md`).
+Send to your own endpoint (which converts to a histogram) or use `@opentelemetry/sdk-metrics` with the OTLP/HTTP exporter in the browser (check its maturity). The SLI uses **p75** (`frontend-mobile.md`).
 
 ## 6. Traces
 
@@ -100,7 +100,7 @@ async function onBuyClick(cart: Cart) {
   await tracer.startActiveSpan('checkout.buy', async (span) => {
     span.setAttribute('checkout.cart.items_count', cart.items.length);
     try {
-      await api.createOrder(cart);            // fetch instrumentado: traceparent vai junto (domínio próprio)
+      await api.createOrder(cart);            // instrumented fetch: traceparent goes along (own domain)
     } catch (e) {
       span.recordException(e as Error);
       span.setStatus({ code: SpanStatusCode.ERROR });
@@ -112,48 +112,48 @@ async function onBuyClick(cart: Cart) {
 }
 ```
 
-**Contexto assíncrono:** o navegador não tem `AsyncLocalStorage`; o `ZoneContextManager` (zone.js) propaga por promises e callbacks. Sem ele, passe o contexto explicitamente (`context.with`).
+**Async context:** the browser has no `AsyncLocalStorage`; `ZoneContextManager` (zone.js) propagates through promises and callbacks. Without it, pass the context explicitly (`context.with`).
 
-**CORS:** a API precisa responder `Access-Control-Allow-Headers: traceparent, tracestate` (e `baggage` se usar).
+**CORS:** the API has to respond with `Access-Control-Allow-Headers: traceparent, tracestate` (and `baggage` if used).
 
-## 7. Logs e erros
+## 7. Logs and errors
 
 ```ts
 addEventListener('error', (e) => reportError(e.error ?? e.message, 'error'));
 addEventListener('unhandledrejection', (e) => reportError(e.reason, 'unhandledrejection'));
 ```
 
-- React: Error Boundary que registra no span ativo e envia o erro.
-- Ignore ruído: `chrome-extension://`, `moz-extension://`, `ResizeObserver loop`, `Script error.` sem detalhes.
-- `error.type` = nome da classe (`TypeError`) — nunca a mensagem.
-- **Source maps**: gere no build e envie ao backend de erros de forma privada (não publique `.map` no site).
+- React: an Error Boundary that records on the active span and sends the error.
+- Ignore noise: `chrome-extension://`, `moz-extension://`, `ResizeObserver loop`, `Script error.` without details.
+- `error.type` = class name (`TypeError`) — never the message.
+- **Source maps**: generate them in the build and send them to the error backend privately (do not publish `.map` on the site).
 
-## 8. Erros de rede
+## 8. Network errors
 
-Fetch com `!response.ok` não é exceção: registre o status no span (`http.response.status_code`) e conte como erro do lado cliente (4xx e 5xx). Falha de rede (`TypeError: Failed to fetch`) → `error.type="network"`.
+A fetch with `!response.ok` is not an exception: record the status on the span (`http.response.status_code`) and count it as a client-side error (4xx and 5xx). Network failure (`TypeError: Failed to fetch`) → `error.type="network"`.
 
-## 9. Convivência
+## 9. Coexistence
 
-Faro, Sentry e Datadog RUM têm SDKs próprios (alguns baseados em OTel). Se o projeto já usa um, mantenha; não carregue dois SDKs instrumentando `fetch` (spans e headers duplicados).
+Faro, Sentry and Datadog RUM have their own SDKs (some based on OTel). If the project already uses one, keep it; do not load two SDKs instrumenting `fetch` (duplicated spans and headers).
 
-## 10. Encerramento da página
+## 10. Page teardown
 
-Use `sendBeacon`/`fetch(…, { keepalive: true })` em `visibilitychange` → `hidden` (e `pagehide`). `unload` não é confiável.
+Use `sendBeacon`/`fetch(…, { keepalive: true })` on `visibilitychange` → `hidden` (and `pagehide`). `unload` is not reliable.
 
-## 11. Testes
+## 11. Tests
 
-Testes de unidade com `InMemorySpanExporter` (de `@opentelemetry/sdk-trace-base`) no ambiente jsdom; teste de ponta a ponta (Playwright) verificando que a requisição para a API leva `traceparent` e a de terceiros não.
+Unit tests with `InMemorySpanExporter` (from `@opentelemetry/sdk-trace-base`) in the jsdom environment; end-to-end test (Playwright) checking that the request to the API carries `traceparent` and the one to third parties does not.
 
-## 12. Armadilhas
+## 12. Pitfalls
 
-- `propagateTraceHeaderCorsUrls` amplo demais (ex.: `/.*/`) → `traceparent` para terceiros e erros de CORS neles.
-- `location.pathname` como atributo → cardinalidade e PII.
-- Chave de ingestão com permissão de leitura no bundle.
-- Amostragem por evento em vez de por sessão.
-- **Next.js:** código de cliente usa `instrumentation-client.ts` (versões recentes) e o servidor usa `instrumentation.ts` — confira a versão do framework.
+- `propagateTraceHeaderCorsUrls` too broad (e.g. `/.*/`) → `traceparent` to third parties and CORS errors there.
+- `location.pathname` as an attribute → cardinality and PII.
+- Ingestion key with read permission in the bundle.
+- Sampling per event instead of per session.
+- **Next.js:** client code uses `instrumentation-client.ts` (recent versions) and the server uses `instrumentation.ts` — check the framework version.
 
-## 13. Verificar localmente
+## 13. Verify locally
 
-Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+For one specific metric, follow the six steps in `metrics.md` §12 (exists → name/type/unit → distribution → tags → value moves → reaches the backend); the commands below cover steps 1–5.
 
-Rode o app apontando o exporter para o Collector local (receiver OTLP/HTTP com CORS liberado para `http://localhost:*`), clique na jornada e confira no Grafana o trace atravessando do navegador ao backend.
+Run the app with the exporter pointing to the local Collector (OTLP/HTTP receiver with CORS allowed for `http://localhost:*`), click through the journey and check in Grafana that the trace crosses from the browser to the backend.

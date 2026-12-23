@@ -1,0 +1,54 @@
+# A middle step refuses (payment 422) after stock has already been reserved.
+# Domain: references/faults/consistency.md ("Failure in the middle of a flow across services")
+# Without protection: the POST fails and the stock reservation stays stuck, or the order stays stopped in PROCESSING.
+# With protection: saga (templates/patterns/saga): compensates in reverse order and the order ends up CANCELLED.
+# Prerequisite: wiremock/mappings/saga-partners-ok.json loaded beforehand (baseline with everything healthy).
+# The saga and saga_step tables only exist after the fix. In the "before", use only the business invariants
+# (marked below) and query the reservation in the stock service's database/API.
+name: saga-step-fails
+description: "Payment refuses every order; no order confirmed, none stopped, every reservation undone"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With payment refusing 100% of the charges, POST /orders keeps errors < 1% (202) and, within 45 s, the 50 orders are CANCELLED with the stock reservation compensated"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 1.0                              # in the "before" the POST may fail by design; the invariant decides
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: wiremock
+    url: http://localhost:8089
+    mapping_file: ../wiremock/mappings/saga-payment-declined.json   # relative to THIS file
+load:
+  method: POST
+  path: /orders                                    # ADJUST
+  headers: {Content-Type: application/json}
+  body: {customerId: c-saga-1, sku: SKU-1, quantity: 1, amount: 100}   # ADJUST
+  requests: 50
+  concurrency: 5
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+hold_after_load_s: 45                              # the saga runs after the 202: keeps the fault until the workers process it
+assertions:
+  max_error_rate: 0.01
+  expect_status: [200, 201, 202]
+invariants:
+  - name: no order in an intermediate state (business)
+    sql: "select count(*) from orders where status not in ('CONFIRMED', 'CANCELLED') and created_at > now() - interval '10 minutes'"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: every order from the fault was cancelled (business)
+    sql: "select count(*) from orders where status = 'CANCELLED' and created_at > now() - interval '10 minutes'"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect_min: 50
+  - name: no compensated saga with a step left to undo
+    sql: "select count(*) from saga s join saga_step p on p.saga_id = s.id where s.status = 'COMPENSATED' and p.status <> 'COMPENSATED'"
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: no saga waiting for intervention
+    sql: "select count(*) from saga where status = 'INTERVENTION'"
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0

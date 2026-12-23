@@ -1,86 +1,86 @@
-# Experimentos de falha
+# Failure experiments
 
-Um experimento é uma pergunta com resposta medível: "quando X falha, o sistema faz Y?". Sem hipótese, injetar falha é só quebrar coisas.
+An experiment is a question with a measurable answer: "when X fails, does the system do Y?". Without a hypothesis, injecting failures is just breaking things.
 
-## 1. O loop de 9 passos
+## 1. The 9-step loop
 
-| # | Passo | O que escrever | Exemplo |
+| # | Step | What to write | Example |
 |---|---|---|---|
-| 1 | **Steady state** | métrica que representa "funcionando" e sua faixa normal, medida antes | `POST /checkout`: erro < 1%, p99 < 800 ms; 1 cobrança por pedido |
-| 2 | **Hipótese** | o comportamento esperado **sob a falha**, falsificável | "Com o frete a 3 s, `/checkout` responde em < 1,5 s com frete estimado e erro < 1%" |
-| 3 | **Variável** | uma falha do catálogo, com parâmetros | toxic `latency` 3000 ms ± 200 no proxy `frete` |
-| 4 | **Blast radius** | o que pode ser afetado e até onde | só o compose local; 200 requisições, 20 concorrentes |
-| 5 | **Aborto** | limites numéricos que param o experimento e quem decide | erro > 50% ou p99 > 10 s → remove a falha |
-| 6 | **Rodar** | `chaos.py scenario run` | — |
-| 7 | **Analisar** | hipótese confirmada ou refutada, com números | p99 = 9,8 s, 34% de erro: refutada |
-| 8 | **Agir** | padrão aplicado ou ticket com dono | timeout 800 ms + CB + fallback estimado |
-| 9 | **Documentar** | relatório + cenário versionado + teste no CI | `resilience/experiments/…md` |
+| 1 | **Steady state** | metric that represents "working" and its normal range, measured beforehand | `POST /checkout`: error < 1%, p99 < 800 ms; 1 charge per order |
+| 2 | **Hypothesis** | the expected behavior **under failure**, falsifiable | "With shipping at 3 s, `/checkout` responds in < 1.5 s with estimated shipping and error < 1%" |
+| 3 | **Variable** | one failure from the catalog, with parameters | toxic `latency` 3000 ms ± 200 on the `shipping` proxy |
+| 4 | **Blast radius** | what may be affected and how far | local compose only; 200 requests, 20 concurrent |
+| 5 | **Abort** | numeric limits that stop the experiment and who decides | error > 50% or p99 > 10 s → removes the failure |
+| 6 | **Run** | `chaos.py scenario run` | — |
+| 7 | **Analyze** | hypothesis confirmed or refuted, with numbers | p99 = 9.8 s, 34% errors: refuted |
+| 8 | **Act** | pattern applied or ticket with an owner | 800 ms timeout + CB + estimated fallback |
+| 9 | **Document** | report + versioned scenario + test in CI | `resilience/experiments/…md` |
 
-Regras da hipótese:
-- **Uma variável por vez.** Duas falhas juntas só depois que cada uma passou sozinha.
-- **Falsificável**: tem número. "O sistema aguenta" não é hipótese; "erro < 1% e p99 < 1,5 s" é.
-- **Inclui uma invariante de negócio** sempre que a operação tem efeito (cobrança, estoque, saldo, pedido, evento).
-- Escrita **antes** de rodar. Hipótese ajustada depois do resultado é racionalização.
+Hypothesis rules:
+- **One variable at a time.** Two failures together only after each one has passed on its own.
+- **Falsifiable**: it has a number. "The system holds up" is not a hypothesis; "error < 1% and p99 < 1.5 s" is.
+- **Includes a business invariant** whenever the operation has an effect (charge, stock, balance, order, event).
+- Written **before** running. A hypothesis adjusted after the result is rationalization.
 
-## 2. Invariantes de negócio
+## 2. Business invariants
 
-O que precisa continuar verdadeiro depois da falha, independente de status HTTP:
+What must remain true after the failure, regardless of HTTP status:
 
-| Domínio | Invariante | Como checar (seção `invariants:` do cenário) |
+| Domain | Invariant | How to check (`invariants:` section of the scenario) |
 |---|---|---|
-| Pagamento | no máximo 1 cobrança por pedido/idempotency key | `select count(*) from cobranca where pedido_id = :id` = 1 |
-| Estoque | nunca negativo; reservado + disponível = total | `select min(quantidade) from estoque` ≥ 0 |
-| Saldo/ledger | saldo = soma dos lançamentos | `select abs(c.saldo - sum(l.valor))…` = 0 |
-| Mensageria | cada `eventId` aplicado uma vez | `select count(*) - count(distinct event_id) from processed` = 0 |
-| Pedido | nenhum `CONFIRMADO` sem pagamento `APROVADO` | join + count = 0 |
-| Saga | nenhuma saga parada em estado intermediário além do timeout | count por estado + idade |
-| Outbox | todo pedido tem evento; nenhum evento sem pedido | count de órfãos = 0 |
+| Payment | at most 1 charge per order/idempotency key | `select count(*) from charge where order_id = :id` = 1 |
+| Stock | never negative; reserved + available = total | `select min(quantity) from stock` ≥ 0 |
+| Balance/ledger | balance = sum of the entries | `select abs(a.balance - sum(e.amount))…` = 0 |
+| Messaging | each `eventId` applied once | `select count(*) - count(distinct event_id) from processed` = 0 |
+| Order | no `CONFIRMED` without an `APPROVED` payment | join + count = 0 |
+| Saga | no saga stuck in an intermediate state beyond the timeout | count by state + age |
+| Outbox | every order has an event; no event without an order | orphan count = 0 |
 
-Se a invariante não pode ser consultada (banco de terceiros), use a API (`http:` + `json_path`) ou um comando (`command:`) que imprima um número.
+If the invariant cannot be queried (third-party database), use the API (`http:` + `json_path`) or a command (`command:`) that prints a number.
 
 ## 3. Go/no-go
 
-Antes de **qualquer** injeção, todas verdadeiras:
+Before **any** injection, all of these true:
 
-- [ ] Steady state medido agora e dentro da faixa (o `chaos.py` mede um baseline antes e recusa seguir se já estiver ruim — falha sobre falha não ensina nada).
-- [ ] Hipótese escrita, com número.
-- [ ] Critério de aborto numérico e alguém (ou o script) para executá-lo.
-- [ ] Ambiente compatível com o nível de maturidade (tabela abaixo).
-- [ ] Rollback da falha conhecido e testado (o script desfaz no `finally`; para L3+, ensaiado em staging).
-- [ ] Para L3+: on-call e times afetados avisados, janela combinada, confirmação explícita do usuário.
+- [ ] Steady state measured now and within range (`chaos.py` measures a baseline first and refuses to continue if it is already bad — failure on top of failure teaches nothing).
+- [ ] Hypothesis written, with a number.
+- [ ] Numeric abort criterion and someone (or the script) to execute it.
+- [ ] Environment compatible with the maturity level (table below).
+- [ ] Rollback of the failure known and tested (the script undoes it in `finally`; for L3+, rehearsed in staging).
+- [ ] For L3+: on-call and affected teams notified, window agreed, explicit confirmation from the user.
 
-## 4. Maturidade e blast radius
+## 4. Maturity and blast radius
 
-| Nível | Onde roda | Limite sugerido | Pré-requisito |
+| Level | Where it runs | Suggested limit | Prerequisite |
 |---|---|---|---|
-| **L0** | nada ainda | — | — |
-| **L1** | Testcontainers / teste de integração | o teste | timeouts e testes de integração existindo |
-| **L2** | compose local ou ambiente efêmero | todo o ambiente local | cenários versionados, relatório antes/depois |
-| **L3** | staging compartilhado | 1 instância ou ≤ 5% do tráfego, ≤ 10 min | métricas e alertas do padrão (`observability`), aborto automático, aviso ao time |
-| **L4** | produção, recorrente | ≤ 1% do tráfego ou 1 pod, ≤ 5 min, horário comercial | L3 estável por semanas, kill switch, aprovação formal |
+| **L0** | nothing yet | — | — |
+| **L1** | Testcontainers / integration test | the test | timeouts and integration tests in place |
+| **L2** | local compose or ephemeral environment | the whole local environment | versioned scenarios, before/after report |
+| **L3** | shared staging | 1 instance or ≤ 5% of traffic, ≤ 10 min | metrics and alerts for the pattern (`observability`), automatic abort, notice to the team |
+| **L4** | production, recurring | ≤ 1% of traffic or 1 pod, ≤ 5 min, business hours | L3 stable for weeks, kill switch, formal approval |
 
-Os limites são **heurística interna** para começar pequeno, não padrão da indústria: ajuste com o time. A regra que não muda: **cresça só depois de passar no nível menor**. Esta skill executa L1 e L2; L3+ ela planeja e só executa com confirmação explícita e `--allow-remote`.
+The limits are an **internal heuristic** for starting small, not an industry standard: adjust them with the team. The rule that does not change: **grow only after passing at the lower level**. This skill executes L1 and L2; L3+ it plans, and executes only with explicit confirmation and `--allow-remote`.
 
-## 5. Medição
+## 5. Measurement
 
-- Carga: o `chaos.py` dispara N requisições com C em paralelo (urllib, sem dependências) e mede status, latência, p50/p95/p99, taxa de erro, timeouts do cliente. Para carga realista (rampas, milhares de rps) use k6/Gatling e use o `chaos.py` só para injetar (`--no-load`).
-- Do lado do serviço, observe junto: threads ativas do Tomcat (`tomcat_threads_busy_threads`), conexões do Hikari (`hikaricp_connections_active`/`pending`), estado do CB (`resilience4j_circuitbreaker_state`), lag do consumer. Se o serviço não expõe isso, a lacuna vira item para a skill `observability`.
-- Compare **mesmo cenário, mesma carga, mesma máquina** antes e depois.
+- Load: `chaos.py` fires N requests with C in parallel (urllib, no dependencies) and measures status, latency, p50/p95/p99, error rate, client timeouts. For realistic load (ramps, thousands of rps) use k6/Gatling and use `chaos.py` only to inject (`--no-load`).
+- On the service side, watch at the same time: active Tomcat threads (`tomcat_threads_busy_threads`), Hikari connections (`hikaricp_connections_active`/`pending`), CB state (`resilience4j_circuitbreaker_state`), consumer lag. If the service does not expose these, the gap becomes an item for the `observability` skill.
+- Compare **same scenario, same load, same machine** before and after.
 
-## 6. Anti-padrões
+## 6. Anti-patterns
 
-| Anti-padrão | Por que é ruim | Faça |
+| Anti-pattern | Why it is bad | Do |
 |---|---|---|
-| Quebrar sem hipótese | não há como dizer se passou; vira demo | escreva a hipótese com número antes |
-| Começar em escala total | o experimento vira o incidente | L1 → L2 → L3, uma variável por vez |
-| Achado sem follow-up | o mesmo incidente volta | corrigir agora ou ticket com dono e data |
-| Afrouxar a asserção quando falha | esconde a fraqueza | volte ao `fix` |
-| Checar só status HTTP | 200 com cobrança duplicada é sucesso falso | invariante de negócio |
-| Esquecer a falha ligada | próximo teste mente | o script desfaz no `finally`; `toxic reset` em dúvida |
-| Rodar em staging compartilhado sem avisar | quebra o trabalho de outro time | L3 exige aviso e janela |
+| Breaking without a hypothesis | there is no way to say whether it passed; it becomes a demo | write the hypothesis with a number first |
+| Starting at full scale | the experiment becomes the incident | L1 → L2 → L3, one variable at a time |
+| Finding without follow-up | the same incident comes back | fix now or a ticket with an owner and date |
+| Loosening the assertion when it fails | hides the weakness | go back to `fix` |
+| Checking only the HTTP status | 200 with a duplicate charge is false success | business invariant |
+| Forgetting the failure turned on | the next test lies | the script undoes it in `finally`; `toxic reset` when in doubt |
+| Running in shared staging without notice | breaks another team's work | L3 requires notice and a window |
 
-## 7. Pronto quando
+## 7. Done when
 
-- Resultado registrado contra a hipótese (confirmada/refutada, com números).
-- Cada fraqueza tem correção aplicada e verificada ou ticket com dono.
-- O cenário virou teste recorrente (IT com Testcontainers no CI, ou cenário em `resilience/scenarios/` rodado periodicamente) — ou foi aposentado com motivo escrito.
+- Result recorded against the hypothesis (confirmed/refuted, with numbers).
+- Each weakness has a fix applied and verified, or a ticket with an owner.
+- The scenario became a recurring test (IT with Testcontainers in CI, or a scenario in `resilience/scenarios/` run periodically) — or was retired with a written reason.

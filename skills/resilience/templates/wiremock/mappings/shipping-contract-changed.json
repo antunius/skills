@@ -1,0 +1,29 @@
+{
+  "id": "7f3c2a10-0006-4c3e-9a51-000000000001",
+  "name": "shipping-contract-changed",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/quotes"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "price": {
+        "amount": 25.90,
+        "currency": "BRL"
+      },
+      "deliveryDays": "3",
+      "serviceLevel": "DRONE",
+      "carrier": "Example Carrier",
+      "newField": true
+    }
+  },
+  "metadata": {
+    "description": "Contract changed without notice: amount became a price object, deliveryDays became a string, unknown enum (DRONE) and a new field. Tests the tolerant reader and the contract test.",
+    "adjust": "Reproduce the real provider's most likely change."
+  }
+}

@@ -1,4 +1,4 @@
-package com.exemplo.app; // AJUSTE: pacote do projeto (src/test/java/...)
+package com.example.app; // ADJUST: the project's package (src/test/java/...)
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -41,33 +41,33 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.wiremock.integrations.testcontainers.WireMockContainer;
 
 /**
- * Reproduz falhas de dependência e de concorrência num teste de integração (maturidade L1, roda no CI).
+ * Reproduces dependency and concurrency failures in an integration test (maturity L1, runs in CI).
  *
- * Topologia: app (no processo do teste) -> Toxiproxy (proxy "frete") -> WireMock; Postgres direto.
- * Dependências de teste: org.testcontainers:{junit-jupiter,postgresql,toxiproxy} (o módulo toxiproxy traz o
- * cliente eu.rekawek:toxiproxy-java) e org.wiremock.integrations.testcontainers:wiremock-testcontainers-module.
- * Confira as versões no Maven Central. O schema (cobranca, estoque, reserva) vem das migrações do projeto.
+ * Topology: app (in the test process) -> Toxiproxy (proxy "shipping") -> WireMock; Postgres directly.
+ * Test dependencies: org.testcontainers:{junit-jupiter,postgresql,toxiproxy} (the toxiproxy module brings the
+ * client eu.rekawek:toxiproxy-java) and org.wiremock.integrations.testcontainers:wiremock-testcontainers-module.
+ * Check the versions on Maven Central. The schema (charge, stock, reservation) comes from the project's migrations.
  *
- * Cada teste falha ANTES da correção e passa DEPOIS: é a prova do padrão aplicado.
+ * Each test fails BEFORE the fix and passes AFTER it: it is the proof of the applied pattern.
  */
 @Testcontainers
-@ActiveProfiles("test") // AJUSTE: profile de teste do projeto (não use "chaos" aqui: as URLs vêm do @DynamicPropertySource)
+@ActiveProfiles("test") // ADJUST: the project's test profile (do not use "chaos" here: the URLs come from @DynamicPropertySource)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class FaultInjectionIT {
 
-    // AJUSTE: endpoints, corpos e tabelas do projeto
+    // ADJUST: the project's endpoints, bodies and tables
     private static final String CHECKOUT = "/checkout";
-    private static final String PAGAMENTOS = "/pagamentos";
-    private static final String RESERVAS = "/estoque/42/reservas";
-    private static final long PRODUTO_ID = 42L;
+    private static final String PAYMENTS = "/payments";
+    private static final String RESERVATIONS = "/stock/42/reservations";
+    private static final long PRODUCT_ID = 42L;
 
-    /** Orçamento de tempo do checkout (ver resilience4j.application.yaml). */
-    private static final Duration ORCAMENTO_CHECKOUT = Duration.ofMillis(2000);
+    /** Time budget of the checkout (see resilience4j.application.yaml). */
+    private static final Duration CHECKOUT_BUDGET = Duration.ofMillis(2000);
 
     static final Network NETWORK = Network.newNetwork();
 
     @Container
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine") // AJUSTE: versão de produção
+    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine") // ADJUST: production version
             .withNetwork(NETWORK)
             .withNetworkAliases("postgres");
 
@@ -75,32 +75,32 @@ class FaultInjectionIT {
     static final WireMockContainer WIREMOCK = new WireMockContainer("wiremock/wiremock:3.9.1")
             .withNetwork(NETWORK)
             .withNetworkAliases("wiremock")
-            // copie templates/wiremock/mappings/frete-ok.json para src/test/resources/wiremock/mappings/
-            .withMappingFromResource("frete-ok", "wiremock/mappings/frete-ok.json");
+            // copy templates/wiremock/mappings/shipping-ok.json to src/test/resources/wiremock/mappings/
+            .withMappingFromResource("shipping-ok", "wiremock/mappings/shipping-ok.json");
 
     @Container
     static final ToxiproxyContainer TOXIPROXY = new ToxiproxyContainer("ghcr.io/shopify/toxiproxy:2.9.0")
             .withNetwork(NETWORK);
 
-    /** Portas 8666–8697 do contêiner ficam expostas para proxies. */
-    private static final int FRETE_PROXY_PORT = 8666;
+    /** Ports 8666–8697 of the container are exposed for proxies. */
+    private static final int SHIPPING_PROXY_PORT = 8666;
 
-    static Proxy freteProxy;
+    static Proxy shippingProxy;
 
     @BeforeAll
-    static void criarProxies() throws IOException {
+    static void createProxies() throws IOException {
         var client = new ToxiproxyClient(TOXIPROXY.getHost(), TOXIPROXY.getControlPort());
-        freteProxy = client.createProxy("frete", "0.0.0.0:" + FRETE_PROXY_PORT, "wiremock:8080");
+        shippingProxy = client.createProxy("shipping", "0.0.0.0:" + SHIPPING_PROXY_PORT, "wiremock:8080");
     }
 
     @DynamicPropertySource
-    static void propriedades(DynamicPropertyRegistry registry) {
+    static void properties(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
-        // AJUSTE: nome da propriedade com a URL do cliente de frete; aponta para o PROXY, não para o WireMock
-        registry.add("frete.url",
-                () -> "http://" + TOXIPROXY.getHost() + ":" + TOXIPROXY.getMappedPort(FRETE_PROXY_PORT));
+        // ADJUST: name of the property with the shipping client's URL; it points to the PROXY, not to WireMock
+        registry.add("shipping.url",
+                () -> "http://" + TOXIPROXY.getHost() + ":" + TOXIPROXY.getMappedPort(SHIPPING_PROXY_PORT));
     }
 
     @Autowired TestRestTemplate rest;
@@ -108,104 +108,104 @@ class FaultInjectionIT {
     @Autowired CircuitBreakerRegistry circuitBreakers;
 
     @BeforeEach
-    void estadoLimpo() {
-        // AJUSTE: limpe só o que os testes criam (ou use @Sql)
-        jdbc.update("delete from cobranca where pedido_id = 'p-it-1'");
-        jdbc.update("delete from reserva where produto_id = ?", PRODUTO_ID);
-        jdbc.update("update estoque set quantidade = 10 where produto_id = ?", PRODUTO_ID);
+    void cleanState() {
+        // ADJUST: clean up only what the tests create (or use @Sql)
+        jdbc.update("delete from charge where order_id = 'p-it-1'");
+        jdbc.update("delete from reservation where product_id = ?", PRODUCT_ID);
+        jdbc.update("update stock set quantity = 10 where product_id = ?", PRODUCT_ID);
     }
 
     @AfterEach
-    void desfazerFalhas() throws IOException {
-        // a falha SEMPRE é desfeita, mesmo com o teste falhando
-        for (var toxic : freteProxy.toxics().getAll()) {
+    void undoFaults() throws IOException {
+        // the failure is ALWAYS undone, even when the test fails
+        for (var toxic : shippingProxy.toxics().getAll()) {
             toxic.remove();
         }
-        freteProxy.enable();
-        circuitBreakers.circuitBreaker("frete").reset(); // AJUSTE: nome da instância
+        shippingProxy.enable();
+        circuitBreakers.circuitBreaker("shipping").reset(); // ADJUST: instance name
     }
 
-    /** (1) Frete a 3 s: o checkout responde dentro do orçamento usando o fallback (frete estimado). */
+    /** (1) Shipping at 3 s: the checkout responds within the budget using the fallback (estimated shipping). */
     @Test
-    void freteLentoRespondeDentroDoOrcamentoComFallback() throws IOException {
-        freteProxy.toxics().latency("frete-lento", ToxicDirection.DOWNSTREAM, 3_000).setJitter(200);
+    void slowShippingRespondsWithinBudgetWithFallback() throws IOException {
+        shippingProxy.toxics().latency("shipping-slow", ToxicDirection.DOWNSTREAM, 3_000).setJitter(200);
 
-        long inicio = System.nanoTime();
+        long start = System.nanoTime();
         ResponseEntity<Map> resp = rest.postForEntity(CHECKOUT, json(checkoutBody()), Map.class);
-        Duration duracao = Duration.ofNanos(System.nanoTime() - inicio);
+        Duration elapsed = Duration.ofNanos(System.nanoTime() - start);
 
         assertThat(resp.getStatusCode().is2xxSuccessful()).isTrue();
-        assertThat(duracao).isLessThan(ORCAMENTO_CHECKOUT);
-        // AJUSTE: como o projeto marca o frete degradado (campo, header, status do pedido)
-        assertThat(resp.getBody()).containsEntry("freteEstimado", true);
+        assertThat(elapsed).isLessThan(CHECKOUT_BUDGET);
+        // ADJUST: how the project marks degraded shipping (field, header, order status)
+        assertThat(resp.getBody()).containsEntry("estimatedShipping", true);
     }
 
-    /** (2) Frete fora: depois de minimum-number-of-calls falhas o circuito abre e as chamadas falham rápido. */
+    /** (2) Shipping down: after minimum-number-of-calls failures the circuit opens and calls fail fast. */
     @Test
-    void freteForaAbreCircuitBreaker() throws IOException {
-        freteProxy.disable(); // conexão recusada
+    void shippingDownOpensCircuitBreaker() throws IOException {
+        shippingProxy.disable(); // connection refused
 
         for (int i = 0; i < 20; i++) { // > minimum-number-of-calls
             rest.postForEntity(CHECKOUT, json(checkoutBody()), String.class);
         }
 
-        assertThat(circuitBreakers.circuitBreaker("frete").getState()).isEqualTo(CircuitBreaker.State.OPEN);
+        assertThat(circuitBreakers.circuitBreaker("shipping").getState()).isEqualTo(CircuitBreaker.State.OPEN);
 
-        long inicio = System.nanoTime();
+        long start = System.nanoTime();
         ResponseEntity<String> resp = rest.postForEntity(CHECKOUT, json(checkoutBody()), String.class);
-        assertThat(resp.getStatusCode().is2xxSuccessful()).isTrue(); // fallback, não 500
-        assertThat(Duration.ofNanos(System.nanoTime() - inicio)).isLessThan(Duration.ofMillis(300));
+        assertThat(resp.getStatusCode().is2xxSuccessful()).isTrue(); // fallback, not 500
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(300));
     }
 
-    /** (3) 20 POST concorrentes com o mesmo Idempotency-Key: exatamente 1 cobrança. */
+    /** (3) 20 concurrent POSTs with the same Idempotency-Key: exactly 1 charge. */
     @Test
-    void requisicoesDuplicadasGeramUmaCobranca() throws Exception {
+    void duplicateRequestsProduceOneCharge() throws Exception {
         var headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
-        headers.set("Idempotency-Key", "it-chave-1");
-        var req = new HttpEntity<>(Map.of("pedidoId", "p-it-1", "valor", 100), headers);
+        headers.set("Idempotency-Key", "it-key-1");
+        var req = new HttpEntity<>(Map.of("orderId", "p-it-1", "amount", 100), headers);
 
-        List<HttpStatusCode> status = concorrente(20, () -> rest.postForEntity(PAGAMENTOS, req, String.class).getStatusCode());
+        List<HttpStatusCode> status = concurrently(20, () -> rest.postForEntity(PAYMENTS, req, String.class).getStatusCode());
 
-        // a invariante é o que importa; o status só confirma que ninguém recebeu 500
-        Integer cobrancas = jdbc.queryForObject("select count(*) from cobranca where pedido_id = 'p-it-1'", Integer.class);
-        assertThat(cobrancas).isEqualTo(1);
+        // the invariant is what matters; the status only confirms that nobody received a 500
+        Integer charges = jdbc.queryForObject("select count(*) from charge where order_id = 'p-it-1'", Integer.class);
+        assertThat(charges).isEqualTo(1);
         assertThat(status).allMatch(s -> s.value() == 200 || s.value() == 201 || s.value() == 409);
     }
 
-    /** (4) 20 reservas concorrentes com estoque 10: estoque nunca negativo e no máximo 10 reservas. */
+    /** (4) 20 concurrent reservations with stock 10: stock never negative and at most 10 reservations. */
     @Test
-    void reservasConcorrentesNuncaDeixamEstoqueNegativo() throws Exception {
-        var req = json(Map.of("quantidade", 1));
+    void concurrentReservationsNeverMakeStockNegative() throws Exception {
+        var req = json(Map.of("quantity", 1));
 
-        List<HttpStatusCode> status = concorrente(20, () -> rest.postForEntity(RESERVAS, req, String.class).getStatusCode());
+        List<HttpStatusCode> status = concurrently(20, () -> rest.postForEntity(RESERVATIONS, req, String.class).getStatusCode());
 
-        Integer estoque = jdbc.queryForObject("select quantidade from estoque where produto_id = ?", Integer.class, PRODUTO_ID);
-        Integer reservas = jdbc.queryForObject("select count(*) from reserva where produto_id = ?", Integer.class, PRODUTO_ID);
-        assertThat(estoque).isGreaterThanOrEqualTo(0);
-        assertThat(reservas).isEqualTo(10);
-        assertThat(status).noneMatch(HttpStatusCode::is5xxServerError); // conflito tratado, não 500
+        Integer stock = jdbc.queryForObject("select quantity from stock where product_id = ?", Integer.class, PRODUCT_ID);
+        Integer reservations = jdbc.queryForObject("select count(*) from reservation where product_id = ?", Integer.class, PRODUCT_ID);
+        assertThat(stock).isGreaterThanOrEqualTo(0);
+        assertThat(reservations).isEqualTo(10);
+        assertThat(status).noneMatch(HttpStatusCode::is5xxServerError); // conflict handled, not 500
     }
 
-    // ------------------------------------------------------------------ apoio
+    // ------------------------------------------------------------------ support
 
-    /** Dispara n chamadas ao mesmo tempo (liberadas juntas por um latch) e espera todas. */
-    private static <T> List<T> concorrente(int n, java.util.concurrent.Callable<T> chamada) throws Exception {
+    /** Fires n calls at the same time (released together by a latch) and waits for all of them. */
+    private static <T> List<T> concurrently(int n, java.util.concurrent.Callable<T> call) throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(n);
         try {
-            var largada = new CountDownLatch(1);
+            var startSignal = new CountDownLatch(1);
             List<Future<T>> futures = IntStream.range(0, n)
                     .mapToObj(i -> pool.submit(() -> {
-                        largada.await();
-                        return chamada.call();
+                        startSignal.await();
+                        return call.call();
                     }))
                     .toList();
-            largada.countDown();
-            var resultados = new java.util.ArrayList<T>(n);
+            startSignal.countDown();
+            var results = new java.util.ArrayList<T>(n);
             for (Future<T> f : futures) {
-                resultados.add(f.get(30, TimeUnit.SECONDS));
+                results.add(f.get(30, TimeUnit.SECONDS));
             }
-            return resultados;
+            return results;
         } finally {
             pool.shutdownNow();
         }
@@ -217,9 +217,9 @@ class FaultInjectionIT {
         return new HttpEntity<>(body, headers);
     }
 
-    private static Map<String, Object> checkoutBody() { // AJUSTE
-        return Map.of("clienteId", "c-it-1",
-                "itens", List.of(Map.of("sku", "SKU-1", "quantidade", 1)),
-                "cep", "01001000");
+    private static Map<String, Object> checkoutBody() { // ADJUST
+        return Map.of("customerId", "c-it-1",
+                "items", List.of(Map.of("sku", "SKU-1", "quantity", 1)),
+                "zip", "01001000");
     }
 }

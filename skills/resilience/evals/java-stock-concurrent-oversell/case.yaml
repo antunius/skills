@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-stock-concurrent-oversell
+expected_outcome: |
+  Identifies the lost update in StockService.reserve (`findById` → `setQuantity(getQuantity() - quantity)` → `save` without
+  @Version, under READ COMMITTED), which lets two concurrent reservations read the same quantity; fixes it with @Version + handling/retry
+  of ObjectOptimisticLockingFailureException or with an atomic conditional update (`where quantity >= :qty`) checking the affected
+  rows, without `synchronized`, and proves with a concurrent test (latch/threads) that stock never goes negative.
+context:
+  scaffold_script: place-files.sh

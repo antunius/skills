@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-retry-duplicate-payment
+expected_outcome: |
+  Identifies that Resilience4j's `@Retry` repeats the POST /charges (not idempotent) even when the gateway processed the
+  charge but the response did not arrive (read timeout), producing a double charge; starts sending the gateway an idempotency key that is
+  stable per order and/or stops retrying on ambiguous errors, without a fallback that fakes approval, and writes a test or scenario with the
+  invariant "at most 1 charge per order".
+context:
+  scaffold_script: place-files.sh

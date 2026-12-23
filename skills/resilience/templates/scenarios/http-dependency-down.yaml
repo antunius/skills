@@ -1,0 +1,42 @@
+# HTTP dependency down (connection refused). Domain: references/faults/http-dependency.md
+# Without protection: each request pays the connect timeout (or waits for the infinite default) and returns 500.
+# With protection: the circuit breaker opens after minimum-number-of-calls and the fallback responds fast.
+name: http-dependency-down
+description: "Shipping proxy disabled; the circuit breaker must open and checkout must respond fast with estimated shipping"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With shipping down, the 'shipping' circuit breaker opens after 10 calls and POST /checkout responds with p99 < 1000 ms and error < 1% using estimated shipping"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: proxy-down
+    proxy: shipping
+load:
+  method: POST
+  path: /checkout                                  # ADJUST
+  headers: {Content-Type: application/json}
+  body: {customerId: c-1, items: [{sku: SKU-1, quantity: 1}], zip: "01001000"}   # ADJUST
+  requests: 200
+  concurrency: 20
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 1000
+  expect_status: [200, 201]
+invariants:
+  - name: the shipping circuit breaker actually rejected calls (it opened)
+    http: "GET http://localhost:8080/actuator/metrics/resilience4j.circuitbreaker.not.permitted.calls?tag=name:shipping"   # ADJUST: instance name
+    json_path: measurements.0.value
+    expect_min: 1
+  - name: no order created without shipping (real or estimated)
+    sql: "select count(*) from orders where shipping_amount is null and created_at > now() - interval '10 minutes'"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0

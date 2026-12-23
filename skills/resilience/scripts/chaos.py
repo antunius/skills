@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Experimentos de falha controlados para a skill resilience — sem dependências externas.
+"""Controlled failure experiments for the resilience skill — no external dependencies.
 
-    python chaos.py scenario validate <cenario.yaml> [--format text|json]
-    python chaos.py scenario run <cenario.yaml> [--dry-run] [--allow-remote] [--no-load] [--skip-baseline]
-                                               [--format text|json|markdown] [--output ARQ]
+    python chaos.py scenario validate <scenario.yaml> [--format text|json]
+    python chaos.py scenario run <scenario.yaml> [--dry-run] [--allow-remote] [--no-load] [--skip-baseline]
+                                               [--format text|json|markdown] [--output FILE]
     python chaos.py toxic list|add|remove|reset [--toxiproxy URL] ...
 
-O formato do cenário é o de templates/scenarios/*.yaml (hipótese, maturity, steady_state, abort, faults, load,
-assertions, invariants). O `run` executa:
+The scenario format is that of templates/scenarios/*.yaml (hypothesis, maturity, steady_state, abort, faults, load,
+assertions, invariants). `run` performs:
 
-  1. validação + guard (hosts locais; L3+ exige --allow-remote e blast_radius);
-  2. baseline (steady state) sem falha → go/no-go;
-  3. injeção das falhas `when: before` (Toxiproxy, proxy-down, WireMock, Docker, Chaos Monkey, Kafka, comando);
-  4. carga concorrente (as falhas `when: during` entram depois de `delay_s`), com aborto automático;
-  5. desfaz TUDO em ordem reversa num `finally` (inclusive Ctrl+C ou exceção);
-  6. asserções sobre a carga com falha e invariantes de negócio (sql via psql, http + json_path, comando).
+  1. validation + guard (local hosts; L3+ requires --allow-remote and blast_radius);
+  2. baseline (steady state) without failure → go/no-go;
+  3. injection of the `when: before` faults (Toxiproxy, proxy-down, WireMock, Docker, Chaos Monkey, Kafka, command);
+  4. concurrent load (the `when: during` faults come in after `delay_s`), with automatic abort;
+  5. undoes EVERYTHING in reverse order in a `finally` (including on Ctrl+C or an exception);
+  6. assertions on the load under failure and business invariants (sql through psql, http + json_path, command).
 
-Códigos de saída — validate: 0 ok, 1 problemas, 2 YAML inválido/ilegível. run: 0 hipótese confirmada,
-1 refutada (asserção, invariante ou aborto), 2 entrada inválida, no-go (baseline fora do steady state, alvo
-remoto sem permissão), erro ao injetar/carregar ou falha ao desfazer (ambiente possivelmente sujo).
+Exit codes — validate: 0 ok, 1 problems, 2 invalid/unreadable YAML. run: 0 hypothesis confirmed,
+1 refuted (assertion, invariant or abort), 2 invalid input, no-go (baseline outside the steady state, remote
+target without permission), error while injecting/loading or failure to undo (environment possibly dirty).
 """
 from __future__ import annotations
 
@@ -53,25 +53,25 @@ DEFAULT_TOXIPROXY = "http://localhost:8474"
 
 
 class ScenarioError(Exception):
-    """Cenário ilegível ou estruturalmente inválido (exit 2)."""
+    """Unreadable or structurally invalid scenario (exit 2)."""
 
 
-# --------------------------------------------------------------------------- leitura e validação
+# --------------------------------------------------------------------------- reading and validation
 
 
 def load_scenario(path: str) -> Dict[str, Any]:
-    """Lê o YAML do cenário. Lança ScenarioError se não der para ler ou se não for um mapa."""
+    """Reads the scenario YAML. Raises ScenarioError if it cannot be read or is not a map."""
     try:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
     except OSError as exc:
-        raise ScenarioError(f"não consegui ler {path}: {exc}") from exc
+        raise ScenarioError(f"could not read {path}: {exc}") from exc
     try:
         data = res_yaml.load(text)
-    except Exception as exc:  # noqa: BLE001 - PyYAML ou parser mínimo
-        raise ScenarioError(f"YAML inválido em {path}: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - PyYAML or minimal parser
+        raise ScenarioError(f"invalid YAML in {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ScenarioError(f"{path}: o cenário precisa ser um mapa YAML (chave: valor) no topo")
+        raise ScenarioError(f"{path}: the scenario must be a YAML map (key: value) at the top level")
     data.setdefault("_dir", os.path.dirname(os.path.abspath(path)))
     return data
 
@@ -81,143 +81,143 @@ def _num(v: Any) -> bool:
 
 
 def validate(scn: Dict[str, Any]) -> List[str]:
-    """Lista de problemas do cenário (vazia = ok). Não toca em nada."""
+    """List of problems in the scenario (empty = ok). Touches nothing."""
     p: List[str] = []
     for key in ("name", "maturity", "target", "hypothesis", "abort"):
         if scn.get(key) in (None, "", {}):
-            p.append(f"campo obrigatório ausente: {key}")
+            p.append(f"missing required field: {key}")
     hyp = str(scn.get("hypothesis") or "")
     if hyp and not re.search(r"\d", hyp):
-        p.append("hipótese sem número: diga o limite mensurável (ex.: 'p99 < 1500 ms e erro < 1%')")
+        p.append("hypothesis without a number: state the measurable limit (e.g. 'p99 < 1500 ms and error < 1%')")
     mat = scn.get("maturity")
     if mat is not None and mat not in MATURITIES:
-        p.append(f"maturity inválida: {mat!r} (use L1, L2, L3 ou L4)")
+        p.append(f"invalid maturity: {mat!r} (use L1, L2, L3 or L4)")
     if mat in ("L3", "L4") and not scn.get("blast_radius"):
-        p.append(f"maturity {mat} exige blast_radius (o que pode ser afetado e quanto)")
+        p.append(f"maturity {mat} requires blast_radius (what may be affected and how much)")
     target = scn.get("target")
     if target and not str(target).startswith(("http://", "https://")):
-        p.append(f"target precisa ser uma URL http(s): {target!r}")
+        p.append(f"target must be an http(s) URL: {target!r}")
     if mat in ("L1", "L2"):
         remote = [u for _, u in scenario_urls(scn) if u and not is_local(u)]
         if remote:
-            p.append(f"maturity {mat} com URL fora de localhost ({', '.join(remote)}): use L3+ com blast_radius "
-                     "ou aponte para o ambiente local")
+            p.append(f"maturity {mat} with a URL outside localhost ({', '.join(remote)}): use L3+ with blast_radius "
+                     "or point to the local environment")
 
     abort = scn.get("abort")
     if abort is not None and not isinstance(abort, dict):
-        p.append("abort precisa ser um mapa (max_error_rate, max_p99_ms, min_requests)")
+        p.append("abort must be a map (max_error_rate, max_p99_ms, min_requests)")
     elif isinstance(abort, dict) and abort:
         if "max_error_rate" not in abort and "max_p99_ms" not in abort:
-            p.append("abort sem critério: defina max_error_rate e/ou max_p99_ms")
+            p.append("abort without a criterion: define max_error_rate and/or max_p99_ms")
         for k in ("max_error_rate", "max_p99_ms", "min_requests"):
             if k in abort and not _num(abort[k]):
-                p.append(f"abort.{k} precisa ser numérico")
+                p.append(f"abort.{k} must be numeric")
     for sect in ("steady_state", "assertions"):
         val = scn.get(sect)
         if val is not None and not isinstance(val, dict):
-            p.append(f"{sect} precisa ser um mapa")
+            p.append(f"{sect} must be a map")
         elif isinstance(val, dict):
             for k in ("max_error_rate", "max_p99_ms"):
                 if k in val and not _num(val[k]):
-                    p.append(f"{sect}.{k} precisa ser numérico")
+                    p.append(f"{sect}.{k} must be numeric")
             if sect == "assertions" and "expect_status" in val and not (
                     isinstance(val["expect_status"], list) and all(isinstance(s, int) for s in val["expect_status"])):
-                p.append("assertions.expect_status precisa ser uma lista de códigos HTTP")
+                p.append("assertions.expect_status must be a list of HTTP codes")
 
     faults = scn.get("faults", [])
     if faults is None:
         faults = []
     if not isinstance(faults, list):
-        p.append("faults precisa ser uma lista")
+        p.append("faults must be a list")
         faults = []
     for i, f in enumerate(faults):
         p.extend(f"faults[{i}]: {msg}" for msg in _validate_fault(f))
 
     load = scn.get("load")
     if load is not None and not isinstance(load, dict):
-        p.append("load precisa ser um mapa")
+        p.append("load must be a map")
         load = None
     if load:
         method = str(load.get("method", "GET")).upper()
         if not str(load.get("path", "")).startswith("/"):
-            p.append("load.path precisa começar com '/'")
+            p.append("load.path must start with '/'")
         for k in ("requests", "concurrency"):
             if k in load and (not isinstance(load[k], int) or isinstance(load[k], bool) or load[k] < 1):
-                p.append(f"load.{k} precisa ser inteiro >= 1")
+                p.append(f"load.{k} must be an integer >= 1")
         if load.get("idempotency_key", "none") not in ("none", "same", "unique"):
-            p.append("load.idempotency_key precisa ser none, same ou unique")
+            p.append("load.idempotency_key must be none, same or unique")
         if method in WRITE_METHODS and not scn.get("invariants"):
-            p.append(f"carga {method} sem invariants: '200' não prova nada — cheque a regra de negócio "
-                     "(ex.: count de cobranças por pedido) depois da falha")
+            p.append(f"{method} load without invariants: '200' proves nothing — check the business rule "
+                     "(e.g. count of charges per order) after the failure")
 
     invs = scn.get("invariants") or []
     if not isinstance(invs, list):
-        p.append("invariants precisa ser uma lista")
+        p.append("invariants must be a list")
         invs = []
     for i, inv in enumerate(invs):
         p.extend(f"invariants[{i}]: {msg}" for msg in _validate_invariant(inv))
     if not scn.get("assertions") and not invs:
-        p.append("nada a verificar: defina assertions e/ou invariants")
+        p.append("nothing to verify: define assertions and/or invariants")
     if "hold_after_load_s" in scn and not _num(scn["hold_after_load_s"]):
-        p.append("hold_after_load_s precisa ser numérico")
+        p.append("hold_after_load_s must be numeric")
     return p
 
 
 def _validate_fault(f: Any) -> List[str]:
     if not isinstance(f, dict):
-        return ["cada falha precisa ser um mapa"]
+        return ["each fault must be a map"]
     t = f.get("type")
     if t not in FAULT_TYPES:
-        return [f"tipo de falha desconhecido: {t!r} (use {', '.join(FAULT_TYPES)})"]
+        return [f"unknown fault type: {t!r} (use {', '.join(FAULT_TYPES)})"]
     p: List[str] = []
     need = {"toxic": ("proxy", "toxic"), "proxy-down": ("proxy",), "wiremock": ("url",),
             "docker": ("action", "container"), "chaos-monkey": ("actuator",),
             "kafka-publish": ("topic", "messages"), "command": ("run",)}[t]
-    p += [f"{t} sem '{k}'" for k in need if not f.get(k)]
+    p += [f"{t} without '{k}'" for k in need if not f.get(k)]
     if t == "toxic" and f.get("toxic") and f["toxic"] not in TOXIC_TYPES:
-        p.append(f"toxic desconhecido: {f['toxic']!r}")
+        p.append(f"unknown toxic: {f['toxic']!r}")
     if t == "toxic" and f.get("stream", "downstream") not in ("downstream", "upstream"):
-        p.append("stream precisa ser downstream ou upstream")
+        p.append("stream must be downstream or upstream")
     if t == "wiremock" and not (f.get("mapping") or f.get("mapping_file")):
-        p.append("wiremock sem mapping nem mapping_file")
+        p.append("wiremock without mapping or mapping_file")
     if t == "docker" and f.get("action") and f["action"] not in DOCKER_ACTIONS:
-        p.append(f"ação docker desconhecida: {f['action']!r}")
+        p.append(f"unknown docker action: {f['action']!r}")
     if t == "docker" and f.get("action") == "limit" and not (f.get("memory") or f.get("cpus")):
-        p.append("docker limit sem memory nem cpus")
+        p.append("docker limit without memory or cpus")
     if t == "kafka-publish":
         via = str(f.get("via", "kcat"))
         if via != "kcat" and not via.startswith("docker:"):
-            p.append("via precisa ser kcat ou docker:<contêiner>")
+            p.append("via must be kcat or docker:<container>")
         if via == "kcat" and not f.get("broker"):
-            p.append("kafka-publish via kcat sem broker")
+            p.append("kafka-publish via kcat without broker")
         if f.get("order", "as-is") not in ("as-is", "reverse"):
-            p.append("order precisa ser as-is ou reverse")
+            p.append("order must be as-is or reverse")
         if f.get("messages") is not None and not isinstance(f.get("messages"), list):
-            p.append("messages precisa ser uma lista")
+            p.append("messages must be a list")
     if f.get("when", "before") not in ("before", "during"):
-        p.append("when precisa ser before ou during")
+        p.append("when must be before or during")
     if "delay_s" in f and not _num(f["delay_s"]):
-        p.append("delay_s precisa ser numérico")
+        p.append("delay_s must be numeric")
     return p
 
 
 def _validate_invariant(inv: Any) -> List[str]:
     if not isinstance(inv, dict):
-        return ["cada invariante precisa ser um mapa"]
+        return ["each invariant must be a map"]
     p: List[str] = []
     if not inv.get("name"):
-        p.append("invariante sem name")
+        p.append("invariant without name")
     kinds = [k for k in ("sql", "http", "command") if inv.get(k)]
     if len(kinds) != 1:
-        p.append("defina exatamente um de sql, http ou command")
+        p.append("define exactly one of sql, http or command")
     if "sql" in kinds and not inv.get("dsn"):
-        p.append("invariante sql sem dsn")
+        p.append("sql invariant without dsn")
     exp = [k for k in ("expect", "expect_min", "expect_max") if k in inv]
     if not exp:
-        p.append("defina expect, expect_min ou expect_max")
-    p += [f"{k} precisa ser numérico" for k in exp if not _num(inv[k])]
+        p.append("define expect, expect_min or expect_max")
+    p += [f"{k} must be numeric" for k in exp if not _num(inv[k])]
     if "timeout_s" in inv and not _num(inv["timeout_s"]):
-        p.append("timeout_s precisa ser numérico")
+        p.append("timeout_s must be numeric")
     return p
 
 
@@ -225,13 +225,13 @@ def _validate_invariant(inv: Any) -> List[str]:
 
 
 def is_local(url: str) -> bool:
-    """True se o host da URL é local (localhost, 127.0.0.1, ::1, 0.0.0.0, host.docker.internal, *.localhost)."""
+    """True if the URL's host is local (localhost, 127.0.0.1, ::1, 0.0.0.0, host.docker.internal, *.localhost)."""
     host = (urlparse(url).hostname or "").lower()
     return host in LOCAL_HOSTS or host.endswith(".localhost")
 
 
 def scenario_urls(scn: Dict[str, Any]) -> List[Tuple[str, str]]:
-    """(origem, url) de todas as URLs que o cenário vai tocar."""
+    """(origin, url) of every URL the scenario will touch."""
     urls = [("target", str(scn.get("target", "")))]
     faults = [f for f in (scn.get("faults") or []) if isinstance(f, dict)] \
         if isinstance(scn.get("faults"), list) else []
@@ -251,15 +251,15 @@ def scenario_urls(scn: Dict[str, Any]) -> List[Tuple[str, str]]:
 
 
 def guard(scn: Dict[str, Any], allow_remote: bool) -> List[str]:
-    """Motivos de no-go (vazio = pode rodar)."""
+    """Reasons for no-go (empty = may run)."""
     reasons = []
     high = scn.get("maturity") in ("L3", "L4")
     if high and not allow_remote:
-        reasons.append(f"maturity {scn.get('maturity')} exige --allow-remote (só com confirmação explícita)")
+        reasons.append(f"maturity {scn.get('maturity')} requires --allow-remote (only with explicit confirmation)")
     remote = [(src, u) for src, u in scenario_urls(scn) if not is_local(u)]
     if remote and not (high and allow_remote):
         for src, u in remote:
-            reasons.append(f"{src} fora de localhost ({u}): exige maturity L3+ e --allow-remote")
+            reasons.append(f"{src} outside localhost ({u}): requires maturity L3+ and --allow-remote")
     return reasons
 
 
@@ -278,14 +278,14 @@ def _split_http(spec: str) -> Tuple[str, str]:
 
 
 def _opener(url: str) -> urllib.request.OpenerDirector:
-    # hosts locais nunca passam por proxy do ambiente
+    # local hosts never go through the environment's proxy
     return urllib.request.build_opener(urllib.request.ProxyHandler({})) if is_local(url) \
         else urllib.request.build_opener()
 
 
 def http_call(method: str, url: str, body: Any = None, headers: Optional[Dict[str, str]] = None,
               timeout: float = 10.0) -> Tuple[int, bytes]:
-    """Chamada HTTP simples. Devolve (status, corpo); status HTTP de erro não lança exceção."""
+    """Simple HTTP call. Returns (status, body); an HTTP error status does not raise an exception."""
     data = None
     hdrs = dict(headers or {})
     if body is not None:
@@ -306,14 +306,14 @@ def http_call(method: str, url: str, body: Any = None, headers: Optional[Dict[st
 
 
 def http_ok(method: str, url: str, body: Any = None, timeout: float = 10.0) -> bytes:
-    """Como http_call, mas lança RuntimeError em status >= 400."""
+    """Like http_call, but raises RuntimeError on status >= 400."""
     status, data = http_call(method, url, body, timeout=timeout)
     if status >= 400:
         raise RuntimeError(f"{method} {url} → HTTP {status}: {data[:200].decode('utf-8', 'replace')}")
     return data
 
 
-# --------------------------------------------------------------------------- carga
+# --------------------------------------------------------------------------- load
 
 
 @dataclass
@@ -326,7 +326,7 @@ class Sample:
 
 
 def percentile(values: List[float], pct: float) -> float:
-    """Percentil por nearest-rank (0 se vazio)."""
+    """Nearest-rank percentile (0 if empty)."""
     if not values:
         return 0.0
     s = sorted(values)
@@ -357,7 +357,7 @@ def compute_stats(samples: List[Sample], planned: int = 0) -> LoadStats:
     errors = sum(1 for s in samples if s.error)
     counts: Dict[str, int] = {}
     for s in samples:
-        key = str(s.status) if s.status is not None else "erro"
+        key = str(s.status) if s.status is not None else "error"
         counts[key] = counts.get(key, 0) + 1
     details = []
     for s in samples:
@@ -382,7 +382,7 @@ def is_error(status: Optional[int], expect_status: Optional[List[int]]) -> bool:
 def run_load(target: str, load: Dict[str, Any], abort: Optional[Dict[str, Any]] = None,
              expect_status: Optional[List[int]] = None, scenario_name: str = "chaos",
              stop: Optional[threading.Event] = None) -> LoadStats:
-    """Dispara `requests` chamadas com `concurrency` workers; para sozinho se o critério de aborto estourar."""
+    """Fires `requests` calls with `concurrency` workers; stops by itself if the abort criterion is exceeded."""
     url = target.rstrip("/") + str(load.get("path", "/"))
     method = str(load.get("method", "GET")).upper()
     total = int(load.get("requests", 100))
@@ -413,7 +413,7 @@ def run_load(target: str, load: Dict[str, Any], abort: Optional[Dict[str, Any]] 
         if mode == "same":
             headers[header] = same_key
         elif mode == "unique":
-            headers[header] = f"{scenario_name}-{idx}-{uuid.uuid4()}"  # a mesma em todas as tentativas
+            headers[header] = f"{scenario_name}-{idx}-{uuid.uuid4()}"  # the same one on every attempt
         start = time.perf_counter()
         status: Optional[int] = None
         detail = ""
@@ -428,18 +428,18 @@ def run_load(target: str, load: Dict[str, Any], abort: Optional[Dict[str, Any]] 
             except urllib.error.HTTPError as exc:
                 status, detail = exc.code, f"HTTP {exc.code}"
                 exc.close()
-            except Exception as exc:  # noqa: BLE001 - timeout, conexão recusada etc.
+            except Exception as exc:  # noqa: BLE001 - timeout, connection refused etc.
                 status, detail = None, f"{type(exc).__name__}: {exc}"
             if not is_error(status, expect_status):
                 break
             if status is not None and status < 500:
-                break  # 4xx não se repete
+                break  # 4xx is not retried
             if stop.is_set():
                 break
         latency = (time.perf_counter() - start) * 1000.0
         err = is_error(status, expect_status)
         if err and not detail:
-            detail = f"status {status} fora de expect_status"
+            detail = f"status {status} not in expect_status"
         return Sample(status, latency, err, detail, attempts)
 
     def check_abort() -> None:
@@ -449,11 +449,11 @@ def run_load(target: str, load: Dict[str, Any], abort: Optional[Dict[str, Any]] 
         p99 = percentile([s.latency_ms for s in samples], 99)
         reason = ""
         if "max_error_rate" in abort and errs > float(abort["max_error_rate"]):
-            reason = f"taxa de erro parcial {errs:.1%} > {float(abort['max_error_rate']):.1%}"
+            reason = f"partial error rate {errs:.1%} > {float(abort['max_error_rate']):.1%}"
         elif "max_p99_ms" in abort and p99 > float(abort["max_p99_ms"]):
-            reason = f"p99 parcial {p99:.0f} ms > {float(abort['max_p99_ms']):.0f} ms"
+            reason = f"partial p99 {p99:.0f} ms > {float(abort['max_p99_ms']):.0f} ms"
         if reason:
-            state["aborted"], state["reason"] = True, f"{reason} após {len(samples)} respostas"
+            state["aborted"], state["reason"] = True, f"{reason} after {len(samples)} responses"
             stop.set()
 
     def worker() -> None:
@@ -480,20 +480,20 @@ def run_load(target: str, load: Dict[str, Any], abort: Optional[Dict[str, Any]] 
     return stats
 
 
-# --------------------------------------------------------------------------- injetores
+# --------------------------------------------------------------------------- injectors
 
 
 def run_cmd(cmd: Any, stdin: Optional[str] = None, timeout: float = 120.0, shell: bool = False) -> str:
-    """Executa um comando; lança RuntimeError se o código de saída não for 0. Devolve o stdout."""
+    """Runs a command; raises RuntimeError if the exit code is not 0. Returns stdout."""
     proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout, shell=shell)
     if proc.returncode != 0:
         shown = cmd if isinstance(cmd, str) else " ".join(shlex.quote(c) for c in cmd)
-        raise RuntimeError(f"comando falhou ({proc.returncode}): {shown}: {proc.stderr.strip()[:300]}")
+        raise RuntimeError(f"command failed ({proc.returncode}): {shown}: {proc.stderr.strip()[:300]}")
     return proc.stdout
 
 
 def docker_commands(f: Dict[str, Any]) -> Tuple[List[List[str]], List[List[str]]]:
-    """(comandos para injetar, comandos para desfazer) de uma falha docker. Função pura."""
+    """(commands to inject, commands to undo) for a docker fault. Pure function."""
     action, c = f["action"], str(f["container"])
     undo_enabled = f.get("undo", True)
     do: List[List[str]] = []
@@ -523,17 +523,17 @@ def docker_commands(f: Dict[str, Any]) -> Tuple[List[List[str]], List[List[str]]
         if len(rest) > 2:
             undo = [rest + [c]]
     else:
-        raise ValueError(f"ação docker desconhecida: {action}")
+        raise ValueError(f"unknown docker action: {action}")
     return do, (undo if undo_enabled else [])
 
 
 def kafka_command(f: Dict[str, Any]) -> Tuple[List[str], str]:
-    """(comando, stdin) para publicar as mensagens de uma falha kafka-publish. Função pura.
+    """(command, stdin) to publish the messages of a kafka-publish fault. Pure function.
 
-    Cada linha do stdin é `key:value` (o separador é o primeiro ':'); mensagem sem key vira só `value`.
-    `repeat` repete a lista inteira (duplicatas); `order: reverse` inverte antes de repetir.
-    Com `via: docker:<contêiner>`, `producer_cmd` troca o executável (padrão `kafka-console-producer`, das
-    imagens Confluent); na imagem apache/kafka use `/opt/kafka/bin/kafka-console-producer.sh`.
+    Each stdin line is `key:value` (the separator is the first ':'); a message without a key becomes just `value`.
+    `repeat` repeats the whole list (duplicates); `order: reverse` reverses it before repeating.
+    With `via: docker:<container>`, `producer_cmd` changes the executable (default `kafka-console-producer`, from
+    the Confluent images); in the apache/kafka image use `/opt/kafka/bin/kafka-console-producer.sh`.
     """
     via = str(f.get("via", "kcat"))
     broker = str(f.get("broker", "localhost:9092"))
@@ -560,14 +560,14 @@ def kafka_command(f: Dict[str, Any]) -> Tuple[List[str], str]:
         if has_keys:
             cmd += ["--property", "parse.key=true", "--property", "key.separator=:"]
     else:
-        raise ValueError(f"via desconhecido: {via}")
+        raise ValueError(f"unknown via: {via}")
     return cmd, "\n".join(lines) + "\n"
 
 
 def wiremock_mappings(f: Dict[str, Any], base_dir: str) -> List[Dict[str, Any]]:
-    """Stubs da falha wiremock: `mapping`/`mapping_file` pode ser um stub único ou {"mappings": [...]}.
+    """Stubs of the wiremock fault: `mapping`/`mapping_file` can be a single stub or {"mappings": [...]}.
 
-    `mapping_file` é relativo ao diretório do cenário.
+    `mapping_file` is relative to the scenario's directory.
     """
     if f.get("mapping"):
         data = f["mapping"]
@@ -583,14 +583,14 @@ def wiremock_mappings(f: Dict[str, Any], base_dir: str) -> List[Dict[str, Any]]:
 
 @dataclass
 class Step:
-    """Uma falha injetada: descrição + como desfazer."""
+    """An injected fault: description + how to undo it."""
     description: str
     undo: Optional[Callable[[], None]] = None
     undo_description: str = ""
 
 
 def describe_fault(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> Tuple[List[str], List[str]]:
-    """(ações, desfazer) em texto, para --dry-run e relatório. Não executa nada."""
+    """(actions, undo) as text, for --dry-run and the report. Executes nothing."""
     t = f["type"]
     tp = toxiproxy_url(scn)
     name = toxic_name(scn, idx)
@@ -604,7 +604,7 @@ def describe_fault(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> Tuple[Li
     if t == "wiremock":
         src = "mapping" if f.get("mapping") else f"mapping_file {f.get('mapping_file')}"
         return [f"POST {str(f['url']).rstrip('/')}/__admin/mappings ({src})"], \
-            [f"DELETE {str(f['url']).rstrip('/')}/__admin/mappings/<id> (cada stub)",
+            [f"DELETE {str(f['url']).rstrip('/')}/__admin/mappings/<id> (each stub)",
              f"POST {str(f['url']).rstrip('/')}/__admin/scenarios/reset"]
     if t == "docker":
         do, undo = docker_commands(f)
@@ -618,14 +618,14 @@ def describe_fault(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> Tuple[Li
     if t == "kafka-publish":
         cmd, stdin = kafka_command(f)
         n = len(stdin.strip().splitlines())
-        return [f"{' '.join(shlex.quote(x) for x in cmd)}  ({n} mensagem(ns) pelo stdin)"], []
+        return [f"{' '.join(shlex.quote(x) for x in cmd)}  ({n} message(s) through stdin)"], []
     if t == "command":
         return [str(f["run"])], ([str(f["undo"])] if f.get("undo") else [])
     return [], []
 
 
 def toxic_name(scn: Dict[str, Any], idx: int) -> str:
-    return f"chaos-{scn.get('name', 'cenario')}-{idx}"
+    return f"chaos-{scn.get('name', 'scenario')}-{idx}"
 
 
 def toxic_body(f: Dict[str, Any], name: str) -> Dict[str, Any]:
@@ -634,7 +634,7 @@ def toxic_body(f: Dict[str, Any], name: str) -> Dict[str, Any]:
 
 
 def inject(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> List[Step]:
-    """Injeta uma falha e devolve os passos (cada um com seu desfazer). Lança exceção se não conseguir."""
+    """Injects a fault and returns the steps (each with its undo). Raises an exception if it cannot."""
     t = f["type"]
     tp = toxiproxy_url(scn)
     desc, undo_desc = describe_fault(f, scn, idx)
@@ -655,7 +655,7 @@ def inject(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> List[Step]:
             for mid in reversed(created):
                 try:
                     http_ok("DELETE", f"{base}/__admin/mappings/{mid}")
-                except Exception as exc:  # noqa: BLE001 - tenta apagar todos
+                except Exception as exc:  # noqa: BLE001 - tries to delete them all
                     errors.append(str(exc))
             try:
                 http_ok("POST", f"{base}/__admin/scenarios/reset")
@@ -673,7 +673,7 @@ def inject(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> List[Step]:
                     returned = None
                 mid = mapping.get("id") or returned
                 if not mid:
-                    raise RuntimeError("WireMock não devolveu o id do mapping")
+                    raise RuntimeError("WireMock did not return the mapping id")
                 created.append(str(mid))
         except Exception:
             if created:
@@ -712,14 +712,14 @@ def inject(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> List[Step]:
         undo_cmd = f.get("undo")
         return [Step(desc[0], (lambda: run_cmd(str(undo_cmd), shell=True)) if undo_cmd else None,
                      str(undo_cmd or ""))]
-    raise ValueError(f"tipo de falha desconhecido: {t}")
+    raise ValueError(f"unknown fault type: {t}")
 
 
-# --------------------------------------------------------------------------- invariantes
+# --------------------------------------------------------------------------- invariants
 
 
 def json_path(data: Any, path: str) -> Any:
-    """Navega `a.b.0.c` em dicts/listas."""
+    """Navigates `a.b.0.c` in dicts/lists."""
     cur = data
     for part in [p for p in str(path).split(".") if p != ""]:
         if isinstance(cur, list):
@@ -750,7 +750,7 @@ def expectation(inv: Dict[str, Any]) -> str:
         parts.append(f">= {inv['expect_min']}")
     if "expect_max" in inv:
         parts.append(f"<= {inv['expect_max']}")
-    return " e ".join(parts)
+    return " and ".join(parts)
 
 
 def invariant_command(inv: Dict[str, Any]) -> str:
@@ -763,7 +763,7 @@ def invariant_command(inv: Dict[str, Any]) -> str:
 
 
 def check_invariant(inv: Dict[str, Any]) -> Dict[str, Any]:
-    """Executa uma invariante: {name, value, expected, ok, error}."""
+    """Runs an invariant: {name, value, expected, ok, error}."""
     res: Dict[str, Any] = {"name": inv.get("name"), "check": invariant_command(inv), "expected": expectation(inv),
                            "value": None, "ok": False, "error": ""}
     try:
@@ -782,7 +782,7 @@ def check_invariant(inv: Dict[str, Any]) -> Dict[str, Any]:
         value = float(raw)
         res["value"] = int(value) if value.is_integer() else value
         res["ok"] = compare(value, inv)
-    except Exception as exc:  # noqa: BLE001 - qualquer falha vira invariante não verificada
+    except Exception as exc:  # noqa: BLE001 - any failure becomes an unverified invariant
         res["error"] = f"{type(exc).__name__}: {exc}"
     return res
 
@@ -797,7 +797,7 @@ class RunReport:
     maturity: str
     target: str
     blast_radius: str = ""
-    verdict: str = ""             # confirmada | refutada | no-go | erro | plano
+    verdict: str = ""             # confirmed | refuted | no-go | error | plan
     exit_code: int = 0
     reasons: List[str] = field(default_factory=list)
     baseline: Optional[Dict[str, Any]] = None
@@ -815,7 +815,7 @@ class RunReport:
 def _stats_ok(stats: LoadStats, limits: Dict[str, Any]) -> List[str]:
     out = []
     if "max_error_rate" in limits and stats.error_rate > float(limits["max_error_rate"]):
-        out.append(f"taxa de erro {stats.error_rate:.1%} > {float(limits['max_error_rate']):.1%}")
+        out.append(f"error rate {stats.error_rate:.1%} > {float(limits['max_error_rate']):.1%}")
     if "max_p99_ms" in limits and stats.p99_ms > float(limits["max_p99_ms"]):
         out.append(f"p99 {stats.p99_ms:.0f} ms > {float(limits['max_p99_ms']):.0f} ms")
     return out
@@ -826,7 +826,7 @@ def build_plan(scn: Dict[str, Any], opts: argparse.Namespace) -> List[str]:
     load = None if opts.no_load else scn.get("load")
     if scn.get("steady_state") and load and not opts.skip_baseline:
         plan.append(f"baseline: {load.get('requests', 100)}× {str(load.get('method', 'GET')).upper()} "
-                    f"{scn['target'].rstrip('/')}{load.get('path', '/')} sem falha; go se "
+                    f"{scn['target'].rstrip('/')}{load.get('path', '/')} without failure; go if "
                     f"{json.dumps(scn['steady_state'])}")
     faults = scn.get("faults") or []
     order = [i for i, f in enumerate(faults) if f.get("when", "before") == "before"] + \
@@ -835,27 +835,27 @@ def build_plan(scn: Dict[str, Any], opts: argparse.Namespace) -> List[str]:
         f = faults[i]
         acts, undo = describe_fault(f, scn, i)
         when = f.get("when", "before")
-        prefix = f"falha {i + 1} ({f['type']}, {when}" + (f", +{f.get('delay_s', 0)}s" if when == "during" else "") + ")"
+        prefix = f"fault {i + 1} ({f['type']}, {when}" + (f", +{f.get('delay_s', 0)}s" if when == "during" else "") + ")"
         plan += [f"{prefix}: {a}" for a in acts]
     if load:
-        plan.append(f"carga: {load.get('requests', 100)}× {str(load.get('method', 'GET')).upper()} "
-                    f"{scn['target'].rstrip('/')}{load.get('path', '/')} concorrência {load.get('concurrency', 10)}, "
+        plan.append(f"load: {load.get('requests', 100)}× {str(load.get('method', 'GET')).upper()} "
+                    f"{scn['target'].rstrip('/')}{load.get('path', '/')} concurrency {load.get('concurrency', 10)}, "
                     f"idempotency_key={load.get('idempotency_key', 'none')}, retries={load.get('retries', 0)}; "
-                    f"aborta se {json.dumps({k: v for k, v in (scn.get('abort') or {}).items()})}")
+                    f"abort if {json.dumps({k: v for k, v in (scn.get('abort') or {}).items()})}")
     else:
-        plan.append(f"sem carga: mantém a falha por {scn.get('hold_s', 0)} s")
+        plan.append(f"no load: holds the fault for {scn.get('hold_s', 0)} s")
     for i in reversed(order):
         _, undo = describe_fault(faults[i], scn, i)
-        plan += [f"desfazer falha {i + 1}: {u}" for u in undo]
+        plan += [f"undo fault {i + 1}: {u}" for u in undo]
     for inv in scn.get("invariants") or []:
-        plan.append(f"invariante '{inv.get('name')}': {invariant_command(inv)} (esperado {expectation(inv)})")
+        plan.append(f"invariant '{inv.get('name')}': {invariant_command(inv)} (expected {expectation(inv)})")
     if scn.get("assertions"):
-        plan.append(f"asserções: {json.dumps(scn['assertions'])}")
+        plan.append(f"assertions: {json.dumps(scn['assertions'])}")
     return plan
 
 
 def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
-    """Executa o cenário completo e devolve o relatório (exit_code preenchido)."""
+    """Runs the whole scenario and returns the report (exit_code filled in)."""
     rep = RunReport(scenario=str(scn.get("name")), hypothesis=str(scn.get("hypothesis")),
                     maturity=str(scn.get("maturity")), target=str(scn.get("target")),
                     blast_radius=str(scn.get("blast_radius") or ""),
@@ -865,14 +865,14 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
     rep.steady_state = dict(scn.get("steady_state") or {})
     problems = validate(scn)
     if problems:
-        rep.verdict, rep.exit_code, rep.reasons = "erro", 2, [f"cenário inválido: {p}" for p in problems]
+        rep.verdict, rep.exit_code, rep.reasons = "error", 2, [f"invalid scenario: {p}" for p in problems]
         return rep
     nogo = guard(scn, opts.allow_remote)
     if nogo:
         rep.verdict, rep.exit_code, rep.reasons = "no-go", 2, nogo
         return rep
     if opts.dry_run:
-        rep.verdict, rep.plan = "plano", build_plan(scn, opts)
+        rep.verdict, rep.plan = "plan", build_plan(scn, opts)
         return rep
 
     load = None if opts.no_load else scn.get("load")
@@ -887,11 +887,11 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
         out = _stats_ok(base, scn["steady_state"])
         if out:
             rep.verdict, rep.exit_code = "no-go", 2
-            rep.reasons = [f"baseline fora do steady state (nada foi injetado): {o}" for o in out]
+            rep.reasons = [f"baseline outside the steady state (nothing was injected): {o}" for o in out]
             rep.duration_s = round(time.perf_counter() - t0, 3)
             return rep
 
-    # 2–4. injeta, carrega, desfaz
+    # 2–4. inject, load, undo
     faults = scn.get("faults") or []
     steps: List[Step] = []
     steps_lock = threading.Lock()
@@ -906,17 +906,17 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
         with steps_lock:
             steps.extend(new)
             rep.faults.extend({"fault": i + 1, "type": f["type"], "action": s.description,
-                               "undo": s.undo_description or "(sem desfazer)", "undo_ok": None} for s in new)
+                               "undo": s.undo_description or "(no undo)", "undo_ok": None} for s in new)
 
     def during(f: Dict[str, Any], i: int) -> None:
         if stop.wait(float(f.get("delay_s", 0))):
-            during_errors.append(f"falha {i + 1} ({f['type']}, when: during) não chegou a ser injetada: a carga "
-                                 f"terminou antes de delay_s={f.get('delay_s', 0)}")
+            during_errors.append(f"fault {i + 1} ({f['type']}, when: during) was never injected: the load "
+                                 f"finished before delay_s={f.get('delay_s', 0)}")
             return
         try:
             inject_logged(f, i)
         except Exception as exc:  # noqa: BLE001
-            during_errors.append(f"falha {i + 1} ({f['type']}) não foi injetada: {exc}")
+            during_errors.append(f"fault {i + 1} ({f['type']}) was not injected: {exc}")
 
     try:
         for i, f in enumerate(faults):
@@ -930,13 +930,13 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
         if load:
             stats = run_load(target, load, scn.get("abort"), expect_status, name)
             rep.with_fault = asdict(stats)
-            if not stats.aborted:       # fluxo assíncrono: a falha continua enquanto os workers processam
+            if not stats.aborted:       # asynchronous flow: the fault goes on while the workers process
                 stop.wait(float(scn.get("hold_after_load_s", 0) or 0))
         else:
             stop.wait(float(scn.get("hold_s", 0) or 0))
     except KeyboardInterrupt:
         interrupted = True
-        error = "interrompido (Ctrl+C) — falhas desfeitas"
+        error = "interrupted (Ctrl+C) — faults undone"
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
     finally:
@@ -951,42 +951,42 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
             try:
                 step.undo()
                 entry["undo_ok"] = True
-            except BaseException as exc:  # noqa: BLE001 - registra e continua desfazendo
+            except BaseException as exc:  # noqa: BLE001 - records it and keeps undoing
                 entry["undo_ok"] = False
                 rep.undo_failures.append(f"{step.undo_description}: {type(exc).__name__}: {exc}")
 
     rep.reasons.extend(during_errors)
-    # 5. invariantes (depois de desfazer)
+    # 5. invariants (after undoing)
     if not interrupted:
         rep.invariants = [check_invariant(inv) for inv in scn.get("invariants") or []]
     rep.duration_s = round(time.perf_counter() - t0, 3)
 
     if error:
-        rep.verdict, rep.exit_code = "erro", 2
-        rep.reasons.insert(0, f"experimento interrompido: {error}")
+        rep.verdict, rep.exit_code = "error", 2
+        rep.reasons.insert(0, f"experiment interrupted: {error}")
     else:
         refuted = []
         if rep.with_fault:
             if rep.with_fault["aborted"]:
-                refuted.append(f"abortado: {rep.with_fault['abort_reason']}")
+                refuted.append(f"aborted: {rep.with_fault['abort_reason']}")
             st = LoadStats(**rep.with_fault)
-            refuted += [f"asserção violada: {o}" for o in _stats_ok(st, rep.limits)]
+            refuted += [f"assertion violated: {o}" for o in _stats_ok(st, rep.limits)]
         for inv in rep.invariants:
             if inv["error"]:
-                refuted.append(f"invariante '{inv['name']}' não verificada: {inv['error']}")
+                refuted.append(f"invariant '{inv['name']}' not verified: {inv['error']}")
             elif not inv["ok"]:
-                refuted.append(f"invariante violada: '{inv['name']}' = {inv['value']} (esperado {inv['expected']})")
+                refuted.append(f"invariant violated: '{inv['name']}' = {inv['value']} (expected {inv['expected']})")
         refuted += during_errors
-        rep.reasons = refuted or ["asserções e invariantes dentro do esperado"]
-        rep.verdict, rep.exit_code = ("refutada", 1) if refuted else ("confirmada", 0)
+        rep.reasons = refuted or ["assertions and invariants as expected"]
+        rep.verdict, rep.exit_code = ("refuted", 1) if refuted else ("confirmed", 0)
     if rep.undo_failures:
         rep.exit_code = 2
-        rep.reasons.insert(0, "FALHA AO DESFAZER — o ambiente pode continuar com a falha injetada; "
-                              "desfaça manualmente")
+        rep.reasons.insert(0, "FAILED TO UNDO — the environment may still have the fault injected; "
+                              "undo it manually")
     return rep
 
 
-# --------------------------------------------------------------------------- relatório
+# --------------------------------------------------------------------------- report
 
 
 def _fmt_rate(st: Optional[Dict[str, Any]]) -> str:
@@ -1001,8 +1001,8 @@ def _fmt_status(st: Optional[Dict[str, Any]]) -> str:
     return ", ".join(f"{k}: {v}" for k, v in st["status_counts"].items()) if st else "—"
 
 
-VERDICT_LABEL = {"confirmada": "HIPÓTESE CONFIRMADA", "refutada": "HIPÓTESE REFUTADA", "no-go": "NO-GO",
-                 "erro": "ERRO", "plano": "PLANO (dry-run, nada executado)"}
+VERDICT_LABEL = {"confirmed": "HYPOTHESIS CONFIRMED", "refuted": "HYPOTHESIS REFUTED", "no-go": "NO-GO",
+                 "error": "ERROR", "plan": "PLAN (dry-run, nothing executed)"}
 
 
 def render_report(rep: RunReport, fmt: str) -> str:
@@ -1010,22 +1010,22 @@ def render_report(rep: RunReport, fmt: str) -> str:
         return json.dumps(asdict(rep), ensure_ascii=False, indent=2) + "\n"
     b, w = rep.baseline, rep.with_fault
     if fmt == "markdown":
-        out = [f"# Experimento: {rep.scenario}", "",
-               f"- **Hipótese:** {rep.hypothesis}",
-               f"- **Alvo:** {rep.target} · **Maturidade:** {rep.maturity}"
+        out = [f"# Experiment: {rep.scenario}", "",
+               f"- **Hypothesis:** {rep.hypothesis}",
+               f"- **Target:** {rep.target} · **Maturity:** {rep.maturity}"
                + (f" · **Blast radius:** {rep.blast_radius}" if rep.blast_radius else ""),
-               f"- **Início:** {rep.started_at} · **Duração:** {rep.duration_s:.1f} s", ""]
+               f"- **Start:** {rep.started_at} · **Duration:** {rep.duration_s:.1f} s", ""]
         if rep.undo_failures:
-            out += ["> **ATENÇÃO — FALHA AO DESFAZER:**", ""] + [f"> - {u}" for u in rep.undo_failures] + [""]
+            out += ["> **WARNING — FAILED TO UNDO:**", ""] + [f"> - {u}" for u in rep.undo_failures] + [""]
         if rep.plan:
-            out += ["## Plano", ""] + [f"{i}. {s}" for i, s in enumerate(rep.plan, 1)] + [""]
+            out += ["## Plan", ""] + [f"{i}. {s}" for i, s in enumerate(rep.plan, 1)] + [""]
         if b or w:
             lim, ss = rep.limits, rep.steady_state
-            out += ["## Antes × depois", "",
-                    "| Métrica | Antes (baseline) | Depois (com falha) | Limite (asserção) |", "|---|---|---|---|",
-                    f"| Requisições | {b['requests'] if b else '—'} | "
-                    f"{(str(w['requests']) + ' de ' + str(w['planned'])) if w else '—'} | |",
-                    f"| Taxa de erro | {_fmt_rate(b)} | {_fmt_rate(w)} | "
+            out += ["## Before × after", "",
+                    "| Metric | Before (baseline) | After (with fault) | Limit (assertion) |", "|---|---|---|---|",
+                    f"| Requests | {b['requests'] if b else '—'} | "
+                    f"{(str(w['requests']) + ' of ' + str(w['planned'])) if w else '—'} | |",
+                    f"| Error rate | {_fmt_rate(b)} | {_fmt_rate(w)} | "
                     f"{('< ' + format(lim['max_error_rate'], '.1%')) if 'max_error_rate' in lim else ''} |",
                     f"| p50 | {_fmt_ms(b, 'p50_ms')} | {_fmt_ms(w, 'p50_ms')} | |",
                     f"| p95 | {_fmt_ms(b, 'p95_ms')} | {_fmt_ms(w, 'p95_ms')} | |",
@@ -1033,45 +1033,45 @@ def render_report(rep: RunReport, fmt: str) -> str:
                     f"{('< ' + str(lim['max_p99_ms']) + ' ms') if 'max_p99_ms' in lim else ''} |",
                     f"| Status | {_fmt_status(b)} | {_fmt_status(w)} | |", ""]
             if ss:
-                out += [f"Steady state exigido no baseline: {json.dumps(ss)}", ""]
+                out += [f"Steady state required in the baseline: {json.dumps(ss)}", ""]
             if w and w.get("aborted"):
-                out += [f"**Carga abortada:** {w['abort_reason']}", ""]
+                out += [f"**Load aborted:** {w['abort_reason']}", ""]
             if w and w.get("sample_errors"):
-                out += ["Exemplos de erro: " + "; ".join(f"`{e}`" for e in w["sample_errors"]), ""]
+                out += ["Error examples: " + "; ".join(f"`{e}`" for e in w["sample_errors"]), ""]
         if rep.faults:
-            out += ["## Falhas injetadas", "", "| # | Tipo | Ação | Desfazer | Desfeita? |", "|---|---|---|---|---|"]
+            out += ["## Injected faults", "", "| # | Type | Action | Undo | Undone? |", "|---|---|---|---|---|"]
             for f in rep.faults:
-                ok = {True: "sim", False: "**NÃO**", None: "n/a"}[f["undo_ok"]]
+                ok = {True: "yes", False: "**NO**", None: "n/a"}[f["undo_ok"]]
                 out.append(f"| {f['fault']} | {f['type']} | `{f['action']}` | `{f['undo']}` | {ok} |")
             out.append("")
         if rep.invariants:
-            out += ["## Invariantes", "", "| Invariante | Valor | Esperado | Resultado |", "|---|---|---|---|"]
+            out += ["## Invariants", "", "| Invariant | Value | Expected | Result |", "|---|---|---|---|"]
             for inv in rep.invariants:
-                res = "ok" if inv["ok"] else ("**ERRO**: " + inv["error"] if inv["error"] else "**VIOLADA**")
+                res = "ok" if inv["ok"] else ("**ERROR**: " + inv["error"] if inv["error"] else "**VIOLATED**")
                 out.append(f"| {inv['name']} | {inv['value'] if inv['value'] is not None else '—'} | "
                            f"{inv['expected']} | {res} |")
             out.append("")
-        out += ["## Veredito", "", f"**{VERDICT_LABEL.get(rep.verdict, rep.verdict)}** (exit {rep.exit_code})", ""]
+        out += ["## Verdict", "", f"**{VERDICT_LABEL.get(rep.verdict, rep.verdict)}** (exit {rep.exit_code})", ""]
         out += [f"- {r}" for r in rep.reasons] + [""]
         return "\n".join(out)
 
-    out = [f"cenário: {rep.scenario}  ({rep.maturity}, alvo {rep.target})", f"hipótese: {rep.hypothesis}"]
+    out = [f"scenario: {rep.scenario}  ({rep.maturity}, target {rep.target})", f"hypothesis: {rep.hypothesis}"]
     if rep.undo_failures:
-        out += ["!!! FALHA AO DESFAZER !!!"] + [f"    {u}" for u in rep.undo_failures]
+        out += ["!!! FAILED TO UNDO !!!"] + [f"    {u}" for u in rep.undo_failures]
     if rep.plan:
-        out += ["plano (nada foi executado):"] + [f"  {i}. {s}" for i, s in enumerate(rep.plan, 1)]
-    for label, st in (("baseline", b), ("com falha", w)):
+        out += ["plan (nothing was executed):"] + [f"  {i}. {s}" for i, s in enumerate(rep.plan, 1)]
+    for label, st in (("baseline", b), ("with fault", w)):
         if st:
-            out.append(f"{label:10}: {st['requests']} req, erro {st['error_rate']:.1%}, p50 {st['p50_ms']:.0f} ms, "
+            out.append(f"{label:10}: {st['requests']} req, error {st['error_rate']:.1%}, p50 {st['p50_ms']:.0f} ms, "
                        f"p95 {st['p95_ms']:.0f} ms, p99 {st['p99_ms']:.0f} ms, status {_fmt_status(st)}"
-                       + (f"  [ABORTADA: {st['abort_reason']}]" if st.get("aborted") else ""))
+                       + (f"  [ABORTED: {st['abort_reason']}]" if st.get("aborted") else ""))
     for f in rep.faults:
-        ok = {True: "desfeita", False: "NÃO DESFEITA", None: "sem desfazer"}[f["undo_ok"]]
-        out.append(f"falha {f['fault']} ({f['type']}): {f['action']} → {ok}")
+        ok = {True: "undone", False: "NOT UNDONE", None: "no undo"}[f["undo_ok"]]
+        out.append(f"fault {f['fault']} ({f['type']}): {f['action']} → {ok}")
     for inv in rep.invariants:
-        res = "ok" if inv["ok"] else (f"ERRO {inv['error']}" if inv["error"] else "VIOLADA")
-        out.append(f"invariante '{inv['name']}': {inv['value']} (esperado {inv['expected']}) → {res}")
-    out.append(f"veredito: {VERDICT_LABEL.get(rep.verdict, rep.verdict)} (exit {rep.exit_code})")
+        res = "ok" if inv["ok"] else (f"ERROR {inv['error']}" if inv["error"] else "VIOLATED")
+        out.append(f"invariant '{inv['name']}': {inv['value']} (expected {inv['expected']}) → {res}")
+    out.append(f"verdict: {VERDICT_LABEL.get(rep.verdict, rep.verdict)} (exit {rep.exit_code})")
     out += [f"  - {r}" for r in rep.reasons]
     return "\n".join(out) + "\n"
 
@@ -1083,7 +1083,7 @@ def emit(text: str, output: Optional[str]) -> None:
     if output:
         with open(output, "w", encoding="utf-8") as fh:
             fh.write(text)
-        print(f"relatório gravado em {output}")
+        print(f"report written to {output}")
     else:
         sys.stdout.write(text)
 
@@ -1092,15 +1092,15 @@ def cmd_validate(args: argparse.Namespace) -> int:
     try:
         scn = load_scenario(args.file)
     except ScenarioError as exc:
-        print(f"erro: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr)
         return 2
     problems = validate(scn)
     if args.format == "json":
         emit(json.dumps({"file": args.file, "ok": not problems, "problems": problems}, ensure_ascii=False,
                         indent=2) + "\n", args.output)
     else:
-        text = "".join(f"PROBLEMA {p}\n" for p in problems)
-        text += f"{args.file}: {'ok' if not problems else str(len(problems)) + ' problema(s)'}\n"
+        text = "".join(f"PROBLEM {p}\n" for p in problems)
+        text += f"{args.file}: {'ok' if not problems else str(len(problems)) + ' problem(s)'}\n"
         emit(text, args.output)
     return 1 if problems else 0
 
@@ -1109,7 +1109,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         scn = load_scenario(args.file)
     except ScenarioError as exc:
-        print(f"erro: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr)
         return 2
     rep = run_scenario(scn, args)
     emit(render_report(rep, args.format), args.output)
@@ -1119,7 +1119,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_toxic(args: argparse.Namespace) -> int:
     tp = args.toxiproxy.rstrip("/")
     if not is_local(tp) and not args.allow_remote:
-        print(f"erro: Toxiproxy fora de localhost ({tp}) exige --allow-remote", file=sys.stderr)
+        print(f"error: Toxiproxy outside localhost ({tp}) requires --allow-remote", file=sys.stderr)
         return 2
     try:
         if args.toxic_cmd == "list":
@@ -1128,10 +1128,10 @@ def cmd_toxic(args: argparse.Namespace) -> int:
                 print(json.dumps(data, ensure_ascii=False, indent=2))
                 return 0
             if not data:
-                print("nenhum proxy")
+                print("no proxies")
             for name, px in sorted(data.items()):
                 print(f"{name}: {px.get('listen')} → {px.get('upstream')} "
-                      f"({'ativo' if px.get('enabled', True) else 'DESABILITADO'})")
+                      f"({'active' if px.get('enabled', True) else 'DISABLED'})")
                 for t in px.get("toxics") or []:
                     print(f"    toxic {t.get('name')}: {t.get('type')} {t.get('stream')} "
                           f"toxicity={t.get('toxicity')} {json.dumps(t.get('attributes') or {})}")
@@ -1150,40 +1150,40 @@ def cmd_toxic(args: argparse.Namespace) -> int:
             body = {"name": name, "type": args.type, "stream": args.stream, "toxicity": args.toxicity,
                     "attributes": attrs}
             http_ok("POST", f"{tp}/proxies/{args.proxy}/toxics", body)
-            print(f"toxic {name} criado em {args.proxy}")
+            print(f"toxic {name} created on {args.proxy}")
         elif args.toxic_cmd == "remove":
             http_ok("DELETE", f"{tp}/proxies/{args.proxy}/toxics/{args.name}")
-            print(f"toxic {args.name} removido de {args.proxy}")
+            print(f"toxic {args.name} removed from {args.proxy}")
         elif args.toxic_cmd == "reset":
             http_ok("POST", f"{tp}/reset")
-            print("Toxiproxy resetado: toxics removidos e proxies reabilitados")
+            print("Toxiproxy reset: toxics removed and proxies re-enabled")
     except Exception as exc:  # noqa: BLE001
-        print(f"erro: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Experimentos de falha controlados (skill resilience).")
+    ap = argparse.ArgumentParser(description="Controlled failure experiments (resilience skill).")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sc = sub.add_parser("scenario", help="valida ou executa um cenário YAML")
+    sc = sub.add_parser("scenario", help="validates or runs a YAML scenario")
     scs = sc.add_subparsers(dest="scenario_cmd", required=True)
-    v = scs.add_parser("validate", help="confere o cenário sem tocar em nada")
+    v = scs.add_parser("validate", help="checks the scenario without touching anything")
     v.add_argument("file")
     v.add_argument("--format", choices=["text", "json"], default="text")
     v.add_argument("--output")
     v.set_defaults(func=cmd_validate)
-    r = scs.add_parser("run", help="baseline → injeta → carga → desfaz → asserções e invariantes")
+    r = scs.add_parser("run", help="baseline → inject → load → undo → assertions and invariants")
     r.add_argument("file")
-    r.add_argument("--dry-run", action="store_true", help="mostra o plano sem executar nada")
+    r.add_argument("--dry-run", action="store_true", help="shows the plan without executing anything")
     r.add_argument("--allow-remote", action="store_true",
-                   help="permite alvo fora de localhost (exige maturity L3+; só com confirmação explícita)")
-    r.add_argument("--no-load", action="store_true", help="não dispara carga; mantém a falha por hold_s")
-    r.add_argument("--skip-baseline", action="store_true", help="pula a medição do steady state")
+                   help="allows a target outside localhost (requires maturity L3+; only with explicit confirmation)")
+    r.add_argument("--no-load", action="store_true", help="fires no load; holds the fault for hold_s")
+    r.add_argument("--skip-baseline", action="store_true", help="skips the steady state measurement")
     r.add_argument("--format", choices=["text", "json", "markdown"], default="text")
     r.add_argument("--output")
     r.set_defaults(func=cmd_run)
-    t = sub.add_parser("toxic", help="controle manual do Toxiproxy")
+    t = sub.add_parser("toxic", help="manual control of Toxiproxy")
     ts = t.add_subparsers(dest="toxic_cmd", required=True)
     for nm in ("list", "add", "remove", "reset"):
         p = ts.add_parser(nm)
@@ -1197,7 +1197,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--name")
             p.add_argument("--stream", default="downstream", choices=["downstream", "upstream"])
             p.add_argument("--toxicity", type=float, default=1.0)
-            p.add_argument("--attr", action="append", help="atributo k=v (repita), ex.: --attr latency=3000")
+            p.add_argument("--attr", action="append", help="attribute k=v (repeatable), e.g. --attr latency=3000")
         if nm == "remove":
             p.add_argument("--name", required=True)
         p.set_defaults(func=cmd_toxic)

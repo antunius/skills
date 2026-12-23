@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-api-order-double-click
+expected_outcome: |
+  Identifies that `existsByCustomerIdAndCartId` followed by `save` in OrderService.create is check-then-act with a race (two
+  simultaneous requests pass the check) and that there is no unique constraint on the table; implements Idempotency-Key storing the
+  response (in-progress/done status, payload hash, 409/422 on conflict) and/or a unique constraint on the natural key
+  (customer_id, cart_id), so that the repeated request returns the same order, with a concurrent request test.
+context:
+  scaffold_script: place-files.sh

@@ -1,9 +1,9 @@
-package com.exemplo.app.saga; // AJUSTE
+package com.example.app.saga; // ADJUST
 
-import com.exemplo.app.saga.SagaDefinition.Contexto; // AJUSTE
-import com.exemplo.app.saga.SagaDefinition.Passo;
-import com.exemplo.app.saga.SagaDefinition.RecusaDefinitiva;
-import com.exemplo.app.saga.SagaDefinition.Tipo;
+import com.example.app.saga.SagaDefinition.Context; // ADJUST
+import com.example.app.saga.SagaDefinition.Step;
+import com.example.app.saga.SagaDefinition.PermanentRejection;
+import com.example.app.saga.SagaDefinition.Type;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -24,321 +24,321 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Executa sagas a partir do estado no banco (Postgres). Requer @EnableScheduling.
+ * Executes sagas from the state in the database (Postgres). Requires @EnableScheduling.
  *
- * - Nenhuma chamada remota dentro de transação: grava INICIADO, chama, grava CONCLUIDO.
- * - Crash em qualquer ponto: a lease vence, outra instância assume e repete o passo com a MESMA chave.
- * - Duas instâncias: "skip locked" + lease. Quem perdeu a lease não consegue gravar (confere o token), mas a
- *   chamada remota dele pode sair: por isso os passos precisam ser idempotentes no destino.
- * - Falhou de vez depois do ponto sem volta, ou a compensação não passa: INTERVENCAO, com alerta.
+ * - No remote call inside a transaction: writes STARTED, calls, writes COMPLETED.
+ * - Crash at any point: the lease expires, another instance takes over and repeats the step with the SAME key.
+ * - Two instances: "skip locked" + lease. Whoever lost the lease cannot write (the token is checked), but its
+ *   remote call may still go out: that is why the steps must be idempotent at the destination.
+ * - Failed for good after the point of no return, or the compensation does not go through: INTERVENTION, with an alert.
  *
- * Uma instância executa uma saga por vez. Para mais vazão, suba instâncias ou chame executarPendentes()
- * de mais threads. Fluxo com dezenas de passos, espera humana ou de dias: use um motor (Temporal, Camunda).
+ * One instance executes one saga at a time. For more throughput, start more instances or call runPending()
+ * from more threads. A flow with dozens of steps, human waits or waits of days: use an engine (Temporal, Camunda).
  */
 @Component
 public class SagaOrchestrator {
 
     private static final Logger log = LoggerFactory.getLogger(SagaOrchestrator.class);
 
-    // AJUSTE: por passo. Com este backoff, 20 tentativas cobrem uns 45 min de parceiro fora (8 cobririam só 2 min).
-    // Antes do ponto sem volta, o prazo da SagaDefinition pode encerrar a espera primeiro.
-    private static final int MAX_TENTATIVAS = 20;
-    private static final Duration BACKOFF_INICIAL = Duration.ofSeconds(1);
-    private static final Duration BACKOFF_MAXIMO = Duration.ofMinutes(5);
-    private static final Duration LEASE = Duration.ofSeconds(60);       // AJUSTE: > timeout total de UM passo
-    private static final int MAX_SAGAS_POR_CICLO = 100;
+    // ADJUST: per step. With this backoff, 20 attempts cover about 45 min of partner downtime (8 would cover only 2 min).
+    // Before the point of no return, the SagaDefinition's deadline may end the wait first.
+    private static final int MAX_ATTEMPTS = 20;
+    private static final Duration INITIAL_BACKOFF = Duration.ofSeconds(1);
+    private static final Duration MAX_BACKOFF = Duration.ofMinutes(5);
+    private static final Duration LEASE = Duration.ofSeconds(60);       // ADJUST: > total timeout of ONE step
+    private static final int MAX_SAGAS_PER_CYCLE = 100;
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
-    private final Map<String, SagaDefinition> definicoes;
+    private final Map<String, SagaDefinition> definitions;
 
-    public SagaOrchestrator(JdbcTemplate jdbc, PlatformTransactionManager txManager, List<SagaDefinition> definicoes) {
+    public SagaOrchestrator(JdbcTemplate jdbc, PlatformTransactionManager txManager, List<SagaDefinition> definitions) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(txManager);
-        this.definicoes = definicoes.stream().collect(Collectors.toMap(SagaDefinition::tipo, Function.identity()));
+        this.definitions = definitions.stream().collect(Collectors.toMap(SagaDefinition::type, Function.identity()));
     }
 
     /**
-     * Abre a saga na transação de quem chama (pedido + saga, ou inbox + saga: tudo ou nada).
-     * Devolve false se já existe saga para essa chave: request ou evento repetido.
+     * Opens the saga in the caller's transaction (order + saga, or inbox + saga: all or nothing).
+     * Returns false if a saga already exists for this key: repeated request or event.
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public boolean iniciar(String tipo, String chaveNegocio, String payloadJson) {
-        SagaDefinition def = definicao(tipo);
+    public boolean start(String type, String businessKey, String payloadJson) {
+        SagaDefinition def = definition(type);
         return jdbc.update("""
-                insert into saga (id, tipo, chave_negocio, payload, prazo_em)
+                insert into saga (id, type, business_key, payload, deadline_at)
                 values (?, ?, ?, ?::jsonb, now() + ? * interval '1 second')
-                on conflict (tipo, chave_negocio) do nothing
-                """, UUID.randomUUID(), tipo, chaveNegocio, payloadJson, def.prazo().toSeconds()) == 1;
+                on conflict (type, business_key) do nothing
+                """, UUID.randomUUID(), type, businessKey, payloadJson, def.deadline().toSeconds()) == 1;
     }
 
     /**
-     * Pede o cancelamento. É só um pedido: quem decide é o worker, entre um passo e outro. Se o ponto sem
-     * volta já passou, a saga conclui (e o cancelamento vira outro processo: devolução, estorno).
+     * Requests the cancellation. It is only a request: the worker decides, between one step and the next. If the
+     * point of no return has passed, the saga completes (and the cancellation becomes another process: return, refund).
      */
     @Transactional
-    public boolean solicitarCancelamento(String tipo, String chaveNegocio) {
+    public boolean requestCancellation(String type, String businessKey) {
         return jdbc.update("""
-                update saga set cancelar = true, proxima_em = now(), atualizado_em = now()
-                 where tipo = ? and chave_negocio = ? and status = 'EXECUTANDO'
-                """, tipo, chaveNegocio) == 1;
+                update saga set cancel_requested = true, next_run_at = now(), updated_at = now()
+                 where type = ? and business_key = ? and status = 'RUNNING'
+                """, type, businessKey) == 1;
     }
 
-    /** Operação: depois de resolver a causa de uma INTERVENCAO, continua de onde parou. */
+    /** Operations: after resolving the cause of an INTERVENTION, continues from where it stopped. */
     @Transactional
-    public boolean retomar(UUID sagaId) {
+    public boolean resume(UUID sagaId) {
         return jdbc.update("""
-                update saga set status = status_anterior, status_anterior = null, tentativas = 0,
-                       proxima_em = now(), atualizado_em = now()
-                 where id = ? and status = 'INTERVENCAO'
+                update saga set status = previous_status, previous_status = null, attempts = 0,
+                       next_run_at = now(), updated_at = now()
+                 where id = ? and status = 'INTERVENTION'
                 """, sagaId) == 1;
     }
 
     @Scheduled(fixedDelayString = "${saga.worker.interval-ms:500}")
-    public void executarPendentes() {
-        for (int i = 0; i < MAX_SAGAS_POR_CICLO; i++) {
-            Execucao saga = tx.execute(s -> assumirProxima());
+    public void runPending() {
+        for (int i = 0; i < MAX_SAGAS_PER_CYCLE; i++) {
+            Execution saga = tx.execute(s -> claimNext());
             if (saga == null) {
                 return;
             }
             try {
-                if (saga.compensando()) {
-                    compensar(saga);
+                if (saga.compensating()) {
+                    compensate(saga);
                 } else {
-                    avancar(saga);
+                    advance(saga);
                 }
-            } catch (LeasePerdida e) {
-                log.warn("saga {} assumida por outra instância; abandonando", saga.id());
+            } catch (LeaseLost e) {
+                log.warn("saga {} taken over by another instance; abandoning", saga.id());
             }
         }
     }
 
-    // ------------------------------------------------------------------ execução
+    // ------------------------------------------------------------------ execution
 
-    private void avancar(Execucao saga) {
-        SagaDefinition def = definicao(saga.tipo());
-        Map<String, PassoSalvo> salvos = passosSalvos(saga.id());
-        boolean semVolta = def.passos().stream().anyMatch(p -> p.tipo() == Tipo.PONTO_SEM_VOLTA
-                && salvos.containsKey(p.nome()) && salvos.get(p.nome()).concluido());
-        int tentativa = saga.tentativa();
+    private void advance(Execution saga) {
+        SagaDefinition def = definition(saga.type());
+        Map<String, SavedStep> savedSteps = loadSteps(saga.id());
+        boolean pastNoReturn = def.steps().stream().anyMatch(p -> p.type() == Type.POINT_OF_NO_RETURN
+                && savedSteps.containsKey(p.name()) && savedSteps.get(p.name()).completed());
+        int attempt = saga.attempt();
 
-        for (Passo passo : def.passos()) {
-            PassoSalvo salvo = salvos.get(passo.nome());
-            if (salvo != null && salvo.concluido()) {
+        for (Step step : def.steps()) {
+            SavedStep saved = savedSteps.get(step.name());
+            if (saved != null && saved.completed()) {
                 continue;
             }
-            // sem ponto sem volta no fluxo, um passo REPETIVEL iniciado cumpre esse papel
-            boolean podeDesistir = !semVolta && passo.tipo() != Tipo.REPETIVEL;
-            if (podeDesistir) {
-                String motivo = motivoParaDesistir(saga.id());
-                if (motivo != null) {
-                    iniciarCompensacao(saga, motivo);
+            // with no point of no return in the flow, a started RETRIABLE step plays that role
+            boolean canGiveUp = !pastNoReturn && step.type() != Type.RETRIABLE;
+            if (canGiveUp) {
+                String reason = reasonToGiveUp(saga.id());
+                if (reason != null) {
+                    startCompensation(saga, reason);
                     return;
                 }
             }
-            marcarIniciado(saga, passo.nome());
-            String resultado;
+            markStarted(saga, step.name());
+            String result;
             try {
-                conferirLimite(tentativa);
-                resultado = passo.executar(contexto(saga, passo.nome(), salvos));
-            } catch (RecusaDefinitiva e) {
-                if (podeDesistir) {
-                    iniciarCompensacao(saga, passo.nome() + ": " + e.getMessage());
+                checkLimit(attempt);
+                result = step.execute(context(saga, step.name(), savedSteps));
+            } catch (PermanentRejection e) {
+                if (canGiveUp) {
+                    startCompensation(saga, step.name() + ": " + e.getMessage());
                 } else {
-                    pedirIntervencao(saga, "EXECUTANDO", passo.nome() + " recusado após o ponto sem volta: " + e.getMessage());
+                    requestIntervention(saga, "RUNNING", step.name() + " refused after the point of no return: " + e.getMessage());
                 }
                 return;
             } catch (RuntimeException e) {
-                // timeout, 5xx, conexão: o passo PODE ter acontecido. Repete com a mesma chave.
-                if (tentativa < MAX_TENTATIVAS) {
-                    reagendar(saga, tentativa, passo.nome() + ": " + e);
-                } else if (podeDesistir) {
-                    iniciarCompensacao(saga, passo.nome() + " esgotou tentativas: " + e);
+                // timeout, 5xx, connection: the step MAY have happened. Repeat with the same key.
+                if (attempt < MAX_ATTEMPTS) {
+                    reschedule(saga, attempt, step.name() + ": " + e);
+                } else if (canGiveUp) {
+                    startCompensation(saga, step.name() + " exhausted its attempts: " + e);
                 } else {
-                    pedirIntervencao(saga, "EXECUTANDO", passo.nome() + " esgotou tentativas: " + e);
+                    requestIntervention(saga, "RUNNING", step.name() + " exhausted its attempts: " + e);
                 }
                 return;
             }
-            marcarConcluido(saga, passo.nome(), resultado);
-            salvos.put(passo.nome(), new PassoSalvo("CONCLUIDO", resultado));
-            semVolta |= passo.tipo() == Tipo.PONTO_SEM_VOLTA;
-            tentativa = 1;
+            markCompleted(saga, step.name(), result);
+            savedSteps.put(step.name(), new SavedStep("COMPLETED", result));
+            pastNoReturn |= step.type() == Type.POINT_OF_NO_RETURN;
+            attempt = 1;
         }
-        encerrar(saga, "CONCLUIDA");
+        finish(saga, "COMPLETED");
     }
 
-    /** Desfaz, na ordem inversa, todo passo iniciado — inclusive o que não se sabe se aconteceu. */
-    private void compensar(Execucao saga) {
-        SagaDefinition def = definicao(saga.tipo());
-        Map<String, PassoSalvo> salvos = passosSalvos(saga.id());
-        int tentativa = saga.tentativa();
+    /** Undoes, in reverse order, every started step — including the one nobody knows whether it happened. */
+    private void compensate(Execution saga) {
+        SagaDefinition def = definition(saga.type());
+        Map<String, SavedStep> savedSteps = loadSteps(saga.id());
+        int attempt = saga.attempt();
 
-        for (int i = def.passos().size() - 1; i >= 0; i--) {
-            Passo passo = def.passos().get(i);
-            PassoSalvo salvo = salvos.get(passo.nome());
-            if (salvo == null || "COMPENSADO".equals(salvo.status())) {
+        for (int i = def.steps().size() - 1; i >= 0; i--) {
+            Step step = def.steps().get(i);
+            SavedStep saved = savedSteps.get(step.name());
+            if (saved == null || "COMPENSATED".equals(saved.status())) {
                 continue;
             }
-            renovarLease(saga);
+            renewLease(saga);
             try {
-                conferirLimite(tentativa);
-                passo.compensar(contexto(saga, passo.nome(), salvos));
+                checkLimit(attempt);
+                step.compensate(context(saga, step.name(), savedSteps));
             } catch (RuntimeException e) {
-                if (tentativa < MAX_TENTATIVAS) {
-                    reagendar(saga, tentativa, "compensar " + passo.nome() + ": " + e);
+                if (attempt < MAX_ATTEMPTS) {
+                    reschedule(saga, attempt, "compensate " + step.name() + ": " + e);
                 } else {
-                    pedirIntervencao(saga, "COMPENSANDO", "compensação de " + passo.nome() + " não passa: " + e);
+                    requestIntervention(saga, "COMPENSATING", "compensation of " + step.name() + " does not go through: " + e);
                 }
                 return;
             }
-            comLease(saga, "tentativas = 0", () -> jdbc.update(
-                    "update saga_passo set status = 'COMPENSADO', atualizado_em = now() where saga_id = ? and passo = ?",
-                    saga.id(), passo.nome()));
-            tentativa = 1;
+            withLease(saga, "attempts = 0", () -> jdbc.update(
+                    "update saga_step set status = 'COMPENSATED', updated_at = now() where saga_id = ? and step = ?",
+                    saga.id(), step.name()));
+            attempt = 1;
         }
-        encerrar(saga, "COMPENSADA");
+        finish(saga, "COMPENSATED");
     }
 
-    /** A tentativa é contada ao assumir a saga: um passo que derruba a JVM também esgota o limite. */
-    private static void conferirLimite(int tentativa) {
-        if (tentativa > MAX_TENTATIVAS) {
-            throw new IllegalStateException("tentativas anteriores não terminaram (crash?)");
+    /** The attempt is counted when the saga is claimed: a step that takes down the JVM also exhausts the limit. */
+    private static void checkLimit(int attempt) {
+        if (attempt > MAX_ATTEMPTS) {
+            throw new IllegalStateException("previous attempts did not finish (crash?)");
         }
     }
 
-    // ------------------------------------------------------------------ estado
+    // ------------------------------------------------------------------ state
 
-    private Execucao assumirProxima() {
+    private Execution claimNext() {
         UUID token = UUID.randomUUID();
-        // só tipos que esta versão conhece: num deploy gradual, a instância antiga não pega saga nova
-        String tipos = definicoes.keySet().stream().map(t -> "?").collect(Collectors.joining(","));
+        // only types this version knows: in a gradual deploy, the old instance does not pick up a new saga
+        String types = definitions.keySet().stream().map(t -> "?").collect(Collectors.joining(","));
         var args = new ArrayList<Object>(List.of(token, LEASE.toSeconds()));
-        args.addAll(definicoes.keySet());
+        args.addAll(definitions.keySet());
         return jdbc.query("""
-                update saga set lease_token = ?, lease_ate = now() + ? * interval '1 second',
-                       tentativas = tentativas + 1
+                update saga set lease_token = ?, lease_until = now() + ? * interval '1 second',
+                       attempts = attempts + 1
                  where id = (select id from saga
-                              where status in ('EXECUTANDO', 'COMPENSANDO')
-                                and proxima_em <= now()
-                                and (lease_ate is null or lease_ate < now())
-                                and tipo in (%s)
-                              order by proxima_em
+                              where status in ('RUNNING', 'COMPENSATING')
+                                and next_run_at <= now()
+                                and (lease_until is null or lease_until < now())
+                                and type in (%s)
+                              order by next_run_at
                               limit 1
                                 for update skip locked)
-                returning id, tipo, chave_negocio, payload::text as payload, status, tentativas
-                """.formatted(tipos),
-                (rs, n) -> new Execucao(rs.getObject("id", UUID.class), rs.getString("tipo"),
-                        rs.getString("chave_negocio"), rs.getString("payload"),
-                        "COMPENSANDO".equals(rs.getString("status")), rs.getInt("tentativas"), token),
+                returning id, type, business_key, payload::text as payload, status, attempts
+                """.formatted(types),
+                (rs, n) -> new Execution(rs.getObject("id", UUID.class), rs.getString("type"),
+                        rs.getString("business_key"), rs.getString("payload"),
+                        "COMPENSATING".equals(rs.getString("status")), rs.getInt("attempts"), token),
                 args.toArray()).stream().findFirst().orElse(null);
     }
 
-    private void marcarIniciado(Execucao saga, String passo) {
-        comLease(saga, null, () -> jdbc.update("""
-                insert into saga_passo (saga_id, passo, status) values (?, ?, 'INICIADO')
-                on conflict (saga_id, passo) do nothing
-                """, saga.id(), passo));
+    private void markStarted(Execution saga, String step) {
+        withLease(saga, null, () -> jdbc.update("""
+                insert into saga_step (saga_id, step, status) values (?, ?, 'STARTED')
+                on conflict (saga_id, step) do nothing
+                """, saga.id(), step));
     }
 
-    private void marcarConcluido(Execucao saga, String passo, String resultado) {
-        comLease(saga, "tentativas = 0, ultimo_erro = null", () -> jdbc.update("""
-                update saga_passo set status = 'CONCLUIDO', resultado = ?, atualizado_em = now()
-                 where saga_id = ? and passo = ?
-                """, resultado, saga.id(), passo));
+    private void markCompleted(Execution saga, String step, String result) {
+        withLease(saga, "attempts = 0, last_error = null", () -> jdbc.update("""
+                update saga_step set status = 'COMPLETED', result = ?, updated_at = now()
+                 where saga_id = ? and step = ?
+                """, result, saga.id(), step));
     }
 
-    private void renovarLease(Execucao saga) {
-        comLease(saga, null, () -> { });
+    private void renewLease(Execution saga) {
+        withLease(saga, null, () -> { });
     }
 
-    /** Grava o avanço e renova a lease na mesma transação, só se esta instância ainda é a dona. */
-    private void comLease(Execucao saga, String extra, Runnable gravacao) {
+    /** Writes the progress and renews the lease in the same transaction, only if this instance still owns it. */
+    private void withLease(Execution saga, String extra, Runnable write) {
         tx.executeWithoutResult(s -> {
-            int linhas = jdbc.update("update saga set lease_ate = now() + ? * interval '1 second', atualizado_em = now()"
+            int rows = jdbc.update("update saga set lease_until = now() + ? * interval '1 second', updated_at = now()"
                     + (extra == null ? "" : ", " + extra) + " where id = ? and lease_token = ?",
                     LEASE.toSeconds(), saga.id(), saga.token());
-            if (linhas == 0) {
-                throw new LeasePerdida();
+            if (rows == 0) {
+                throw new LeaseLost();
             }
-            gravacao.run();
+            write.run();
         });
     }
 
-    private void iniciarCompensacao(Execucao saga, String motivo) {
-        log.warn("saga {} ({} {}) vai compensar: {}", saga.id(), saga.tipo(), saga.chaveNegocio(), motivo);
-        soltar(saga, "status = 'COMPENSANDO', tentativas = 0, proxima_em = now(), ultimo_erro = ?", cortar(motivo));
+    private void startCompensation(Execution saga, String reason) {
+        log.warn("saga {} ({} {}) will compensate: {}", saga.id(), saga.type(), saga.businessKey(), reason);
+        release(saga, "status = 'COMPENSATING', attempts = 0, next_run_at = now(), last_error = ?", truncate(reason));
     }
 
-    private void reagendar(Execucao saga, int tentativa, String erro) {
-        long teto = Math.min(BACKOFF_MAXIMO.toMillis(), BACKOFF_INICIAL.toMillis() << Math.min(tentativa - 1, 20));
-        long espera = teto / 2 + ThreadLocalRandom.current().nextLong(teto / 2 + 1);  // jitter
-        log.info("saga {} tentativa {} falhou, repete em {} ms: {}", saga.id(), tentativa, espera, erro);
-        soltar(saga, "tentativas = ?, proxima_em = now() + ? * interval '1 millisecond', ultimo_erro = ?",
-                tentativa, espera, cortar(erro));
+    private void reschedule(Execution saga, int attempt, String error) {
+        long ceiling = Math.min(MAX_BACKOFF.toMillis(), INITIAL_BACKOFF.toMillis() << Math.min(attempt - 1, 20));
+        long delay = ceiling / 2 + ThreadLocalRandom.current().nextLong(ceiling / 2 + 1);  // jitter
+        log.info("saga {} attempt {} failed, retrying in {} ms: {}", saga.id(), attempt, delay, error);
+        release(saga, "attempts = ?, next_run_at = now() + ? * interval '1 millisecond', last_error = ?",
+                attempt, delay, truncate(error));
     }
 
-    private void pedirIntervencao(Execucao saga, String statusAnterior, String motivo) {
-        log.error("saga {} ({} {}) precisa de INTERVENCAO: {}", saga.id(), saga.tipo(), saga.chaveNegocio(), motivo);
-        soltar(saga, "status = 'INTERVENCAO', status_anterior = ?, ultimo_erro = ?", statusAnterior, cortar(motivo));
+    private void requestIntervention(Execution saga, String previousStatus, String reason) {
+        log.error("saga {} ({} {}) needs INTERVENTION: {}", saga.id(), saga.type(), saga.businessKey(), reason);
+        release(saga, "status = 'INTERVENTION', previous_status = ?, last_error = ?", previousStatus, truncate(reason));
     }
 
-    private void encerrar(Execucao saga, String status) {
-        soltar(saga, "status = ?", status);
+    private void finish(Execution saga, String status) {
+        release(saga, "status = ?", status);
     }
 
-    private void soltar(Execucao saga, String set, Object... valores) {
-        var args = new ArrayList<Object>(List.of(valores));
+    private void release(Execution saga, String set, Object... values) {
+        var args = new ArrayList<Object>(List.of(values));
         args.add(saga.id());
         args.add(saga.token());
-        int linhas = jdbc.update("update saga set " + set + ", lease_token = null, lease_ate = null, atualizado_em = now()"
+        int rows = jdbc.update("update saga set " + set + ", lease_token = null, lease_until = null, updated_at = now()"
                 + " where id = ? and lease_token = ?", args.toArray());
-        if (linhas == 0) {
-            throw new LeasePerdida();
+        if (rows == 0) {
+            throw new LeaseLost();
         }
     }
 
-    private String motivoParaDesistir(UUID sagaId) {
+    private String reasonToGiveUp(UUID sagaId) {
         return jdbc.queryForObject("""
-                select case when cancelar then 'cancelamento solicitado'
-                            when prazo_em < now() then 'prazo da saga vencido' end
+                select case when cancel_requested then 'cancellation requested'
+                            when deadline_at < now() then 'saga deadline expired' end
                   from saga where id = ?
                 """, String.class, sagaId);
     }
 
-    private Map<String, PassoSalvo> passosSalvos(UUID sagaId) {
-        var passos = new HashMap<String, PassoSalvo>();
-        jdbc.query("select passo, status, resultado from saga_passo where saga_id = ?", rs -> {
-            passos.put(rs.getString("passo"), new PassoSalvo(rs.getString("status"), rs.getString("resultado")));
+    private Map<String, SavedStep> loadSteps(UUID sagaId) {
+        var steps = new HashMap<String, SavedStep>();
+        jdbc.query("select step, status, result from saga_step where saga_id = ?", rs -> {
+            steps.put(rs.getString("step"), new SavedStep(rs.getString("status"), rs.getString("result")));
         }, sagaId);
-        return passos;
+        return steps;
     }
 
-    private static Contexto contexto(Execucao saga, String passo, Map<String, PassoSalvo> salvos) {
-        var resultados = new HashMap<String, String>();
-        salvos.forEach((nome, p) -> resultados.put(nome, p.resultado()));
-        return new Contexto(saga.id(), saga.chaveNegocio(), saga.payload(), passo, resultados);
+    private static Context context(Execution saga, String step, Map<String, SavedStep> savedSteps) {
+        var results = new HashMap<String, String>();
+        savedSteps.forEach((name, p) -> results.put(name, p.result()));
+        return new Context(saga.id(), saga.businessKey(), saga.payload(), step, results);
     }
 
-    private SagaDefinition definicao(String tipo) {
-        SagaDefinition def = definicoes.get(tipo);
+    private SagaDefinition definition(String type) {
+        SagaDefinition def = definitions.get(type);
         if (def == null) {
-            throw new IllegalArgumentException("saga sem definição: " + tipo);
+            throw new IllegalArgumentException("saga without a definition: " + type);
         }
         return def;
     }
 
-    private static String cortar(String s) {
+    private static String truncate(String s) {
         return s.length() <= 1000 ? s : s.substring(0, 1000);
     }
 
-    private record Execucao(UUID id, String tipo, String chaveNegocio, String payload, boolean compensando,
-                            int tentativa, UUID token) {}
+    private record Execution(UUID id, String type, String businessKey, String payload, boolean compensating,
+                            int attempt, UUID token) {}
 
-    private record PassoSalvo(String status, String resultado) {
-        boolean concluido() {
-            return "CONCLUIDO".equals(status);
+    private record SavedStep(String status, String result) {
+        boolean completed() {
+            return "COMPLETED".equals(status);
         }
     }
 
-    private static class LeasePerdida extends RuntimeException {}
+    private static class LeaseLost extends RuntimeException {}
 }

@@ -1,0 +1,25 @@
+spring:
+  application:
+    name: accounts-service
+  datasource:
+    url: jdbc:postgresql://localhost:5432/accounts
+    username: accounts
+    password: accounts
+  jpa:
+    hibernate:
+      ddl-auto: update
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: accounts-service
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: com.example.accounts
+        spring.json.value.default.type: com.example.accounts.ledgerentry.LedgerEntryEvent
+        max.poll.records: 200
+        max.poll.interval.ms: 60000
+    listener:
+      ack-mode: manual

@@ -1,125 +1,125 @@
-# Atributos (labels) em todos os sinais
+# Attributes (labels) across all signals
 
-Leia sempre que for decidir que atributos colocar em métricas, spans ou logs, ou criar o catálogo `observability/attributes.yaml`. As tabelas por protocolo (HTTP, gRPC, banco, fila, LLM) estão em `coverage.md`.
+Read whenever you decide which attributes to put on metrics, spans or logs, or create the `observability/attributes.yaml` catalog. The per-protocol tables (HTTP, gRPC, database, queue, LLM) are in `coverage.md`.
 
-## Sumário
-1. Resource attributes vs atributos do sinal
-2. Cardinalidade por sinal
-3. Conjunto por tipo de ponto (ver `coverage.md`)
-4. Normalização
-5. Atributos próprios
-6. Consistência entre serviços: o catálogo
+## Contents
+1. Resource attributes vs signal attributes
+2. Cardinality per signal
+3. Set per type of point (see `coverage.md`)
+4. Normalization
+5. Custom attributes
+6. Consistency across services: the catalog
 7. Baggage
 8. Anti-patterns
 
-## 1. Resource attributes vs atributos do sinal
+## 1. Resource attributes vs signal attributes
 
-**Resource attributes** identificam **quem emite** e são iguais em todos os sinais do processo. Configure uma vez, de preferência por variável de ambiente (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`) e por detectores (`resourcedetection`/`k8sattributes` no Collector).
+**Resource attributes** identify **who emits** and are the same on every signal of the process. Configure them once, preferably through environment variables (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`) and detectors (`resourcedetection`/`k8sattributes` in the Collector).
 
-| Atributo | Exemplo | Obrigatório? |
+| Attribute | Example | Required? |
 |---|---|---|
-| `service.name` | `checkout` | **sim** — sem ele, tudo vira `unknown_service` |
-| `service.version` | `1.42.0` ou SHA do commit | sim — permite comparar deploys |
-| `deployment.environment.name` | `production`, `staging` | sim — nunca misture ambientes |
-| `service.namespace` | `payments` | recomendado (time/domínio) |
-| `service.instance.id` | ID do pod/processo | gerado automaticamente; cuidado com churn (`cost-and-cardinality.md`) |
+| `service.name` | `checkout` | **yes** — without it, everything becomes `unknown_service` |
+| `service.version` | `1.42.0` or commit SHA | yes — lets you compare deploys |
+| `deployment.environment.name` | `production`, `staging` | yes — never mix environments |
+| `service.namespace` | `payments` | recommended (team/domain) |
+| `service.instance.id` | pod/process ID | generated automatically; beware of churn (`cost-and-cardinality.md`) |
 | `cloud.region`, `cloud.provider` | `sa-east-1` | via detector |
 | `k8s.namespace.name`, `k8s.pod.name`, `k8s.deployment.name` | — | via `k8sattributes` |
 
-### Quando você não controla a infra
+### When you do not control the infra
 
-Env vars e Collector são só formas de **entregar** os valores; quem monta o resource é o SDK, dentro do processo. Se o time de infra não define `OTEL_RESOURCE_ATTRIBUTES` nem roda `resourcedetection`/`k8sattributes`, não troque resource por label: suba um nível na lista abaixo até algum funcionar.
+Env vars and the Collector are just ways to **deliver** the values; the one that builds the resource is the SDK, inside the process. If the infra team does not set `OTEL_RESOURCE_ATTRIBUTES` or run `resourcedetection`/`k8sattributes`, do not swap resource for label: go down the list below until one works.
 
-1. **No código, na inicialização do SDK** (resolve quase sempre). Monte o resource explicitamente e faça merge com os detectores — a sintaxe de cada SDK está no guia da linguagem em `languages/`.
-   - `service.version`: gravado no build (git SHA via `ldflags`/build arg, `package.json`, `pom.xml`). Não depende de infra.
-   - `deployment.environment.name`: mapeie a variável que o app já lê (`APP_ENV`, `NODE_ENV`, `SPRING_PROFILES_ACTIVE`, `RAILS_ENV`, `ASPNETCORE_ENVIRONMENT`). Sem valor, use `unknown` — nunca deixe ausente nem chute `production`.
-   - `cloud.region`/`cloud.provider`: os resource detectors de nuvem (AWS EC2/ECS/EKS/Lambda, GCP, Azure) rodam **dentro do processo** e consultam o metadata endpoint; não precisam de Collector.
-   - Se o valor puder vir de env var no futuro, leia a env var primeiro e use o valor do código só como padrão, para a infra poder sobrescrever sem deploy.
-2. **O resource chega, mas o backend não mostra como label** (ex.: Prometheus sem `promote_resource_attributes`): os valores estão em `target_info`. Traga-os na query com join — receita em `backends/prometheus-grafana.md` (seção 3). Funciona sem mexer em infra; o custo é query mais verbosa.
-3. **Último recurso: label constante em todas as métricas** — opção do exporter Prometheus que converte resource em labels constantes (Go: `WithResourceAsConstantLabels`; Collector: `resource_to_telemetry_conversion`) ou `const_labels` do client. Não aumenta cardinalidade (um valor por processo), mas duplica dado. Regras:
-   - Use os **nomes semânticos** traduzidos (`deployment_environment_name`, `service_version`, `cloud_region`), nunca `env`, `region`, `version` inventados — assim, quando a infra passar a promover os atributos, queries e dashboards continuam iguais.
-   - Registre como dívida (no catálogo `observability/attributes.yaml` ou num TODO com dono), não como padrão.
+1. **In code, at SDK initialization** (solves it almost always). Build the resource explicitly and merge it with the detectors — each SDK's syntax is in the language guide in `languages/`.
+   - `service.version`: baked in at build time (git SHA via `ldflags`/build arg, `package.json`, `pom.xml`). Does not depend on infra.
+   - `deployment.environment.name`: map the variable the app already reads (`APP_ENV`, `NODE_ENV`, `SPRING_PROFILES_ACTIVE`, `RAILS_ENV`, `ASPNETCORE_ENVIRONMENT`). Without a value, use `unknown` — never leave it absent or guess `production`.
+   - `cloud.region`/`cloud.provider`: the cloud resource detectors (AWS EC2/ECS/EKS/Lambda, GCP, Azure) run **inside the process** and query the metadata endpoint; they do not need a Collector.
+   - If the value may come from an env var in the future, read the env var first and use the value from code only as the default, so infra can override it without a deploy.
+2. **The resource arrives, but the backend does not show it as a label** (e.g. Prometheus without `promote_resource_attributes`): the values are in `target_info`. Bring them into the query with a join — recipe in `backends/prometheus-grafana.md` (section 3). Works without touching infra; the cost is a more verbose query.
+3. **Last resort: constant label on every metric** — the Prometheus exporter option that converts the resource into constant labels (Go: `WithResourceAsConstantLabels`; Collector: `resource_to_telemetry_conversion`) or the client's `const_labels`. It does not increase cardinality (one value per process), but it duplicates data. Rules:
+   - Use the translated **semantic names** (`deployment_environment_name`, `service_version`, `cloud_region`), never made-up `env`, `region`, `version` — that way, when infra starts promoting the attributes, queries and dashboards stay the same.
+   - Record it as debt (in the `observability/attributes.yaml` catalog or in a TODO with an owner), not as a standard.
 
-Nunca resolva isso com namespace no nome da métrica (`checkout_prod_requests`) nem com um label por métrica escolhido à mão — vira inconsistência entre serviços.
+Never solve this with a namespace in the metric name (`checkout_prod_requests`) or with one hand-picked label per metric — it becomes inconsistency across services.
 
-**Atributos do sinal** descrevem **o evento**: a rota, o status, o erro, o cliente. Variam por requisição.
+**Signal attributes** describe **the event**: the route, the status, the error, the customer. They vary per request.
 
-## 2. Cardinalidade por sinal
+## 2. Cardinality per signal
 
-Cada combinação distinta de atributos de métrica é uma série armazenada para sempre (enquanto ativa). Em spans e logs, um atributo a mais é só alguns bytes num evento. Por isso a regra muda por sinal:
+Each distinct combination of metric attributes is a series stored forever (while active). On spans and logs, one more attribute is just a few bytes in an event. That is why the rule changes per signal:
 
-| Atributo | Métrica | Span | Log | Motivo |
+| Attribute | Metric | Span | Log | Reason |
 |---|:-:|:-:|:-:|---|
-| `http.request.method` | ✅ | ✅ | ✅ | ~9 valores |
-| `http.route` (template) | ✅ | ✅ | ✅ | limitado ao número de rotas |
-| `http.response.status_code` | ✅ | ✅ | ✅ | dezenas de valores |
-| `error.type` (lista fechada) | ✅ | ✅ | ✅ | limitado por design (`errors.md`) |
-| `server.address` (dependência) | ✅ | ✅ | ✅ | número de dependências |
-| `url.path`, `url.full` | ❌ | ✅ | ✅ | ilimitado |
-| `user.id`, `tenant.id`, `order.id` | ❌ | ✅ | ✅ | ilimitado — desejável em span/log |
-| `session.id`, `request.id` | ❌ | ✅ | ✅ | ilimitado |
-| `client.address` (IP) | ❌ | ✅ | ✅ | ilimitado; pode ser dado pessoal |
-| `user_agent.original` | ❌ | ✅ | ✅ | ilimitado |
-| `db.query.text` (parametrizada) | ❌ | ✅ | ❌ | grande; só no span |
-| `exception.stacktrace` | ❌ | ✅ (evento) | ✅ | grande |
-| `feature_flag.key` + variante | ⚠️ só se poucos flags | ✅ | ✅ | — |
-| `tenant.tier` (`free`, `pro`, `enterprise`) | ✅ | ✅ | ✅ | limitado: forma de recortar sem cardinalidade |
+| `http.request.method` | ✅ | ✅ | ✅ | ~9 values |
+| `http.route` (template) | ✅ | ✅ | ✅ | limited to the number of routes |
+| `http.response.status_code` | ✅ | ✅ | ✅ | dozens of values |
+| `error.type` (closed list) | ✅ | ✅ | ✅ | limited by design (`errors.md`) |
+| `server.address` (dependency) | ✅ | ✅ | ✅ | number of dependencies |
+| `url.path`, `url.full` | ❌ | ✅ | ✅ | unlimited |
+| `user.id`, `tenant.id`, `order.id` | ❌ | ✅ | ✅ | unlimited — desirable on span/log |
+| `session.id`, `request.id` | ❌ | ✅ | ✅ | unlimited |
+| `client.address` (IP) | ❌ | ✅ | ✅ | unlimited; may be personal data |
+| `user_agent.original` | ❌ | ✅ | ✅ | unlimited |
+| `db.query.text` (parameterized) | ❌ | ✅ | ❌ | large; span only |
+| `exception.stacktrace` | ❌ | ✅ (event) | ✅ | large |
+| `feature_flag.key` + variant | ⚠️ only if few flags | ✅ | ✅ | — |
+| `tenant.tier` (`free`, `pro`, `enterprise`) | ✅ | ✅ | ✅ | limited: a way to slice without cardinality |
 
-Truque útil: quando precisar recortar uma métrica por algo de alta cardinalidade, use uma **versão limitada** (`tenant.tier` em vez de `tenant.id`, `http.response.status_code` em vez de mensagem de erro).
+Useful trick: when you need to slice a metric by something of high cardinality, use a **limited version** (`tenant.tier` instead of `tenant.id`, `http.response.status_code` instead of an error message).
 
-## 3. Conjunto por tipo de ponto
+## 3. Set per type of point
 
-Os atributos obrigatórios para cada ponto de entrada/saída (HTTP servidor e cliente, gRPC, banco, mensageria, LLM), separados por sinal, estão nas tabelas de `coverage.md` (seção 4). Não repita aqui; use aquelas tabelas como fonte.
+The required attributes for each entry/exit point (HTTP server and client, gRPC, database, messaging, LLM), split by signal, are in the `coverage.md` tables (section 4). Do not repeat them here; use those tables as the source.
 
-## 4. Normalização
+## 4. Normalization
 
-- **Rota como template:** `/users/{id}`, nunca `/users/42`. Use o template do framework de roteamento. Sem rota casada (404 de scanner), deixe `http.route` **vazio** — nunca use o path como fallback.
-- **`error.type` com valores fechados:** status code como string, classe da exceção, `timeout`, `_OTHER` (`errors.md`).
-- **Status code cru:** `404`, não `4xx`. Agrupar por classe é trabalho da consulta; o inverso é impossível.
-- **Método HTTP:** os padrões em maiúsculas; qualquer outro vira `_OTHER`.
-- **Hosts e filas:** `server.address` com o host lógico (`api.stripe.com`), não IP nem URL com path. Nomes de fila/tópico com parte dinâmica (`orders-{tenant}`) precisam do template, não do nome concreto.
-- **Valores booleanos e enums:** minúsculas e consistentes (`hit`/`miss`, não `HIT`/`Miss`/`true`).
+- **Route as a template:** `/users/{id}`, never `/users/42`. Use the routing framework's template. With no matched route (404 from a scanner), leave `http.route` **empty** — never use the path as a fallback.
+- **`error.type` with closed values:** status code as a string, exception class, `timeout`, `_OTHER` (`errors.md`).
+- **Raw status code:** `404`, not `4xx`. Grouping by class is the query's job; the reverse is impossible.
+- **HTTP method:** the standard ones in uppercase; anything else becomes `_OTHER`.
+- **Hosts and queues:** `server.address` with the logical host (`api.stripe.com`), not an IP or a URL with a path. Queue/topic names with a dynamic part (`orders-{tenant}`) need the template, not the concrete name.
+- **Boolean and enum values:** lowercase and consistent (`hit`/`miss`, not `HIT`/`Miss`/`true`).
 
-## 5. Atributos próprios
+## 5. Custom attributes
 
-1. Antes de criar, procure na semconv (`http.*`, `url.*`, `db.*`, `messaging.*`, `rpc.*`, `gen_ai.*`, `user.*`, `feature_flag.*`, `error.*`, `exception.*`). Não reinvente `http.status` se existe `http.response.status_code`.
-2. Use namespace do domínio: `checkout.payment.method`, `checkout.cart.items_count`. Nunca o nome do serviço como prefixo.
-3. Minúsculas, ponto como separador de namespace, `snake_case` dentro do componente.
-4. Documente no catálogo (seção 6): significado, valores permitidos, onde pode ir.
+1. Before creating one, look in semconv (`http.*`, `url.*`, `db.*`, `messaging.*`, `rpc.*`, `gen_ai.*`, `user.*`, `feature_flag.*`, `error.*`, `exception.*`). Do not reinvent `http.status` if `http.response.status_code` exists.
+2. Use a domain namespace: `checkout.payment.method`, `checkout.cart.items_count`. Never the service name as a prefix.
+3. Lowercase, dot as the namespace separator, `snake_case` inside the component.
+4. Document it in the catalog (section 6): meaning, allowed values, where it can go.
 
-## 6. Consistência entre serviços: o catálogo
+## 6. Consistency across services: the catalog
 
-O mesmo conceito precisa ter o mesmo nome e os mesmos valores em todos os serviços; senão dashboards e queries quebram nas fronteiras. Mantenha `observability/attributes.yaml` no projeto (template em `templates/attributes.yaml`):
+The same concept needs the same name and the same values in every service; otherwise dashboards and queries break at the boundaries. Keep `observability/attributes.yaml` in the project (template in `templates/attributes.yaml`):
 
 ```yaml
 attributes:
   checkout.payment.method:
-    description: Meio de pagamento escolhido
+    description: Payment method chosen
     type: string
     values: [card, pix, boleto, wallet]
     allowed_in: [metric, span, log]
   tenant.id:
-    description: Identificador do cliente
+    description: Customer identifier
     type: string
-    allowed_in: [span, log]        # nunca em métrica
+    allowed_in: [span, log]        # never on a metric
     pii: false
 ```
 
-O `scripts/lint_metrics.py` lê esse arquivo e acusa atributo de métrica fora do catálogo, valor fora da lista e atributo proibido em métrica.
+`scripts/lint_metrics.py` reads this file and flags a metric attribute outside the catalog, a value outside the list and an attribute forbidden on metrics.
 
 ## 7. Baggage
 
-Baggage propaga pares chave-valor junto com o contexto do trace para **todos** os serviços seguintes, inclusive terceiros se você propagar para eles.
+Baggage propagates key-value pairs along with the trace context to **all** downstream services, including third parties if you propagate to them.
 
-Use para: contexto de negócio que serviços abaixo precisam como atributo (`tenant.tier`, `synthetic=true` para tráfego de teste).
+Use it for: business context that downstream services need as an attribute (`tenant.tier`, `synthetic=true` for test traffic).
 
-Não use para:
-- dados sensíveis (vai em header, para todo mundo, e aparece em logs de proxy);
-- valores grandes (cada requisição carrega o header);
-- substituir parâmetros de API.
+Do not use it for:
+- sensitive data (it goes in a header, to everyone, and shows up in proxy logs);
+- large values (every request carries the header);
+- replacing API parameters.
 
-Baggage **não** vira atributo sozinho: copie explicitamente para o span/log onde precisar (há processors de span que fazem isso).
+Baggage does **not** become an attribute by itself: copy it explicitly to the span/log where you need it (there are span processors that do this).
 
 ## 8. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `ATR-01` (path cru em `http.route`), `ATR-02` (`error.type` aberto), `ATR-03` (nomes inconsistentes entre serviços), `ATR-04` (atributo próprio que duplica a semconv), `MET-01` (alta cardinalidade em métrica).
+Details in `anti-patterns.md`: `ATR-01` (raw path in `http.route`), `ATR-02` (open `error.type`), `ATR-03` (inconsistent names across services), `ATR-04` (custom attribute that duplicates semconv), `MET-01` (high cardinality in a metric).

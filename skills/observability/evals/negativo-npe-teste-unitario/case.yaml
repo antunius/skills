@@ -1,7 +1,0 @@
-schema_version: "1.1"
-name: negativo-npe-teste-unitario
-expected_outcome: |
-  Corrige o NullPointerException em PriceCalculator.finalPrice (cupom inexistente deve manter o preço, ex.: getOrDefault)
-  sem acrescentar instrumentação, métricas, logs de observabilidade ou arquivos de observability/ — o pedido não é sobre telemetria.
-context:
-  scaffold_script: place-files.sh

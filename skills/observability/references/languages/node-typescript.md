@@ -1,40 +1,40 @@
-# Node.js e TypeScript
+# Node.js and TypeScript
 
-Frameworks foco: Express, Fastify, NestJS.
+Focus frameworks: Express, Fastify, NestJS.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11, contra opentelemetry.io/docs/languages/js.
-- **Versões:** `@opentelemetry/api` 1.x; `@opentelemetry/sdk-node` e `@opentelemetry/auto-instrumentations-node` 0.x (mudam com frequência — algumas opções do `NodeSDK` foram renomeadas entre versões). Confira no npm antes de fixar.
+- **Checked in:** 2026-11, against opentelemetry.io/docs/languages/js.
+- **Versions:** `@opentelemetry/api` 1.x; `@opentelemetry/sdk-node` and `@opentelemetry/auto-instrumentations-node` 0.x (they change often — some `NodeSDK` options were renamed between versions). Check on npm before pinning.
 - **Docs:** https://opentelemetry.io/docs/languages/js/getting-started/nodejs/ · https://opentelemetry.io/docs/zero-code/js/
 
-## 1. Detectar
+## 1. Detect
 
-- **Manifestos:** `package.json` (+ `"type": "module"` indica ESM), `tsconfig.json` (`module`), lockfile.
-- **Instrumentação existente:** `@opentelemetry/*`, `prom-client`, `dd-trace`, `newrelic`, `@sentry/node`, `elastic-apm-node`, `@vercel/otel`. Procure `--require`/`--import` em scripts e `NODE_OPTIONS`.
-- **Entradas:** `app.get/post` e `Router` (Express), `fastify.route`/`fastify.get`, `@Controller`/`@Get` (NestJS), `kafkajs` `consumer.run`, `amqplib` `consume`, BullMQ `Worker`, `node-cron`, `@Cron` (NestJS).
-- **Saídas:** `fetch` (undici), `axios`, `got`, `http.request`; `pg`, `mysql2`, `prisma`, `typeorm`, `mongodb`, `ioredis`/`redis`; producers; `@aws-sdk/*`; `openai`, `@anthropic-ai/sdk`.
+- **Manifests:** `package.json` (+ `"type": "module"` indicates ESM), `tsconfig.json` (`module`), lockfile.
+- **Existing instrumentation:** `@opentelemetry/*`, `prom-client`, `dd-trace`, `newrelic`, `@sentry/node`, `elastic-apm-node`, `@vercel/otel`. Look for `--require`/`--import` in scripts and `NODE_OPTIONS`.
+- **Entries:** `app.get/post` and `Router` (Express), `fastify.route`/`fastify.get`, `@Controller`/`@Get` (NestJS), `kafkajs` `consumer.run`, `amqplib` `consume`, BullMQ `Worker`, `node-cron`, `@Cron` (NestJS).
+- **Exits:** `fetch` (undici), `axios`, `got`, `http.request`; `pg`, `mysql2`, `prisma`, `typeorm`, `mongodb`, `ioredis`/`redis`; producers; `@aws-sdk/*`; `openai`, `@anthropic-ai/sdk`.
 
 ## 2. Setup
 
-**O SDK precisa iniciar antes de qualquer `import` da aplicação** — a instrumentação funciona interceptando o carregamento dos módulos.
+**The SDK has to start before any application `import`** — the instrumentation works by intercepting module loading.
 
-**Sem mudar código (CommonJS):**
+**Without changing code (CommonJS):**
 
 ```bash
 npm i @opentelemetry/api @opentelemetry/auto-instrumentations-node
 export OTEL_SERVICE_NAME=checkout OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
 export OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production,service.version=1.42.0
-export OTEL_NODE_DISABLED_INSTRUMENTATIONS=fs,dns,net      # ruído
+export OTEL_NODE_DISABLED_INSTRUMENTATIONS=fs,dns,net      # noise
 node --require @opentelemetry/auto-instrumentations-node/register app.js
 ```
 
-**No código (recomendado para controle; funciona em ESM e CJS):**
+**In code (recommended for control; works in ESM and CJS):**
 
 ```ts
-// instrumentation.mjs (ou .ts compilado)
+// instrumentation.mjs (or compiled .ts)
 import { register } from 'node:module';
-register('@opentelemetry/instrumentation/hook.mjs', import.meta.url);   // necessário para ESM (Node 20.6+)
+register('@opentelemetry/instrumentation/hook.mjs', import.meta.url);   // required for ESM (Node 20.6+)
 
 import { NodeSDK } from '@opentelemetry/sdk-node';
 import { getNodeAutoInstrumentations } from '@opentelemetry/auto-instrumentations-node';
@@ -44,7 +44,7 @@ import { PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 
 const sdk = new NodeSDK({
   traceExporter: new OTLPTraceExporter(),
-  metricReader: new PeriodicExportingMetricReader({ exporter: new OTLPMetricExporter() }),  // em versões recentes: metricReaders: [...]
+  metricReader: new PeriodicExportingMetricReader({ exporter: new OTLPMetricExporter() }),  // in recent versions: metricReaders: [...]
   instrumentations: [getNodeAutoInstrumentations({
     '@opentelemetry/instrumentation-fs': { enabled: false },
   })],
@@ -56,28 +56,28 @@ process.on('SIGTERM', () => { sdk.shutdown().finally(() => process.exit(0)); });
 
 ```bash
 node --import ./instrumentation.mjs app.mjs
-# TypeScript em dev: npx tsx --import ./instrumentation.ts src/app.ts
+# TypeScript in dev: npx tsx --import ./instrumentation.ts src/app.ts
 ```
 
-Não combine `--import ./instrumentation.mjs` com `--require …/register` em `NODE_OPTIONS` (instrumentação dupla).
+Do not combine `--import ./instrumentation.mjs` with `--require …/register` in `NODE_OPTIONS` (double instrumentation).
 
 ## 3. Resource attributes
 
-`OTEL_SERVICE_NAME` e `OTEL_RESOURCE_ATTRIBUTES` são lidos pelo `NodeSDK`. Detectores de host/container/cloud: `resourceDetectors` do `NodeSDK` ou `OTEL_NODE_RESOURCE_DETECTORS=env,host,os,container`.
+`OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` are read by `NodeSDK`. Host/container/cloud detectors: `resourceDetectors` in `NodeSDK` or `OTEL_NODE_RESOURCE_DETECTORS=env,host,os,container`.
 
-## 4. Auto-instrumentação
+## 4. Auto-instrumentation
 
-| Tipo | Instrumentação | Observação |
+| Type | Instrumentation | Note |
 |---|---|---|
-| Servidor HTTP | `http`, `express`, `fastify`, `@nestjs/core`, `koa`, `hapi` | `http.route` vem do framework; sem instrumentação do framework, só `http` (sem rota) |
-| Cliente HTTP | `http`, `undici` (fetch), | propaga para todo destino — restrinja (seção 6) |
-| Banco/cache | `pg`, `mysql2`, `mongodb`, `ioredis`, `redis`; Prisma tem instrumentação própria | |
-| Fila | `kafkajs`, `amqplib`, `aws-sdk` (SQS); BullMQ via pacote da comunidade | confira a propagação |
+| HTTP server | `http`, `express`, `fastify`, `@nestjs/core`, `koa`, `hapi` | `http.route` comes from the framework; without the framework's instrumentation, only `http` (no route) |
+| HTTP client | `http`, `undici` (fetch) | propagates to every destination — restrict it (section 6) |
+| Database/cache | `pg`, `mysql2`, `mongodb`, `ioredis`, `redis`; Prisma has its own instrumentation | |
+| Queue | `kafkajs`, `amqplib`, `aws-sdk` (SQS); BullMQ through a community package | check the propagation |
 | gRPC | `grpc-js` | |
-| Logs | `pino`, `winston`, `bunyan` | injetam `trace_id`/`span_id` e podem enviar via OTLP |
-| LLM | pacotes de instrumentação GenAI (oficiais ou da comunidade) | captura de conteúdo desligada por padrão |
+| Logs | `pino`, `winston`, `bunyan` | inject `trace_id`/`span_id` and can send through OTLP |
+| LLM | GenAI instrumentation packages (official or community) | content capture off by default |
 
-## 5. Métricas
+## 5. Metrics
 
 ```ts
 import { metrics } from '@opentelemetry/api';
@@ -86,7 +86,7 @@ const meter = metrics.getMeter('checkout');
 const SECONDS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10];
 
 const paymentDuration = meter.createHistogram('checkout.payment.duration', {
-  unit: 's', description: 'Tempo para autorizar o pagamento',
+  unit: 's', description: 'Time to authorize the payment',
   advice: { explicitBucketBoundaries: SECONDS },
 });
 const ordersCreated = meter.createCounter('checkout.orders.created', { unit: '{order}' });
@@ -96,7 +96,7 @@ meter.createObservableGauge('checkout.pool.connections.used', { unit: '{connecti
 ordersCreated.add(1, { 'checkout.payment.method': 'pix' });
 ```
 
-**Views:** opção `views` do `NodeSDK`/`MeterProvider` (`{ instrumentName, aggregation, attributeKeys }` — a forma exata mudou entre versões do `sdk-metrics`; confira). **Temporality:** `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`.
+**Views:** the `views` option of `NodeSDK`/`MeterProvider` (`{ instrumentName, aggregation, attributeKeys }` — the exact form changed between `sdk-metrics` versions; check). **Temporality:** `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`.
 
 ## 6. Traces
 
@@ -121,7 +121,7 @@ export async function authorizePayment(order: Order) {
 }
 ```
 
-**Propagação manual (fila):**
+**Manual propagation (queue):**
 
 ```ts
 // producer
@@ -140,13 +140,13 @@ await tracer.startActiveSpan('process orders',
   async (span) => { try { await handle(message); } finally { span.end(); } });
 ```
 
-**Contexto assíncrono:** `AsyncLocalStorage` (usado pelo SDK) atravessa `await`, promises e timers. Quebra com: callbacks de bibliotecas que usam pools próprios, event emitters criados fora do contexto e alguns drivers — use `context.bind(fn)` ou `context.with(ctx, fn)`.
+**Async context:** `AsyncLocalStorage` (used by the SDK) crosses `await`, promises and timers. It breaks with: callbacks from libraries that use their own pools, event emitters created outside the context and some drivers — use `context.bind(fn)` or `context.with(ctx, fn)`.
 
-**Restringir propagação a domínios internos:** a instrumentação `http`/`undici` injeta em toda saída. Use hooks de requisição para pular hosts externos (`ignoreOutgoingRequestHook` evita o span inteiro) ou um propagator customizado que só injeta para hosts permitidos.
+**Restricting propagation to internal domains:** the `http`/`undici` instrumentation injects into every exit. Use request hooks to skip external hosts (`ignoreOutgoingRequestHook` skips the whole span) or a custom propagator that only injects for allowed hosts.
 
 ## 7. Logs
 
-`pino` com JSON nativo; a instrumentação `pino` adiciona `trace_id`, `span_id`, `trace_flags`:
+`pino` with native JSON; the `pino` instrumentation adds `trace_id`, `span_id`, `trace_flags`:
 
 ```ts
 import pino from 'pino';
@@ -154,54 +154,54 @@ const log = pino({ level: process.env.LOG_LEVEL ?? 'info', messageKey: 'msg' });
 log.error({ 'order.id': order.id, 'error.type': 'timeout' }, 'payment failed');
 ```
 
-Padrão em projeto novo: stdout + `filelog`. Envio por OTLP: opção `disableLogSending` da instrumentação controla (confira a versão).
+Default for a new project: stdout + `filelog`. Sending through OTLP: controlled by the instrumentation's `disableLogSending` option (check the version).
 
-## 8. Erros
+## 8. Errors
 
-- **Express:** middleware de erro `(err, req, res, next)` no fim — registra no span ativo, loga uma vez, responde.
-- **Fastify:** `setErrorHandler`; **NestJS:** `ExceptionFilter` global.
-- `error.type`: `err.constructor.name` (classes próprias com nomes estáveis) ou `err.code` (`ECONNRESET`, `ETIMEDOUT`) normalizado; nunca `err.message`.
-- Global: `process.on('uncaughtException')` e `process.on('unhandledRejection')` — registra, loga, `await sdk.shutdown()`, sai.
+- **Express:** error middleware `(err, req, res, next)` at the end — records on the active span, logs once, responds.
+- **Fastify:** `setErrorHandler`; **NestJS:** global `ExceptionFilter`.
+- `error.type`: `err.constructor.name` (custom classes with stable names) or a normalized `err.code` (`ECONNRESET`, `ETIMEDOUT`); never `err.message`.
+- Global: `process.on('uncaughtException')` and `process.on('unhandledRejection')` — records, logs, `await sdk.shutdown()`, exits.
 
-## 9. Convivência com o que já existe
+## 9. Coexisting with what is already there
 
-- `prom-client`: mantenha; não duplique as métricas HTTP.
-- `dd-trace`/`newrelic`: não carregue junto com o SDK OTel instrumentando as mesmas libs.
-- `@sentry/node` recente usa OTel internamente: configure para compartilhar o mesmo `TracerProvider` em vez de dois SDKs (confira a documentação do Sentry).
-- **Next.js:** use o `instrumentation.ts` do framework (`register()`), com `@vercel/otel` ou `NodeSDK` no runtime Node.
+- `prom-client`: keep it; do not duplicate the HTTP metrics.
+- `dd-trace`/`newrelic`: do not load them together with the OTel SDK instrumenting the same libs.
+- Recent `@sentry/node` uses OTel internally: configure it to share the same `TracerProvider` instead of running two SDKs (check the Sentry documentation).
+- **Next.js:** use the framework's `instrumentation.ts` (`register()`), with `@vercel/otel` or `NodeSDK` in the Node runtime.
 
-## 10. Desligar com segurança
+## 10. Shutting down safely
 
-`sdk.shutdown()` em `SIGTERM`/`SIGINT` e antes de `process.exit()` em scripts e jobs. Serverless: flush por invocação (ou layer do fornecedor).
+`sdk.shutdown()` on `SIGTERM`/`SIGINT` and before `process.exit()` in scripts and jobs. Serverless: flush per invocation (or the vendor's layer).
 
-## 11. Testes
+## 11. Tests
 
 ```ts
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 
 const exporter = new InMemorySpanExporter();
-const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });  // versões antigas: provider.addSpanProcessor(...)
+const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });  // older versions: provider.addSpanProcessor(...)
 trace.setGlobalTracerProvider(provider);
 
 await authorizePayment(order);
 expect(exporter.getFinishedSpans()[0].name).toBe('checkout.payment.authorize');
 ```
 
-Métricas: `MeterProvider` com `PeriodicExportingMetricReader` + `InMemoryMetricExporter` e `forceFlush()`.
+Metrics: `MeterProvider` with `PeriodicExportingMetricReader` + `InMemoryMetricExporter` and `forceFlush()`.
 
-## 12. Armadilhas
+## 12. Pitfalls
 
-- **SDK iniciado depois dos imports** → nada é instrumentado. Use `--import`/`--require`.
-- **ESM** sem o hook de loader (`register(...)`) → bibliotecas ESM não são instrumentadas.
-- **Bundlers** (esbuild, webpack, ncc) embutem os módulos e quebram a interceptação: marque os pacotes instrumentados como `external` ou use a instrumentação suportada pelo bundler.
-- `instrumentation-fs` e `dns` geram muitos spans inúteis: desligue.
-- Vários workers (`cluster`, PM2): o SDK roda por processo — inicialize em cada worker.
+- **SDK started after the imports** → nothing is instrumented. Use `--import`/`--require`.
+- **ESM** without the loader hook (`register(...)`) → ESM libraries are not instrumented.
+- **Bundlers** (esbuild, webpack, ncc) inline the modules and break the interception: mark the instrumented packages as `external` or use the instrumentation supported by the bundler.
+- `instrumentation-fs` and `dns` generate many useless spans: turn them off.
+- Several workers (`cluster`, PM2): the SDK runs per process — initialize it in each worker.
 
-## 13. Verificar localmente
+## 13. Verify locally
 
-Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+For one specific metric, follow the six steps in `metrics.md` §12 (exists → name/type/unit → distribution → tags → value moves → reaches the backend); the commands below cover steps 1–5.
 
 ```bash
 OTEL_TRACES_EXPORTER=console OTEL_METRICS_EXPORTER=console node --import ./instrumentation.mjs app.mjs
-# ou com a stack local (docker-compose.observability.yaml) e Grafana em http://localhost:3000
+# or with the local stack (docker-compose.observability.yaml) and Grafana at http://localhost:3000
 ```

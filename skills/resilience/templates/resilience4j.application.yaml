@@ -1,78 +1,78 @@
-# Resilience4j (resilience4j-spring-boot3 + spring-boot-starter-aop) — mescle no application.yaml.
-# Sem o starter AOP as anotações @Retry/@CircuitBreaker/... não fazem nada (e não dão erro).
-# Confira a versão do Resilience4j no projeto: nomes de propriedade mudam entre versões. # AJUSTE
+# Resilience4j (resilience4j-spring-boot3 + spring-boot-starter-aop) — merge into application.yaml.
+# Without the AOP starter the @Retry/@CircuitBreaker/... annotations do nothing (and give no error).
+# Check the Resilience4j version in the project: property names change between versions. # ADJUST
 #
-# ORDEM DOS ASPECTS (de fora para dentro, padrão do Spring Boot):
-#   Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( chamada ) ) ) ) )
-#   - cada tentativa do retry passa pelo circuit breaker: com o CB aberto o retry recebe
-#     CallNotPermittedException, que por isso está em ignore-exceptions do retry;
-#   - o fallback (fallbackMethod) fica na camada mais externa que o declara.
+# ASPECT ORDER (from outside in, Spring Boot default):
+#   Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( call ) ) ) ) )
+#   - each retry attempt goes through the circuit breaker: with the CB open the retry receives
+#     CallNotPermittedException, which is why it is in the retry's ignore-exceptions;
+#   - the fallback (fallbackMethod) sits on the outermost layer that declares it.
 #
-# ORÇAMENTO DE TEMPO DO "frete" (checkout tem p99 alvo de 2000 ms):            # AJUSTE com os seus números
-#   timeout por tentativa = connect 200 ms + read 600 ms (configurados NO CLIENTE HTTP, ver java-spring.md §2)
-#                         = 800 ms
-#   tentativas            = 2 (1 original + 1 retry)
-#   backoff               = 100 ms ± 50% (randomized) = no máximo 150 ms
-#   pior caso             = 2 × 800 + 150 = 1750 ms  <  2000 ms do checkout   -> cabe, com margem para o resto
-#   Se aumentar max-attempts ou o read timeout, refaça a conta: retry que estoura o orçamento de quem chama
-#   trabalha para uma requisição que já foi abandonada.
+# TIME BUDGET FOR "shipping" (checkout has a target p99 of 2000 ms):            # ADJUST with your numbers
+#   timeout per attempt = connect 200 ms + read 600 ms (configured IN THE HTTP CLIENT, see java-spring.md §2)
+#                       = 800 ms
+#   attempts            = 2 (1 original + 1 retry)
+#   backoff             = 100 ms ± 50% (randomized) = at most 150 ms
+#   worst case          = 2 × 800 + 150 = 1750 ms  <  the checkout's 2000 ms   -> fits, with room for the rest
+#   If you raise max-attempts or the read timeout, redo the math: a retry that exceeds the caller's budget
+#   works for a request that has already been abandoned.
 #
-# Métricas (Actuator + Micrometer): resilience4j_circuitbreaker_state, resilience4j_circuitbreaker_calls_seconds,
-# resilience4j_retry_calls_total, resilience4j_bulkhead_available_concurrent_calls. Alertas: skill observability.
+# Metrics (Actuator + Micrometer): resilience4j_circuitbreaker_state, resilience4j_circuitbreaker_calls_seconds,
+# resilience4j_retry_calls_total, resilience4j_bulkhead_available_concurrent_calls. Alerts: observability skill.
 
 resilience4j:
   circuitbreaker:
     configs:
       default:
-        register-health-indicator: true          # aparece no /actuator/health; NÃO inclua no grupo liveness
+        register-health-indicator: true          # shows up in /actuator/health; do NOT include it in the liveness group
         sliding-window-type: COUNT_BASED
-        sliding-window-size: 20                  # últimas 20 chamadas
-        minimum-number-of-calls: 10              # abaixo disso o CB nunca abre (cuidado com serviço de pouco volume)
-        failure-rate-threshold: 50               # % de falhas que abre o circuito
-        slow-call-rate-threshold: 50             # % de chamadas lentas que também abre
-        wait-duration-in-open-state: 10s         # tempo aberto antes de testar de novo (half-open)
+        sliding-window-size: 20                  # last 20 calls
+        minimum-number-of-calls: 10              # below this the CB never opens (careful with a low-volume service)
+        failure-rate-threshold: 50               # % of failures that opens the circuit
+        slow-call-rate-threshold: 50             # % of slow calls that also opens it
+        wait-duration-in-open-state: 10s         # time open before testing again (half-open)
         permitted-number-of-calls-in-half-open-state: 3
         automatic-transition-from-open-to-half-open-enabled: true
-        record-exceptions:                       # o que conta como falha da DEPENDÊNCIA
+        record-exceptions:                       # what counts as a failure of the DEPENDENCY
           - java.io.IOException
           - java.util.concurrent.TimeoutException
-          - org.springframework.web.client.ResourceAccessException      # timeout/conexão recusada no RestClient/RestTemplate
+          - org.springframework.web.client.ResourceAccessException      # timeout/connection refused in RestClient/RestTemplate
           - org.springframework.web.client.HttpServerErrorException     # 5xx
-        ignore-exceptions:                       # erro de negócio/4xx não é culpa da dependência estar fora
+        ignore-exceptions:                       # a business error/4xx does not mean the dependency is down
           - org.springframework.web.client.HttpClientErrorException
     instances:
-      frete:
+      shipping:
         base-config: default
-        slow-call-duration-threshold: 600ms      # abaixo do read timeout (600 ms + connect): lenta conta antes de virar timeout
-      pagamento:
+        slow-call-duration-threshold: 600ms      # below the read timeout (600 ms + connect): slow counts before it becomes a timeout
+      payment:
         base-config: default
-        slow-call-duration-threshold: 2s         # gateway de pagamento é mais lento por natureza  # AJUSTE pelo p99 saudável
+        slow-call-duration-threshold: 2s         # the payment gateway is slower by nature  # ADJUST by the healthy p99
         wait-duration-in-open-state: 30s
-        # Fallback de pagamento NUNCA finge sucesso: devolva PENDENTE/indisponível explicitamente.
+        # The payment fallback NEVER fakes success: return PENDING/unavailable explicitly.
 
   retry:
     instances:
-      frete:
-        max-attempts: 2                          # total de tentativas (1 + 1 retry); ver orçamento acima
+      shipping:
+        max-attempts: 2                          # total attempts (1 + 1 retry); see the budget above
         wait-duration: 100ms
         enable-exponential-backoff: true
-        exponential-backoff-multiplier: 2        # 100 ms, 200 ms, 400 ms... se aumentar max-attempts
+        exponential-backoff-multiplier: 2        # 100 ms, 200 ms, 400 ms... if you raise max-attempts
         exponential-max-wait-duration: 1s
-        enable-randomized-wait: true             # jitter: clientes não voltam todos juntos (evita retry storm)
-        randomized-wait-factor: 0.5              # espera real entre 50% e 150% do intervalo
-        retry-exceptions:                        # só falha TRANSITÓRIA; lista explícita, nunca "tudo"
+        enable-randomized-wait: true             # jitter: clients do not all come back together (avoids a retry storm)
+        randomized-wait-factor: 0.5              # actual wait between 50% and 150% of the interval
+        retry-exceptions:                        # only TRANSIENT failures; explicit list, never "everything"
           - java.io.IOException
           - org.springframework.web.client.ResourceAccessException
           - org.springframework.web.client.HttpServerErrorException
         ignore-exceptions:
-          - io.github.resilience4j.circuitbreaker.CallNotPermittedException   # CB aberto: tentar de novo é inútil
-          - io.github.resilience4j.bulkhead.BulkheadFullException             # sem vaga: retry só piora a fila
+          - io.github.resilience4j.circuitbreaker.CallNotPermittedException   # CB open: trying again is useless
+          - io.github.resilience4j.bulkhead.BulkheadFullException             # no slot: a retry only makes the queue worse
           - io.github.resilience4j.ratelimiter.RequestNotPermitted
-          - org.springframework.web.client.HttpClientErrorException            # 4xx (429 merece tratamento próprio com Retry-After)
-      # pagamento: SEM retry de propósito.
-      # Repetir uma cobrança sem idempotency key pode cobrar duas vezes (o timeout não diz se o gateway cobrou).
-      # Só habilite depois que o gateway aceitar Idempotency-Key e o cliente reenviar a MESMA chave em cada tentativa:
-      # pagamento:
+          - org.springframework.web.client.HttpClientErrorException            # 4xx (429 deserves its own handling with Retry-After)
+      # payment: NO retry, on purpose.
+      # Repeating a charge without an idempotency key can charge twice (the timeout does not say whether the gateway charged).
+      # Only enable it once the gateway accepts Idempotency-Key and the client resends the SAME key on every attempt:
+      # payment:
       #   max-attempts: 2
       #   wait-duration: 300ms
       #   enable-exponential-backoff: true
@@ -81,38 +81,38 @@ resilience4j:
       #   randomized-wait-factor: 0.5
       #   retry-exceptions: [java.io.IOException, org.springframework.web.client.ResourceAccessException]
       #   ignore-exceptions: [io.github.resilience4j.circuitbreaker.CallNotPermittedException, org.springframework.web.client.HttpClientErrorException]
-      # E mantenha uma camada só de retry: se o gateway/SDK já tenta de novo, não tente aqui.
+      # And keep a single retry layer: if the gateway/SDK already retries, do not retry here.
 
   bulkhead:
     instances:
-      frete:
-        max-concurrent-calls: 20                 # vagas para o frete; bem abaixo das 200 threads do Tomcat
-        max-wait-duration: 0                     # sem vaga = falha na hora (vai para o fallback), não enfileira
-      pagamento:
-        max-concurrent-calls: 10                 # AJUSTE: nunca maior que o pool de conexões do cliente HTTP
+      shipping:
+        max-concurrent-calls: 20                 # slots for shipping; well below Tomcat's 200 threads
+        max-wait-duration: 0                     # no slot = fails right away (goes to the fallback), does not queue
+      payment:
+        max-concurrent-calls: 10                 # ADJUST: never larger than the HTTP client's connection pool
         max-wait-duration: 50ms
 
   ratelimiter:
     instances:
-      frete:
-        limit-for-period: 50                     # AJUSTE: cota contratada com a transportadora
+      shipping:
+        limit-for-period: 50                     # ADJUST: quota contracted with the carrier
         limit-refresh-period: 1s
-        timeout-duration: 0                      # sem permissão = RequestNotPermitted na hora (fallback)
-      pagamento:
-        limit-for-period: 20                     # AJUSTE: cota do gateway
+        timeout-duration: 0                      # no permission = RequestNotPermitted right away (fallback)
+      payment:
+        limit-for-period: 20                     # ADJUST: gateway quota
         limit-refresh-period: 1s
         timeout-duration: 100ms
 
   timelimiter:
-    # Só vale para métodos que retornam CompletableFuture/tipos reativos. NÃO cancela I/O bloqueante:
-    # o timeout real é o do cliente HTTP. Mantenha >= timeout do cliente para não mascarar a causa.
+    # Only applies to methods that return CompletableFuture/reactive types. Does NOT cancel blocking I/O:
+    # the real timeout is the HTTP client's. Keep it >= the client's timeout so as not to mask the cause.
     instances:
-      frete:
+      shipping:
         timeout-duration: 1s
         cancel-running-future: true
-      pagamento:
+      payment:
         timeout-duration: 3s
-        cancel-running-future: false             # não interrompa uma cobrança no meio; deixe o cliente HTTP decidir
+        cancel-running-future: false             # do not interrupt a charge midway; let the HTTP client decide
 
 management:
   endpoints:
@@ -126,4 +126,4 @@ management:
     health:
       group:
         liveness:
-          include: livenessState                 # CB aberto (dependência fora) não pode reiniciar o pod
+          include: livenessState                 # open CB (dependency down) must not restart the pod

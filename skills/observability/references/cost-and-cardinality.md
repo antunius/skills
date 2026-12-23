@@ -1,62 +1,62 @@
-# Custo e cardinalidade
+# Cost and cardinality
 
-Leia nos modos `plan` (custo estimado), `audit` e `instrument`. Objetivo: estimar e controlar o custo da telemetria antes que ele vire surpresa na fatura, e corrigir explosões de cardinalidade.
+Read in the `plan` (estimated cost), `audit` and `instrument` modes. Goal: estimate and control the cost of telemetry before it becomes a surprise on the bill, and fix cardinality explosions.
 
-## Sumário
-1. O que gera custo
-2. Conta de cardinalidade
-3. Orçamento
-4. Medir a cardinalidade atual
-5. Técnicas de redução
-6. Volume de logs
-7. Volume de traces
-8. Retenção
-9. Estimar antes de adicionar
-10. Ambientes
-11. Governança
-12. Métricas sem uso
+## Contents
+1. What generates cost
+2. Cardinality math
+3. Budget
+4. Measuring current cardinality
+5. Reduction techniques
+6. Log volume
+7. Trace volume
+8. Retention
+9. Estimate before adding
+10. Environments
+11. Governance
+12. Unused metrics
 13. Anti-patterns
 
-## 1. O que gera custo
+## 1. What generates cost
 
-| Sinal | Unidade de custo |
+| Signal | Cost unit |
 |---|---|
-| Métricas | **séries ativas** (combinações únicas de nome + atributos) e, em alguns, pontos ingeridos |
-| Logs | **GB ingeridos** e GB retidos (indexação costuma custar mais que armazenamento) |
-| Traces | **número de spans** (ou GB) ingeridos; atributos grandes aumentam o tamanho |
-| Profiles | volume contínuo por processo |
+| Metrics | **active series** (unique combinations of name + attributes) and, in some, ingested points |
+| Logs | **GB ingested** and GB retained (indexing usually costs more than storage) |
+| Traces | **number of spans** (or GB) ingested; large attributes increase the size |
+| Profiles | continuous volume per process |
 
-| Modelo de cobrança | Exemplos de quem usa | O que mais pesa |
+| Billing model | Examples of who uses it | What weighs most |
 |---|---|---|
-| Por host/container | APMs tradicionais | número de instâncias, containers efêmeros |
-| Por série ativa / métrica custom | backends de métricas gerenciados | cardinalidade |
-| Por GB ingerido | logs e muitos backends "tudo em um" | volume de logs e spans |
-| Por evento | backends orientados a eventos | número de spans/eventos |
-| Self-hosted | Prometheus, Mimir, Loki, Tempo | memória, disco, operação |
+| Per host/container | traditional APMs | number of instances, ephemeral containers |
+| Per active series / custom metric | managed metrics backends | cardinality |
+| Per GB ingested | logs and many "all-in-one" backends | volume of logs and spans |
+| Per event | event-oriented backends | number of spans/events |
+| Self-hosted | Prometheus, Mimir, Loki, Tempo | memory, disk, operations |
 
-Preços mudam com frequência; consulte a página do fornecedor (`backends/`).
+Prices change often; check the vendor's page (`backends/`).
 
-## 2. Conta de cardinalidade
+## 2. Cardinality math
 
-Séries de uma métrica ≈ **produto dos valores distintos de cada atributo × instâncias**, e para histogramas **× (buckets + 2)** (cada histograma gera os buckets mais `_sum` e `_count`).
+Series of a metric ≈ **product of the distinct values of each attribute × instances**, and for histograms **× (buckets + 2)** (each histogram generates the buckets plus `_sum` and `_count`).
 
-Exemplo — `http.server.request.duration` num serviço:
+Example — `http.server.request.duration` in one service:
 
-| Fator | Valores |
+| Factor | Values |
 |---|---|
 | `http.request.method` | 5 |
 | `http.route` | 30 |
 | `http.response.status_code` | 8 |
 | buckets + 2 | 14 + 2 = 16 |
-| instâncias (`service.instance.id`) | 20 pods |
+| instances (`service.instance.id`) | 20 pods |
 
-5 × 30 × 8 × 16 × 20 = **384.000 séries** — para uma métrica. Na prática, nem toda combinação ocorre (rota X nunca dá 405), então o real costuma ser menor; mas basta um atributo ilimitado para multiplicar tudo: trocar `http.route` por `url.path` com 10 mil paths gera 128 milhões.
+5 × 30 × 8 × 16 × 20 = **384,000 series** — for one metric. In practice, not every combination occurs (route X never returns 405), so the real number is usually lower; but a single unlimited attribute is enough to multiply everything: swapping `http.route` for `url.path` with 10 thousand paths generates 128 million.
 
-**Churn:** cada deploy ou restart cria pods com IDs novos → séries novas; as antigas param de receber dados mas continuam contando por um tempo (e no armazenamento). Com deploys frequentes e autoscaling, o número de séries "vistas no dia" pode ser várias vezes o de séries ativas. Mitigações: agregar sem `service.instance.id` onde a instância não importa (no Collector ou em recording rules), reduzir buckets.
+**Churn:** every deploy or restart creates pods with new IDs → new series; the old ones stop receiving data but keep counting for a while (and in storage). With frequent deploys and autoscaling, the number of series "seen in the day" can be several times the number of active series. Mitigations: aggregate without `service.instance.id` where the instance does not matter (in the Collector or in recording rules), reduce buckets.
 
-## 3. Orçamento
+## 3. Budget
 
-Padrão: **até 1.000 séries por métrica** e **até 10.000 séries ativas por serviço** (somando instâncias). Configure em `observability/budget.yaml` (template `templates/budget.yaml`), com exceções justificadas por métrica:
+Default: **up to 1,000 series per metric** and **up to 10,000 active series per service** (summing instances). Configure it in `observability/budget.yaml` (template `templates/budget.yaml`), with justified exceptions per metric:
 
 ```yaml
 defaults:
@@ -65,82 +65,82 @@ defaults:
 exceptions:
   http.server.request.duration:
     max_series: 5000
-    reason: "30 rotas × 5 métodos × 8 status × 16 buckets; agregado sem instância no Collector"
+    reason: "30 routes × 5 methods × 8 statuses × 16 buckets; aggregated without instance in the Collector"
 ```
 
-O `scripts/lint_metrics.py` estima as séries das definições novas e acusa estouro. Revise o orçamento no PR que adiciona métricas.
+`scripts/lint_metrics.py` estimates the series of the new definitions and flags overruns. Review the budget in the PR that adds metrics.
 
-## 4. Medir a cardinalidade atual
+## 4. Measuring current cardinality
 
-- **Fornecedor:** páginas de uso/consumo, geralmente com top métricas por séries e por crescimento.
-- **Prometheus:** status do TSDB (top métricas e labels por séries); contagem de séries por nome de métrica.
-- **Collector:** métricas próprias de pontos recebidos por pipeline.
+- **Vendor:** usage/consumption pages, usually with top metrics by series and by growth.
+- **Prometheus:** TSDB status (top metrics and labels by series); series count per metric name.
+- **Collector:** its own metrics of points received per pipeline.
 
-Queries concretas por backend: `backends/<fornecedor>.md`.
+Concrete queries per backend: `backends/<vendor>.md`.
 
-## 5. Técnicas de redução
+## 5. Reduction techniques
 
-Da mais barata para a mais trabalhosa:
+From the cheapest to the most laborious:
 
-1. **Remover atributos** que ninguém usa ou que são ilimitados — View no SDK (`metrics.md`) ou `transform` no Collector (`collector.md`).
-2. **Agregar** — tirar `service.instance.id` em métricas onde a instância não importa; trocar atributo ilimitado por versão limitada (`tenant.tier` no lugar de `tenant.id`).
-3. **Menos buckets** ou histogramas exponenciais (resolução automática com custo controlado).
-4. **Apagar métricas sem uso** (seção 12).
-5. **Recording rules / pré-agregação** e reter só o agregado por mais tempo.
-6. **Aumentar o intervalo de coleta** (15 s → 60 s) para métricas que não precisam de resolução fina.
+1. **Remove attributes** that nobody uses or that are unlimited — View in the SDK (`metrics.md`) or `transform` in the Collector (`collector.md`).
+2. **Aggregate** — drop `service.instance.id` on metrics where the instance does not matter; swap an unlimited attribute for a limited version (`tenant.tier` instead of `tenant.id`).
+3. **Fewer buckets** or exponential histograms (automatic resolution at a controlled cost).
+4. **Delete unused metrics** (section 12).
+5. **Recording rules / pre-aggregation**, keeping only the aggregate for longer.
+6. **Increase the collection interval** (15 s → 60 s) for metrics that do not need fine resolution.
 
-## 6. Volume de logs
+## 6. Log volume
 
-- Amostragem de `INFO` de alto volume (wide events de sucesso); 100% de `ERROR`.
-- Nível por ambiente; `DEBUG` desligado em produção.
-- Remover campos grandes e redundantes (no logger ou no Collector).
-- **Retenção em camadas:** quente (busca rápida, dias), fria (barata, semanas), arquivo (compliance).
-- Deduplicar erros repetidos.
-- Nada de payloads completos.
+- Sampling of high-volume `INFO` (success wide events); 100% of `ERROR`.
+- Level per environment; `DEBUG` off in production.
+- Remove large and redundant fields (in the logger or in the Collector).
+- **Tiered retention:** hot (fast search, days), cold (cheap, weeks), archive (compliance).
+- Deduplicate repeated errors.
+- No full payloads.
 
-Detalhe em `logs.md`.
+Details in `logs.md`.
 
-## 7. Volume de traces
+## 7. Trace volume
 
-- Amostragem (`tracing.md`): tail sampling guardando erros e lentos.
-- Spans por trace: granularidade adequada (sem span por iteração de loop).
-- Limites de tamanho de atributos e de eventos por span.
-- Filtrar health checks no Collector.
+- Sampling (`tracing.md`): tail sampling that keeps errors and slow traces.
+- Spans per trace: adequate granularity (no span per loop iteration).
+- Limits on attribute size and on events per span.
+- Filter health checks in the Collector.
 
-## 8. Retenção
+## 8. Retention
 
-- **Por sinal:** métricas por meses/anos (com downsampling), traces por dias, logs por dias/semanas.
-- **Por ambiente:** dev e staging com retenção curta.
-- **Compliance:** dados pessoais com o prazo mínimo necessário (`logs.md`).
-- **Downsampling:** métricas antigas em resolução menor (5 min, 1 h) para tendências de longo prazo.
+- **Per signal:** metrics for months/years (with downsampling), traces for days, logs for days/weeks.
+- **Per environment:** dev and staging with short retention.
+- **Compliance:** personal data kept for the minimum necessary period (`logs.md`).
+- **Downsampling:** old metrics at a lower resolution (5 min, 1 h) for long-term trends.
 
-## 9. Estimar antes de adicionar
+## 9. Estimate before adding
 
-Todo `instrumentation-plan.md` tem a seção **"Custo estimado"**:
+Every `instrumentation-plan.md` has an **"Estimated cost"** section:
 
-| Sinal novo | Estimativa | Conta |
+| New signal | Estimate | Math |
 |---|---|---|
-| `checkout.payment.duration` | ~1.600 séries | 3 métodos × 2 resultados × 16 buckets × ~17 pods (média) |
-| wide event por requisição (10% dos sucessos + erros) | ~2 GB/dia | 200 req/s × 10% × 1 KB × 86.400 |
-| spans do novo worker | ~5 M spans/dia | 60 msg/s × 1 span por msg × 86.400 |
+| `checkout.payment.duration` | ~1,600 series | 3 methods × 2 results × 16 buckets × ~17 pods (average) |
+| wide event per request (10% of successes + errors) | ~2 GB/day | 200 req/s × 10% × 1 KB × 86,400 |
+| spans from the new worker | ~5 M spans/day | 60 msg/s × 1 span per msg × 86,400 |
 
-Ordem de grandeza basta; o importante é não descobrir na fatura.
+An order of magnitude is enough; what matters is not finding out on the bill.
 
-## 10. Ambientes
+## 10. Environments
 
-- Dev e staging com mais amostragem (menos dados) e retenção curta, exceto durante testes de carga.
-- **Nunca envie telemetria de dev para a conta/tenant de produção** — mistura dados e custo; use `deployment.environment.name` e credenciais separadas.
+- Dev and staging with more sampling (less data) and short retention, except during load tests.
+- **Never send dev telemetry to the production account/tenant** — it mixes data and cost; use `deployment.environment.name` and separate credentials.
 
-## 11. Governança
+## 11. Governance
 
-- **Atribuição de custo:** atributo `service.namespace`/time em todos os sinais (`attributes.md`) para mostrar o custo por time.
-- **Alerta de explosão de cardinalidade** no conjunto padrão de alertas (`templates/alert-rules.yaml`), como **ticket**: salto de séries ativas de uma métrica ou serviço (ex.: +50% em 1h ou acima do orçamento).
-- `lint_metrics.py` no CI para barrar métricas novas fora do orçamento ou com atributos proibidos.
+- **Cost attribution:** `service.namespace`/team attribute on every signal (`attributes.md`) to show the cost per team.
+- **Cardinality explosion alert** in the standard alert set (`templates/alert-rules.yaml`), as a **ticket**: a jump in the active series of a metric or service (e.g. +50% in 1h or above the budget).
+- `lint_metrics.py` in CI to block new metrics that are over budget or have forbidden attributes.
 
-## 12. Métricas sem uso
+## 12. Unused metrics
 
-Passo **opcional** do `audit`, só quando houver acesso ao backend (API ou MCP): liste métricas que nenhum dashboard, alerta ou recording rule consulta há N dias. Proponha remover ou parar de coletar (View/filter). Sem acesso ao backend, pule e registre no relatório que não foi verificado.
+**Optional** step of the `audit`, only when you have access to the backend (API or MCP): list metrics that no dashboard, alert or recording rule has queried for N days. Propose removing them or stopping collection (View/filter). Without access to the backend, skip it and record in the report that it was not checked.
 
 ## 13. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `MET-01` (`user_id` em label), `LOG-04` (DEBUG em produção), `TRC-04` (100% dos traces), `CST-01` (métrica sem uso), `CST-02` (histograma com buckets demais), `CST-03` (dev enviando para a conta de produção), `CST-04` (sem orçamento de cardinalidade).
+Details in `anti-patterns.md`: `MET-01` (`user_id` in a label), `LOG-04` (DEBUG in production), `TRC-04` (100% of traces), `CST-01` (unused metric), `CST-02` (histogram with too many buckets), `CST-03` (dev sending to the production account), `CST-04` (no cardinality budget).

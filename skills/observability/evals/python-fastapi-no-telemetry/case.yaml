@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: python-fastapi-no-telemetry
+expected_outcome: |
+  Instruments the FastAPI service with OpenTelemetry (SDK/distro, configured through OTEL_* variables),
+  with auto-instrumentation of FastAPI, httpx and psycopg; initializes the SDK after the gunicorn fork (post_fork);
+  creates business metrics with names and units in the OTel standard and without high-cardinality attributes (no user_id on metrics);
+  treats a declined payment (402) as a business metric and not as a server error; replaces the interpolated logs with structured
+  JSON logs with trace_id; and explains how to verify locally that the signals arrive.
+context:
+  scaffold_script: place-files.sh

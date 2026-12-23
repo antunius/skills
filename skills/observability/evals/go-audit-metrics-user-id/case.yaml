@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: go-audit-metrics-user-id
+expected_outcome: |
+  Produces an audit that flags, with severity and fix: user_id label and raw path (r.URL.Path) in metrics (high
+  cardinality), Summary instead of a histogram and latency in ms, 4xx counted as errors, counter without _total, page alert
+  on CPU (cause, not symptom), alerts without a runbook and without a minimum volume; proposes a fix with a migration plan instead of just
+  renaming metrics; and saves the report in observability/audits/.
+context:
+  scaffold_script: place-files.sh

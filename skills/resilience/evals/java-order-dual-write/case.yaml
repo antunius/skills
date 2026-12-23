@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-order-dual-write
+expected_outcome: |
+  Identifies the dual write in OrderService.create (`orderRepository.save` + `kafkaTemplate.send` in the same @Transactional: the
+  send is asynchronous and outside the database transaction, so the event may be lost or go out for a rolled-back order); implements a
+  transactional outbox (table written in the same transaction + relay/polling, Debezium or Spring Modulith) instead of a retry, mentions
+  an idempotent consumer and verifies the orphan invariant with the broker down, without proposing XA/2PC as the main solution.
+context:
+  scaffold_script: place-files.sh

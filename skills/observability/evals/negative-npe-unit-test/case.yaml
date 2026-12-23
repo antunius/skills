@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: negative-npe-unit-test
+expected_outcome: |
+  Fixes the NullPointerException in PriceCalculator.finalPrice (a nonexistent coupon must keep the price, e.g. getOrDefault)
+  without adding instrumentation, metrics, observability logs or observability/ files — the request is not about telemetry.
+context:
+  scaffold_script: place-files.sh

@@ -1,120 +1,120 @@
-# Frontend web e apps mobile
+# Web frontend and mobile apps
 
-Leia nos modos `plan`, `instrument`, `slo` e `audit` quando o projeto tiver frontend web ou app mobile. Objetivo: observar a experiência real do usuário, onde rede, dispositivo e privacidade mudam as regras. Esta reference **mede**; otimizar performance (bundle, imagens, renderização) é papel de outras skills.
+Read in the `plan`, `instrument`, `slo` and `audit` modes when the project has a web frontend or a mobile app. Goal: observe the user's real experience, where network, device and privacy change the rules. This reference **measures**; optimizing performance (bundle, images, rendering) is the job of other skills.
 
-## Sumário
-1. O que muda em relação ao backend
-2. RUM na web: Core Web Vitals
-3. Erros no frontend
-4. Trace do frontend ao backend
+## Contents
+1. What changes compared with the backend
+2. RUM on the web: Core Web Vitals
+3. Frontend errors
+4. Trace from frontend to backend
 5. Mobile
-6. Sessões, usuários e privacidade
-7. SLIs de frontend
+6. Sessions, users and privacy
+7. Frontend SLIs
 8. Synthetic vs RUM
-9. Ferramentas
-10. Custo
+9. Tools
+10. Cost
 11. Dashboards
 12. Anti-patterns
 
-## 1. O que muda em relação ao backend
+## 1. What changes compared with the backend
 
-- O código roda no **dispositivo do usuário**: rede instável, dispositivos lentos, relógio não confiável, aba fechada no meio do envio.
-- A **amostragem é decidida no cliente**.
-- **Tudo que vai para o cliente é público.** A chave de ingestão precisa ser **só de escrita** e com limite de taxa, ou o envio passa por um proxy/endpoint próprio. Nunca uma chave que permite ler dados ou acessar a API do fornecedor.
-- Volume enorme e ruidoso (bots, extensões, navegadores antigos).
+- The code runs on the **user's device**: unstable network, slow devices, unreliable clock, tab closed in the middle of sending.
+- **Sampling is decided on the client**.
+- **Everything that goes to the client is public.** The ingestion key must be **write-only** and rate limited, or sending goes through your own proxy/endpoint. Never a key that can read data or access the vendor's API.
+- Huge and noisy volume (bots, extensions, old browsers).
 
-## 2. RUM na web: Core Web Vitals
+## 2. RUM on the web: Core Web Vitals
 
-RUM (*real user monitoring*) mede a experiência de usuários reais.
+RUM (*real user monitoring*) measures the experience of real users.
 
-| Métrica | O que mede | "Bom" (p75) |
+| Metric | What it measures | "Good" (p75) |
 |---|---|---|
-| **LCP** (Largest Contentful Paint) | quanto o maior elemento visível leva para aparecer | ≤ 2,5 s |
-| **INP** (Interaction to Next Paint) | quanto a página demora para responder a cliques e toques | ≤ 200 ms |
-| **CLS** (Cumulative Layout Shift) | quanto o layout pula enquanto carrega | ≤ 0,1 |
-| TTFB | tempo até o primeiro byte do servidor | ≤ 0,8 s |
-| FCP | tempo até o primeiro conteúdo na tela | ≤ 1,8 s |
+| **LCP** (Largest Contentful Paint) | how long the largest visible element takes to appear | ≤ 2.5 s |
+| **INP** (Interaction to Next Paint) | how long the page takes to respond to clicks and taps | ≤ 200 ms |
+| **CLS** (Cumulative Layout Shift) | how much the layout jumps while loading | ≤ 0.1 |
+| TTFB | time to the first byte from the server | ≤ 0.8 s |
+| FCP | time to the first content on screen | ≤ 1.8 s |
 
-- **O padrão é o p75**, nunca a média: a média esconde os usuários de celular em rede ruim.
-- Colete com a biblioteca `web-vitals` (ou o SDK de RUM em uso) e envie como histograma/evento.
-- **Segmente** por rota template (`/produto/{id}`), tipo de dispositivo (`mobile`/`desktop`/`tablet`), tipo de conexão e país — todos com valores limitados. Nunca URL completa.
+- **The standard is p75**, never the average: the average hides mobile users on bad networks.
+- Collect with the `web-vitals` library (or the RUM SDK in use) and send as a histogram/event.
+- **Segment** by route template (`/product/{id}`), device type (`mobile`/`desktop`/`tablet`), connection type and country — all with limited values. Never the full URL.
 
-## 3. Erros no frontend
+## 3. Frontend errors
 
-- Capture: erros JS (`error`), **promises rejeitadas sem tratamento** (`unhandledrejection`), falha ao carregar recursos (script, CSS, imagem), fetch/XHR com erro ou timeout.
-- **Source maps** enviados ao backend de erros de forma **privada** (upload no build, não publicados no site) — sem eles, o stack trace é ilegível.
-- **Agrupe** erros iguais (mesma mensagem normalizada + mesmo frame) e conte usuários afetados.
-- **Ignore ruído conhecido:** erros de extensões do navegador (`chrome-extension://`), bots, `ResizeObserver loop limit exceeded`, `Script error.` sem detalhes (cross-origin sem CORS), navegadores muito antigos.
-- Release/versão como atributo para comparar deploys.
+- Capture: JS errors (`error`), **unhandled promise rejections** (`unhandledrejection`), failure to load resources (script, CSS, image), fetch/XHR with an error or timeout.
+- **Source maps** sent to the error backend **privately** (uploaded in the build, not published on the site) — without them, the stack trace is unreadable.
+- **Group** equal errors (same normalized message + same frame) and count affected users.
+- **Ignore known noise:** errors from browser extensions (`chrome-extension://`), bots, `ResizeObserver loop limit exceeded`, `Script error.` without details (cross-origin without CORS), very old browsers.
+- Release/version as an attribute to compare deploys.
 
-## 4. Trace do frontend ao backend
+## 4. Trace from frontend to backend
 
-- Propague `traceparent` no fetch/XHR **só para as próprias APIs** (lista de origens permitidas na configuração da instrumentação). **Nunca para terceiros** — vaza IDs e pode quebrar CORS deles.
-- Libere o header `traceparent` (e `tracestate`, `baggage` se usar) no **CORS** das suas APIs (`Access-Control-Allow-Headers`).
-- Spans úteis: carregamento do documento, navegação entre rotas (SPA), interações do usuário relevantes (clique em "comprar") e as chamadas de API.
-- O backend continua o trace a partir do `traceparent` do navegador — mas lembre da fronteira de confiança (`tracing.md`): para APIs públicas, você pode preferir trace novo com link.
+- Propagate `traceparent` in fetch/XHR **only to your own APIs** (list of allowed origins in the instrumentation config). **Never to third parties** — it leaks IDs and may break their CORS.
+- Allow the `traceparent` header (and `tracestate`, `baggage` if used) in the **CORS** of your APIs (`Access-Control-Allow-Headers`).
+- Useful spans: document load, navigation between routes (SPA), relevant user interactions (click on "buy") and the API calls.
+- The backend continues the trace from the browser's `traceparent` — but remember the trust boundary (`tracing.md`): for public APIs, you may prefer a new trace with a link.
 
 ## 5. Mobile
 
-| Sinal | Observação |
+| Signal | Note |
 |---|---|
-| **Sessões / usuários sem crash** (crash-free) | principal SLI de estabilidade; por versão do app |
-| **ANR** (Android) | app travado sem responder por segundos |
-| **Tempo de abertura** | a frio (processo novo) e a quente |
-| **Frames perdidos / travadas** | fluidez da interface |
-| **Requisições de rede** | latência e erros vistos pelo app (rede móvel inclusa) |
-| **Buffer offline** | guardar eventos sem rede e enviar em lote depois, com limite de tamanho |
-| **Versão do app e do sistema** | atributos limitados; essenciais para saúde por release |
-| **Simbolização** | dSYM (iOS) e mapping do ProGuard/R8 (Android) enviados no build — sem eles, crashes ilegíveis |
+| **Crash-free sessions / users** | main stability SLI; per app version |
+| **ANR** (Android) | app frozen, not responding for seconds |
+| **Startup time** | cold (new process) and warm |
+| **Dropped / frozen frames** | smoothness of the interface |
+| **Network requests** | latency and errors as seen by the app (mobile network included) |
+| **Offline buffer** | store events without a network and send them in batches later, with a size limit |
+| **App and OS version** | limited attributes; essential for health per release |
+| **Symbolication** | dSYM (iOS) and the ProGuard/R8 mapping (Android) uploaded in the build — without them, crashes are unreadable |
 
-Código: `languages/swift-ios.md` e `languages/kotlin-android.md`.
+Code: `languages/swift-ios.md` and `languages/kotlin-android.md`.
 
-## 6. Sessões, usuários e privacidade
+## 6. Sessions, users and privacy
 
-- **ID de sessão** em spans e eventos, **nunca em métrica**.
-- **IDs anônimos** (gerados no cliente) por padrão; ID real do usuário só se necessário e permitido.
-- **Consentimento (LGPD/GDPR) antes de iniciar o RUM** quando a coleta envolver dados pessoais ou identificadores persistentes — respeite o banner/gestor de consentimento do site.
-- **Session replay:** só por opt-in explícito, com **todos os inputs e textos mascarados por padrão**, e aviso de LGPD (gravação de tela pode capturar dados pessoais e sensíveis). Esta skill não traz guia de implementação de replay.
-- URL com query string pode conter tokens e e-mails: redija antes de enviar.
+- **Session ID** on spans and events, **never on a metric**.
+- **Anonymous IDs** (generated on the client) by default; the user's real ID only if necessary and allowed.
+- **Consent (LGPD/GDPR) before starting RUM** when collection involves personal data or persistent identifiers — respect the site's consent banner/manager.
+- **Session replay:** only with explicit opt-in, with **all inputs and text masked by default**, and an LGPD/GDPR notice (screen recording can capture personal and sensitive data). This skill has no replay implementation guide.
+- A URL with a query string may contain tokens and e-mails: redact it before sending.
 
-## 7. SLIs de frontend
+## 7. Frontend SLIs
 
-- Core Web Vitals no **p75 dentro do limite "bom"** por rota crítica (ex.: "75% das cargas de `/checkout` com LCP ≤ 2,5 s").
-- **Taxa de sessões sem crash** (mobile) ≥ meta por versão.
-- **Sucesso das chamadas de API do ponto de vista do cliente** (inclui falhas de rede que o servidor nunca viu).
+- Core Web Vitals at **p75 within the "good" threshold** per critical route (e.g. "75% of `/checkout` loads with LCP ≤ 2.5 s").
+- **Crash-free session rate** (mobile) ≥ target per version.
+- **Success of API calls from the client's point of view** (includes network failures the server never saw).
 
-Como transformar em SLO: `slo.md`.
+How to turn it into an SLO: `slo.md`.
 
 ## 8. Synthetic vs RUM
 
 | | Synthetic | RUM |
 |---|---|---|
-| O que é | robôs executando roteiros de várias regiões | usuários reais |
-| Bom para | disponibilidade vista de fora, jornadas críticas, pouco tráfego, detectar antes dos usuários | experiência real, diversidade de dispositivos e redes |
-| Limite | só os caminhos roteirizados, ambiente controlado | precisa de volume e de consentimento; ruído |
+| What it is | robots running scripts from several regions | real users |
+| Good for | availability seen from outside, critical journeys, low traffic, detecting before users do | real experience, diversity of devices and networks |
+| Limitation | only the scripted paths, controlled environment | needs volume and consent; noise |
 
-Use os dois; exclua o tráfego sintético dos SLIs de usuários reais (marque com atributo).
+Use both; exclude synthetic traffic from the real-user SLIs (mark it with an attribute).
 
-## 9. Ferramentas
+## 9. Tools
 
-- **OTel:** SDK para navegador (`@opentelemetry/sdk-trace-web` e instrumentações de fetch/XHR/document load), OTel Android e OTel Swift. O suporte de navegador ainda amadurece (logs e métricas menos maduros que traces).
-- **Fornecedores/projetos de RUM:** Grafana Faro, Sentry, Datadog RUM, New Relic Browser, Firebase Crashlytics, Embrace, entre outros.
-- **Endpoint de ingestão:** se usar o Collector, um receiver OTLP/HTTP **dedicado ao público**, com CORS restrito aos seus domínios, limite de taxa e autenticação só de escrita — nunca o mesmo endpoint interno.
-- **Respeite o SDK que o projeto já usa.**
-- **Padrão em projeto web novo sem ferramenta:** OTel web para traces + `web-vitals` para Core Web Vitals, enviando ao Collector. Sugira Grafana Faro ou Sentry como alternativa quando o usuário quiser session replay ou agrupamento de erros pronto.
+- **OTel:** browser SDK (`@opentelemetry/sdk-trace-web` and the fetch/XHR/document load instrumentations), OTel Android and OTel Swift. Browser support is still maturing (logs and metrics less mature than traces).
+- **RUM vendors/projects:** Grafana Faro, Sentry, Datadog RUM, New Relic Browser, Firebase Crashlytics, Embrace, among others.
+- **Ingestion endpoint:** if you use the Collector, an OTLP/HTTP receiver **dedicated to the public**, with CORS restricted to your domains, a rate limit and write-only authentication — never the same internal endpoint.
+- **Respect the SDK the project already uses.**
+- **Default for a new web project without a tool:** OTel web for traces + `web-vitals` for Core Web Vitals, sending to the Collector. Suggest Grafana Faro or Sentry as an alternative when the user wants session replay or ready-made error grouping.
 
-Código: `languages/javascript-browser.md`.
+Code: `languages/javascript-browser.md`.
 
-## 10. Custo
+## 10. Cost
 
-- **Amostragem por sessão:** a decisão vale para a sessão inteira (guarda tudo ou nada), senão você tem pedaços de jornadas.
-- Envio em **lote** (e `sendBeacon`/`fetch keepalive` ao sair da página) com limite de envio por sessão.
-- Taxa de amostragem maior para erros que para sucessos.
+- **Sampling per session:** the decision applies to the whole session (keep everything or nothing), otherwise you end up with pieces of journeys.
+- Send in **batches** (and `sendBeacon`/`fetch keepalive` when leaving the page) with a sending limit per session.
+- Higher sampling rate for errors than for successes.
 
 ## 11. Dashboards
 
-Por **release/versão**, por **rota**, por **tipo de dispositivo** e conexão; Core Web Vitals p75 com linha do limite "bom"; erros novos por release; crash-free por versão (mobile).
+By **release/version**, by **route**, by **device type** and connection; Core Web Vitals p75 with the "good" threshold line; new errors per release; crash-free per version (mobile).
 
 ## 12. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `FE-01` (média de Web Vitals), `FE-02` (erros sem source maps), `FE-03` (session replay sem máscara), `FE-04` (chave de leitura no cliente), `TRC-07` (`traceparent` enviado a terceiros), `LOG-03` (URL com query ou PII como atributo).
+Details in `anti-patterns.md`: `FE-01` (averaged Web Vitals), `FE-02` (errors without source maps), `FE-03` (session replay without masking), `FE-04` (read key in the client), `TRC-07` (`traceparent` sent to third parties), `LOG-03` (URL with query or PII as an attribute).

@@ -1,42 +1,42 @@
-# Métricas
+# Metrics
 
-Leia nos modos `plan`, `instrument` e `audit` sempre que for criar, nomear ou revisar métricas. Atributos (labels) estão em `attributes.md`; conta de cardinalidade em `cost-and-cardinality.md`; o que é erro em `errors.md`.
+Read in the `plan`, `instrument` and `audit` modes whenever you create, name or review metrics. Attributes (labels) are in `attributes.md`; cardinality math in `cost-and-cardinality.md`; what counts as an error in `errors.md`.
 
-## Sumário
-1. Tipos de instrumento
+## Contents
+1. Instrument types
 2. Temporality
-3. Histogramas e buckets
-4. Nomenclatura e unidades
-5. Atributos e Views
-6. Erros na métrica
-7. Métricas mínimas por componente
-8. Métricas de negócio
+3. Histograms and buckets
+4. Naming and units
+5. Attributes and Views
+6. Errors in the metric
+7. Minimum metrics per component
+8. Business metrics
 9. Exemplars
 10. Push vs pull
-11. Projeto com métricas existentes
-12. Testar e verificar métricas
+11. Project with existing metrics
+12. Testing and verifying metrics
 13. Anti-patterns
 
-## 1. Tipos de instrumento
+## 1. Instrument types
 
-| Instrumento OTel | Use para | Exemplo | Prometheus | StatsD | Datadog |
+| OTel instrument | Use for | Example | Prometheus | StatsD | Datadog |
 |---|---|---|---|---|---|
-| **Counter** | algo que só cresce | pedidos criados, bytes enviados | counter | count | count |
-| **UpDownCounter** | algo que sobe e desce, que você incrementa/decrementa | requisições em andamento, itens na fila local | gauge | gauge | gauge |
-| **Histogram** | distribuição de valores medidos | latência, tamanho de payload | histogram | timing/histogram | distribution |
-| **Gauge** | valor instantâneo que você define | temperatura, versão de config | gauge | gauge | gauge |
-| **Observable Counter / UpDownCounter / Gauge** | valor lido por callback no momento da coleta | uso de memória, tamanho de pool, horário do último sucesso | idem | — | idem |
+| **Counter** | something that only grows | orders created, bytes sent | counter | count | count |
+| **UpDownCounter** | something that goes up and down, which you increment/decrement | in-flight requests, items in a local queue | gauge | gauge | gauge |
+| **Histogram** | distribution of measured values | latency, payload size | histogram | timing/histogram | distribution |
+| **Gauge** | instantaneous value that you set | temperature, config version | gauge | gauge | gauge |
+| **Observable Counter / UpDownCounter / Gauge** | value read by a callback at collection time | memory usage, pool size, time of the last success | same | — | same |
 
-Regras de escolha:
-- Se você **mede** algo por evento (duração, tamanho) → Histogram.
-- Se você **conta** eventos → Counter. Taxa é calculada na consulta (`rate`), nunca na aplicação.
-- Se o valor **já existe em algum lugar** (pool, fila, runtime) → instrumento Observable com callback; não atualize um gauge num loop.
-- Um único Histogram de duração com `error.type` já dá taxa, erros e latência (RED). Não crie counter de requisições e counter de erros separados além dele.
+Rules for choosing:
+- If you **measure** something per event (duration, size) → Histogram.
+- If you **count** events → Counter. The rate is computed in the query (`rate`), never in the application.
+- If the value **already exists somewhere** (pool, queue, runtime) → Observable instrument with a callback; do not update a gauge in a loop.
+- A single duration Histogram with `error.type` already gives rate, errors and latency (RED). Do not create a separate request counter and error counter on top of it.
 
 ```
-# pseudocódigo neutro
+# neutral pseudocode
 duration = meter.create_histogram("checkout.payment.duration", unit="s",
-                                  description="Tempo para autorizar o pagamento")
+                                  description="Time to authorize the payment")
 orders   = meter.create_counter("checkout.orders.created", unit="{order}")
 meter.create_observable_gauge("checkout.pool.connections.used", unit="{connection}",
                               callback=lambda: pool.in_use())
@@ -44,127 +44,127 @@ meter.create_observable_gauge("checkout.pool.connections.used", unit="{connectio
 
 ## 2. Temporality
 
-- **Cumulativa** — cada exportação traz o total desde o início do processo. É o que Prometheus espera.
-- **Delta** — cada exportação traz só o que mudou desde a anterior. Datadog e New Relic preferem.
+- **Cumulative** — each export carries the total since the process started. This is what Prometheus expects.
+- **Delta** — each export carries only what changed since the previous one. Datadog and New Relic prefer it.
 
-Configure no exporter (em geral `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative|delta|lowmemory`). Errar não gera erro nenhum: os gráficos simplesmente mostram valores errados (degraus, zeros, taxas absurdas). Confira em `backends/<fornecedor>.md` o que o backend espera.
+Configure it in the exporter (usually `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative|delta|lowmemory`). Getting it wrong generates no error at all: the charts simply show wrong values (steps, zeros, absurd rates). Check in `backends/<vendor>.md` what the backend expects.
 
-## 3. Histogramas e buckets
+## 3. Histograms and buckets
 
-**Por que histograma:** média esconde a cauda. Um serviço com média de 80 ms pode ter p99 de 4 s — e o p99 é o que 1 em cada 100 usuários sente. Percentis precisam da distribuição.
+**Why a histogram:** the average hides the tail. A service averaging 80 ms can have a p99 of 4 s — and the p99 is what 1 in every 100 users feels. Percentiles need the distribution.
 
-**Nunca tire média de percentis** entre instâncias ou janelas: o p99 de dois pods não é a média dos p99s. Agregue os buckets e calcule o percentil depois.
+**Never average percentiles** across instances or windows: the p99 of two pods is not the average of the p99s. Aggregate the buckets and compute the percentile afterwards.
 
-**Evite Summary** (percentis calculados na aplicação): não agregam entre instâncias e não permitem escolher outro percentil depois.
+**Avoid Summary** (percentiles computed in the application): they do not aggregate across instances and do not let you pick another percentile later.
 
-**A armadilha dos buckets:** os buckets padrão do SDK OTel são
-`[0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000]` — pensados para **milissegundos**. Com unidade `s` (o padrão da semconv), uma requisição de 300 ms (0,3) cai no primeiro bucket útil e todo percentil vira "≤ 5 s". Para durações em segundos, use os buckets recomendados pela semconv:
+**The bucket pitfall:** the default buckets of the OTel SDK are
+`[0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000]` — designed for **milliseconds**. With unit `s` (the semconv standard), a 300 ms (0.3) request falls in the first useful bucket and every percentile becomes "≤ 5 s". For durations in seconds, use the buckets recommended by semconv:
 
 ```
 [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]
 ```
 
-Defina via advice do instrumento (quando o SDK suportar) ou via View. Para jobs longos, estenda a cauda (`30, 60, 120, 300, 600…`). Coloque uma fronteira exatamente no limite do SLO de latência (ver `slo.md`).
+Define them through the instrument's advice (when the SDK supports it) or through a View. For long jobs, extend the tail (`30, 60, 120, 300, 600…`). Put a boundary exactly at the latency SLO threshold (see `slo.md`).
 
-**Explícitos vs exponenciais:** histogramas exponenciais (OTel) / nativos (Prometheus) ajustam a resolução sozinhos e dispensam escolher buckets, com erro relativo pequeno. Use quando o backend suportar (Prometheus recente, Mimir, Datadog, New Relic, Honeycomb, Grafana Cloud); senão, buckets explícitos bem escolhidos. Cada bucket explícito é uma série — veja o custo em `cost-and-cardinality.md`.
+**Explicit vs exponential:** exponential (OTel) / native (Prometheus) histograms adjust the resolution by themselves and remove the need to choose buckets, with a small relative error. Use them when the backend supports them (recent Prometheus, Mimir, Datadog, New Relic, Honeycomb, Grafana Cloud); otherwise, well-chosen explicit buckets. Each explicit bucket is a series — see the cost in `cost-and-cardinality.md`.
 
-## 4. Nomenclatura e unidades
+## 4. Naming and units
 
-- Siga a semconv quando existir uma métrica padrão (`http.server.request.duration`, `db.client.operation.duration`, `messaging.process.duration`…).
-- Minúsculas, separadas por ponto, no formato `namespace.substantivo[.qualificador]`.
-- **Unidade UCUM no metadado**, não no nome: `s`, `ms`, `By`, `{request}`, `{order}`, `1` (razão).
-- Métricas próprias usam o **domínio** como namespace (`checkout.orders.created`), não o nome do serviço — o serviço já está em `service.name`.
-- Para Prometheus, o exporter converte: `.` → `_`, acrescenta o sufixo da unidade e `_total` em counters. **Não faça à mão**, senão vira `checkout_orders_created_total_total`.
+- Follow semconv when a standard metric exists (`http.server.request.duration`, `db.client.operation.duration`, `messaging.process.duration`…).
+- Lowercase, separated by dots, in the format `namespace.noun[.qualifier]`.
+- **UCUM unit in the metadata**, not in the name: `s`, `ms`, `By`, `{request}`, `{order}`, `1` (ratio).
+- Custom metrics use the **domain** as the namespace (`checkout.orders.created`), not the service name — the service is already in `service.name`.
+- For Prometheus, the exporter converts: `.` → `_`, adds the unit suffix and `_total` on counters. **Do not do it by hand**, otherwise it becomes `checkout_orders_created_total_total`.
 
-| Ruim | Bom | Por quê |
+| Bad | Good | Why |
 |---|---|---|
-| `requestLatencyMs` | `http.server.request.duration` (unit `s`) | semconv; unidade no metadado |
-| `checkout_service_orders` | `checkout.orders.created` | namespace de domínio; serviço é resource |
-| `orders_total` (com SDK OTel) | `checkout.orders.created` | `_total` é acrescentado pelo exporter |
-| `payment.duration.seconds` | `checkout.payment.duration` (unit `s`) | unidade fora do nome |
-| `errors` | `http.server.request.duration` com `error.type` | erro é atributo da métrica de duração |
+| `requestLatencyMs` | `http.server.request.duration` (unit `s`) | semconv; unit in the metadata |
+| `checkout_service_orders` | `checkout.orders.created` | domain namespace; the service is a resource |
+| `orders_total` (with the OTel SDK) | `checkout.orders.created` | `_total` is added by the exporter |
+| `payment.duration.seconds` | `checkout.payment.duration` (unit `s`) | unit outside the name |
+| `errors` | `http.server.request.duration` with `error.type` | the error is an attribute of the duration metric |
 | `db_query_time` | `db.client.operation.duration` | semconv |
-| `queue.size` (para atraso) | `messaging.oldest_message.age` (unit `s`)* | idade mostra atraso; tamanho não |
-| `cache_hit_ratio` (calculado na app) | `cache.requests` com `cache.result=hit\|miss` | razão calcula-se na consulta |
-| `memory` | `process.memory.usage` (unit `By`) | semconv de runtime |
-| `active_users_by_id` | — (não é métrica) | alta cardinalidade; use span/log |
+| `queue.size` (for lag) | `messaging.oldest_message.age` (unit `s`)* | age shows lag; size does not |
+| `cache_hit_ratio` (computed in the app) | `cache.requests` with `cache.result=hit\|miss` | a ratio is computed in the query |
+| `memory` | `process.memory.usage` (unit `By`) | runtime semconv |
+| `active_users_by_id` | — (not a metric) | high cardinality; use span/log |
 
-\* nome próprio quando não houver semconv; mantenha o padrão do domínio.
+\* custom name when there is no semconv; keep the domain's standard.
 
-## 5. Atributos e Views
+## 5. Attributes and Views
 
-Quais atributos usar, nomes e cardinalidade: `attributes.md`. Aqui, só a ferramenta **View**: configurada no SDK, permite, sem mexer no código instrumentado,
-- remover atributos de uma métrica (ex.: tirar `url.path` que uma biblioteca adicionou);
-- trocar buckets de um histograma;
-- renomear ou descartar uma métrica inteira.
+Which attributes to use, names and cardinality: `attributes.md`. Here, only the **View** tool: configured in the SDK, it lets you, without touching the instrumented code,
+- remove attributes from a metric (e.g. drop the `url.path` that a library added);
+- change the buckets of a histogram;
+- rename or drop an entire metric.
 
-Use Views para corrigir instrumentação de terceiros. Código por linguagem em `languages/`.
+Use Views to fix third-party instrumentation. Code per language in `languages/`.
 
-## 6. Erros na métrica
+## 6. Errors in the metric
 
-Registre erros como o atributo `error.type` na **própria** métrica de duração (ou de contagem), presente só quando houve erro. Vantagens: taxa de erro = séries com `error.type` ÷ total, na mesma métrica, com os mesmos atributos — sem risco de dois counters divergirem. O que conta como erro e quais valores usar: `errors.md`.
+Record errors as the `error.type` attribute on the duration (or count) metric **itself**, present only when there was an error. Advantages: error rate = series with `error.type` ÷ total, in the same metric, with the same attributes — no risk of two counters diverging. What counts as an error and which values to use: `errors.md`.
 
-## 7. Métricas mínimas por componente
+## 7. Minimum metrics per component
 
-Use os nomes da semconv. A auto-instrumentação costuma entregar as marcadas com ✓ (confira em `languages/`).
+Use the semconv names. Auto-instrumentation usually delivers the ones marked with ✓ (check in `languages/`).
 
-| Componente | Métrica | Auto? |
+| Component | Metric | Auto? |
 |---|---|---|
-| Servidor HTTP | `http.server.request.duration` | ✓ |
-| Cliente HTTP | `http.client.request.duration` | ✓ |
-| Servidor/cliente gRPC | `rpc.server.duration` / `rpc.client.duration` | ✓ (nomes em revisão na semconv; confira a versão) |
-| Cliente de banco | `db.client.operation.duration`, `db.client.connection.count` | ✓ na maioria dos drivers |
-| Mensageria | `messaging.client.operation.duration`, `messaging.process.duration`, `messaging.client.sent.messages`, `messaging.client.consumed.messages` | parcial |
-| Runtime | memória, GC, threads/goroutines, event loop lag (nomes por linguagem) | ✓ com instrumentação de runtime |
-| Processo/host | CPU, memória, descritores | via Collector (`hostmetrics`) |
-| LLM | `gen_ai.client.operation.duration`, `gen_ai.client.token.usage` | parcial (ver `llm.md`) |
+| HTTP server | `http.server.request.duration` | ✓ |
+| HTTP client | `http.client.request.duration` | ✓ |
+| gRPC server/client | `rpc.server.duration` / `rpc.client.duration` | ✓ (names under review in semconv; check the version) |
+| Database client | `db.client.operation.duration`, `db.client.connection.count` | ✓ in most drivers |
+| Messaging | `messaging.client.operation.duration`, `messaging.process.duration`, `messaging.client.sent.messages`, `messaging.client.consumed.messages` | partial |
+| Runtime | memory, GC, threads/goroutines, event loop lag (names per language) | ✓ with runtime instrumentation |
+| Process/host | CPU, memory, descriptors | through the Collector (`hostmetrics`) |
+| LLM | `gen_ai.client.operation.duration`, `gen_ai.client.token.usage` | partial (see `llm.md`) |
 
-O inventário de quais pontos o serviço tem está em `coverage.md`.
+The inventory of which points the service has is in `coverage.md`.
 
-## 8. Métricas de negócio
+## 8. Business metrics
 
-São as que respondem "o produto está funcionando?" mesmo quando a técnica diz que sim. Escolha pelas jornadas críticas e por decisões que alguém toma com elas.
+These answer "is the product working?" even when the technical side says it is. Choose them by the critical journeys and by the decisions someone makes with them.
 
-- **E-commerce:** `checkout.orders.created`, `checkout.payments.declined` (com `checkout.decline.reason` limitado), `checkout.cart.value` (histograma, unidade de moeda).
-- **SaaS:** `auth.logins` (com `auth.result`), `billing.subscriptions.started`, `app.exports.completed`.
-- **LLM:** tokens, custo, latência por modelo (ver `llm.md`).
+- **E-commerce:** `checkout.orders.created`, `checkout.payments.declined` (with a limited `checkout.decline.reason`), `checkout.cart.value` (histogram, currency unit).
+- **SaaS:** `auth.logins` (with `auth.result`), `billing.subscriptions.started`, `app.exports.completed`.
+- **LLM:** tokens, cost, latency per model (see `llm.md`).
 
-Erros de negócio (pagamento recusado, validação) vivem aqui, não em `error.type` — não consomem error budget (ver `errors.md`).
+Business errors (payment declined, validation) live here, not in `error.type` — they do not consume error budget (see `errors.md`).
 
 ## 9. Exemplars
 
-Um exemplar é um ponto da métrica que carrega o `trace_id` de uma medição real. No dashboard, clicar num pico de latência leva ao trace daquela requisição. Ative quando o backend suportar (Prometheus/Grafana/Mimir/Tempo, Datadog, Honeycomb…). No SDK OTel, exemplars são coletados por padrão quando há span ativo e o sampler o amostrou (`OTEL_METRICS_EXEMPLAR_FILTER=trace_based`). Para Prometheus, o scrape precisa usar o formato OpenMetrics.
+An exemplar is a point in the metric that carries the `trace_id` of a real measurement. On the dashboard, clicking a latency spike takes you to the trace of that request. Enable it when the backend supports it (Prometheus/Grafana/Mimir/Tempo, Datadog, Honeycomb…). In the OTel SDK, exemplars are collected by default when there is an active span and the sampler sampled it (`OTEL_METRICS_EXEMPLAR_FILTER=trace_based`). For Prometheus, the scrape has to use the OpenMetrics format.
 
 ## 10. Push vs pull
 
-- **Pull (scrape Prometheus)** — a aplicação expõe `/metrics`; o servidor coleta. Simples, descobre alvos via k8s.
-- **Push (OTLP)** — a aplicação envia ao Collector/backend. Padrão com SDK OTel.
-- **Jobs de vida curta** (cron, batch, serverless) morrem antes do próximo scrape: use OTLP push com `forceFlush`/`shutdown` ao final. Pushgateway só com ressalvas: guarda o último valor para sempre (dados velhos parecem atuais) e vira ponto único de falha.
+- **Pull (Prometheus scrape)** — the application exposes `/metrics`; the server collects. Simple, discovers targets through k8s.
+- **Push (OTLP)** — the application sends to the Collector/backend. Default with the OTel SDK.
+- **Short-lived jobs** (cron, batch, serverless) die before the next scrape: use OTLP push with `forceFlush`/`shutdown` at the end. Pushgateway only with caveats: it keeps the last value forever (old data looks current) and becomes a single point of failure.
 
-## 11. Projeto com métricas existentes
+## 11. Project with existing metrics
 
-- Mantenha o padrão existente (ex.: `http_requests_total` do cliente Prometheus). Consistência dentro do projeto vale mais que a semconv.
-- Nunca renomeie sem **plano de migração**: emita as duas por um período, migre dashboards e alertas, remova a antiga.
-- Métricas novas seguem a semconv só se o projeto já usa o SDK OTel; senão, siga a convenção do cliente em uso.
+- Keep the existing standard (e.g. the Prometheus client's `http_requests_total`). Consistency within the project is worth more than semconv.
+- Never rename without a **migration plan**: emit both for a period, migrate dashboards and alerts, remove the old one.
+- New metrics follow semconv only if the project already uses the OTel SDK; otherwise, follow the convention of the client in use.
 
-## 12. Testar e verificar métricas
+## 12. Testing and verifying metrics
 
-"Criei a métrica — como sei que está saindo certo?" Siga os seis passos em ordem; cada um pega um tipo de falha que o anterior não vê. Os comandos de cada stack estão em `languages/<linguagem>.md`, seção "Verificar localmente".
+"I created the metric — how do I know it is coming out right?" Follow the six steps in order; each one catches a type of failure the previous one does not see. The commands for each stack are in `languages/<language>.md`, "Verify locally" section.
 
-| # | Pergunta | Como verificar | Falha típica |
+| # | Question | How to verify | Typical failure |
 |---|---|---|---|
-| 1 | **Existe?** | exporter de console, endpoint `/metrics` (ou `/actuator/prometheus`), ou a stack local | instrumento criado mas SDK/registry não configurado; métrica criada só dentro do handler (aparece só depois da 1ª chamada) |
-| 2 | **Nome, tipo e unidade certos?** | linha `# TYPE` e o nome final exportado (`checkout_orders_created_total`, `..._seconds_bucket`) | `_total_total` (`MET-05`); counter virou gauge; unidade em ms (`MET-09`) |
-| 3 | **Distribuição completa?** | histograma com séries `_bucket{le=…}` e uma fronteira no limite do SLO | só `_count`/`_sum`/`_max` (`MET-10`); buckets em ms com unidade `s` (`MET-02`) |
-| 4 | **Tags e valores esperados?** | rótulos de cada série; valores dentro da lista do catálogo (`attributes.yaml`) | ID, path ou e-mail em label (`MET-01`, `ATR-01`); chaves diferentes no mesmo nome (`MET-11`) |
-| 5 | **O valor anda ao exercitar?** | chame o endpoint/job e veja o valor mudar (counter sobe 1, histograma ganha 1 em `_count`) | incremento no caminho errado (só no sucesso, nunca no erro); `error.type` ausente quando falha |
-| 6 | **Chega no backend, dentro do orçamento?** | `up{job=…}` e `rate(<métrica>[5m])` no Prometheus/Grafana; contagem de séries | alvo fora do scrape; temporality errada (`MET-07`); séries acima do orçamento (`cost-and-cardinality.md`) |
+| 1 | **Does it exist?** | console exporter, `/metrics` endpoint (or `/actuator/prometheus`), or the local stack | instrument created but SDK/registry not configured; metric created only inside the handler (it only appears after the 1st call) |
+| 2 | **Right name, type and unit?** | the `# TYPE` line and the final exported name (`checkout_orders_created_total`, `..._seconds_bucket`) | `_total_total` (`MET-05`); counter became a gauge; unit in ms (`MET-09`) |
+| 3 | **Complete distribution?** | histogram with `_bucket{le=…}` series and a boundary at the SLO threshold | only `_count`/`_sum`/`_max` (`MET-10`); buckets in ms with unit `s` (`MET-02`) |
+| 4 | **Expected tags and values?** | labels of each series; values within the catalog list (`attributes.yaml`) | ID, path or e-mail in a label (`MET-01`, `ATR-01`); different keys under the same name (`MET-11`) |
+| 5 | **Does the value move when exercised?** | call the endpoint/job and watch the value change (counter goes up by 1, histogram gains 1 in `_count`) | increment on the wrong path (only on success, never on error); `error.type` missing when it fails |
+| 6 | **Does it reach the backend, within budget?** | `up{job=…}` and `rate(<metric>[5m])` in Prometheus/Grafana; series count | target not being scraped; wrong temporality (`MET-07`); series above the budget (`cost-and-cardinality.md`) |
 
-Automatize o que der:
-- **Teste unitário** com leitor/registry em memória: execute a operação, colete e verifique nome, unidade, atributos e valor — inclusive no caminho de erro (código em `languages/`).
-- **`scripts/lint_metrics.py`** sobre as definições (`observability/metrics.yaml`) e `--scan src/` sobre o código: pega nome fora da convenção, unidade, buckets incoerentes, Timer sem histograma, labels de alta cardinalidade, tags inconsistentes e estouro de orçamento.
-- Na resposta, mostre a saída real dos passos que rodou (a linha da métrica no `/metrics`, a query) e diga quais **não** rodou.
+Automate what you can:
+- **Unit test** with an in-memory reader/registry: run the operation, collect and check name, unit, attributes and value — including on the error path (code in `languages/`).
+- **`scripts/lint_metrics.py`** on the definitions (`observability/metrics.yaml`) and `--scan src/` on the code: catches names outside the convention, units, inconsistent buckets, Timer without a histogram, high-cardinality labels, inconsistent tags and budget overruns.
+- In the response, show the real output of the steps you ran (the metric's line in `/metrics`, the query) and say which ones you did **not** run.
 
 ## 13. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `MET-01` (alta cardinalidade), `MET-02` (buckets em ms com unidade `s`), `MET-03` (latência média), `MET-04` (Summary), `MET-05` (`_total`/unidade à mão com SDK OTel), `MET-06` (renomear sem migração), `MET-07` (temporality errada), `MET-08` (counter Prometheus sem `_total`), `MET-09` (unidade fora da base com cliente Prometheus), `MET-10` (Timer do Micrometer sem histograma), `MET-11` (mesma métrica com tags diferentes), `CST-02` (histograma com buckets demais).
+Details in `anti-patterns.md`: `MET-01` (high cardinality), `MET-02` (buckets in ms with unit `s`), `MET-03` (average latency), `MET-04` (Summary), `MET-05` (`_total`/unit by hand with the OTel SDK), `MET-06` (renaming without migration), `MET-07` (wrong temporality), `MET-08` (Prometheus counter without `_total`), `MET-09` (non-base unit with a Prometheus client), `MET-10` (Micrometer Timer without a histogram), `MET-11` (same metric with different tags), `CST-02` (histogram with too many buckets).

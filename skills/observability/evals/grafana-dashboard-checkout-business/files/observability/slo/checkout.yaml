@@ -1,0 +1,93 @@
+# SLOs in the OpenSLO format (https://github.com/OpenSLO/OpenSLO) — source of truth.
+# SLOs of the checkout journey.
+#
+# - One document per SLO (separated by ---).
+# - observability/provisional: "true" until there are 2–4 weeks of data:
+#   conservative target, derived alerts only as tickets, review on the date given.
+# - The queries below are PromQL examples; replace them with the syntax of the backend in use (references/backends/).
+# - The latency threshold must match a bucket boundary of the histogram.
+
+apiVersion: openslo/v1
+kind: SLO
+metadata:
+  name: checkout-availability
+  displayName: Checkout — availability
+  annotations:
+    observability/owner: team-payments
+    observability/journey: checkout
+    observability/runbook: observability/runbooks/checkout-availability.md
+    observability/provisional: "true"
+    observability/review-date: "2027-01-15"
+    observability/error-budget-policy: |
+      Budget < 25%: more careful releases, prioritize reliability.
+      Budget exhausted: freeze non-urgent features; exceptions decided by engineering leadership.
+      Planned maintenance: does not consume budget.
+spec:
+  description: >-
+    Proportion of POST /checkout requests in production that return without a server error.
+    Valid = all except our own 429s, cancellations (499) and synthetic traffic. 4xx count as good.
+  service: checkout
+  indicator:
+    metadata:
+      name: checkout-good-requests
+    spec:
+      ratioMetric:
+        counter: true
+        good:
+          metricSource:
+            type: Prometheus
+            spec:
+              query: >-
+                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",deployment_environment_name="production",error_type=""}[{{.window}}]))
+        total:
+          metricSource:
+            type: Prometheus
+            spec:
+              query: >-
+                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",deployment_environment_name="production",http_response_status_code!~"429|499"}[{{.window}}]))
+  timeWindow:
+    - duration: 28d
+      isRolling: true
+  budgetingMethod: Occurrences
+  objectives:
+    - displayName: Availability
+      target: 0.995
+---
+apiVersion: openslo/v1
+kind: SLO
+metadata:
+  name: checkout-latency
+  displayName: Checkout — latency
+  annotations:
+    observability/owner: team-payments
+    observability/journey: checkout
+    observability/runbook: observability/runbooks/checkout-latency.md
+    observability/provisional: "true"
+spec:
+  description: Proportion of POST /checkout requests answered within 1 s (bucket boundary).
+  service: checkout
+  indicator:
+    metadata:
+      name: checkout-fast-requests
+    spec:
+      ratioMetric:
+        counter: true
+        good:
+          metricSource:
+            type: Prometheus
+            spec:
+              query: >-
+                sum(rate(http_server_request_duration_seconds_bucket{job="checkout",http_route="/checkout",deployment_environment_name="production",le="1"}[{{.window}}]))
+        total:
+          metricSource:
+            type: Prometheus
+            spec:
+              query: >-
+                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",deployment_environment_name="production"}[{{.window}}]))
+  timeWindow:
+    - duration: 28d
+      isRolling: true
+  budgetingMethod: Occurrences
+  objectives:
+    - displayName: Latency up to 1 s
+      target: 0.99

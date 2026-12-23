@@ -1,0 +1,23 @@
+{
+  "id": "7f3c2a10-0004-4c3e-9a51-000000000001",
+  "name": "shipping-429-retry-after",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/quotes"
+  },
+  "response": {
+    "status": 429,
+    "headers": {
+      "Content-Type": "application/json",
+      "Retry-After": "2"
+    },
+    "jsonBody": {
+      "error": "rate_limit_exceeded",
+      "message": "Quota exceeded, try again in 2 seconds"
+    }
+  },
+  "metadata": {
+    "description": "Quota exceeded. The client must respect Retry-After (or give up and use the fallback), never hammer with immediate retries."
+  }
+}

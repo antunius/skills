@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: node-trace-breaks-at-queue
+expected_outcome: |
+  Identifies that the context is not propagated through the messages (the publish wrapper builds the message without context
+  headers and the consumer extracts nothing); injects traceparent into the message headers in the producer (PRODUCER span) and extracts it in the
+  consumer, creating a CONSUMER span connected to the producer (link or parent), without switching tools; and explains how to verify.
+context:
+  scaffold_script: place-files.sh

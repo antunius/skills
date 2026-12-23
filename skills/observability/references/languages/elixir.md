@@ -1,19 +1,19 @@
 # Elixir / Erlang (BEAM)
 
-Frameworks foco: Phoenix, Ecto, Oban.
+Focus frameworks: Phoenix, Ecto, Oban.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11, contra opentelemetry.io/docs/languages/erlang e hexdocs.
-- **Versões:** `opentelemetry_api`, `opentelemetry`, `opentelemetry_exporter` 1.x (traces estáveis); **métricas e logs OTel na BEAM ainda experimentais**. Bibliotecas `opentelemetry_phoenix`, `opentelemetry_ecto`, `opentelemetry_oban`, `opentelemetry_bandit`/`opentelemetry_cowboy`, `opentelemetry_finch`/`opentelemetry_req`. Confira no Hex.
+- **Checked in:** 2026-11, against opentelemetry.io/docs/languages/erlang and hexdocs.
+- **Versions:** `opentelemetry_api`, `opentelemetry`, `opentelemetry_exporter` 1.x (stable traces); **OTel metrics and logs on the BEAM are still experimental**. Libraries `opentelemetry_phoenix`, `opentelemetry_ecto`, `opentelemetry_oban`, `opentelemetry_bandit`/`opentelemetry_cowboy`, `opentelemetry_finch`/`opentelemetry_req`. Check on Hex.
 - **Docs:** https://opentelemetry.io/docs/languages/erlang/ · https://hexdocs.pm/opentelemetry
 
-## 1. Detectar
+## 1. Detect
 
 - **Manifesto:** `mix.exs`, `mix.lock`.
-- **Instrumentação existente:** `opentelemetry*`, `:telemetry`, `telemetry_metrics`, `prom_ex`, `telemetry_metrics_prometheus`, `appsignal`, `new_relic_agent`, `sentry`.
-- **Entradas:** `router.ex` (`get "/users/:id"`), LiveView, `Oban.Worker`, consumers Broadway, `Quantum`.
-- **Saídas:** `Finch`, `Req`, `Tesla`, `HTTPoison`; Ecto; `Redix`; producers Broadway/Kafka; SDKs.
+- **Existing instrumentation:** `opentelemetry*`, `:telemetry`, `telemetry_metrics`, `prom_ex`, `telemetry_metrics_prometheus`, `appsignal`, `new_relic_agent`, `sentry`.
+- **Entries:** `router.ex` (`get "/users/:id"`), LiveView, `Oban.Worker`, Broadway consumers, `Quantum`.
+- **Exits:** `Finch`, `Req`, `Tesla`, `HTTPoison`; Ecto; `Redix`; Broadway/Kafka producers; SDKs.
 
 ## 2. Setup
 
@@ -23,7 +23,7 @@ Frameworks foco: Phoenix, Ecto, Oban.
 {:opentelemetry, "~> 1.0"},
 {:opentelemetry_api, "~> 1.0"},
 {:opentelemetry_phoenix, "~> 2.0"},
-{:opentelemetry_bandit, "~> 0.2"},      # ou opentelemetry_cowboy
+{:opentelemetry_bandit, "~> 0.2"},      # or opentelemetry_cowboy
 {:opentelemetry_ecto, "~> 1.0"},
 {:opentelemetry_oban, "~> 1.0"},
 
@@ -35,33 +35,33 @@ config :opentelemetry_exporter,
   otlp_protocol: :http_protobuf,
   otlp_endpoint: System.get_env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
 
-# application.ex — antes de iniciar o supervisor
+# application.ex — before starting the supervisor
 OpentelemetryBandit.setup()
 OpentelemetryPhoenix.setup(adapter: :bandit)
 OpentelemetryEcto.setup([:my_app, :repo])
 OpentelemetryOban.setup()
 ```
 
-(As opções de `setup` mudam entre versões — confira o README de cada pacote.) Em releases, `:opentelemetry` deve iniciar antes da aplicação (`releases: [my_app: [applications: [opentelemetry: :temporary]]]`).
+(The `setup` options change between versions — check each package's README.) In releases, `:opentelemetry` must start before the application (`releases: [my_app: [applications: [opentelemetry: :temporary]]]`).
 
 ## 3. Resource attributes
 
-`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, ou `config :opentelemetry, resource: [service: %{name: "checkout", version: "1.42.0"}]`.
+`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, or `config :opentelemetry, resource: [service: %{name: "checkout", version: "1.42.0"}]`.
 
-## 4. Auto-instrumentação
+## 4. Auto-instrumentation
 
-Na BEAM a instrumentação se apoia em eventos **`:telemetry`** que as bibliotecas emitem; os pacotes `opentelemetry_*` transformam esses eventos em spans.
+On the BEAM, instrumentation relies on **`:telemetry`** events emitted by the libraries; the `opentelemetry_*` packages turn those events into spans.
 
-| Tipo | Pacote | Observação |
+| Type | Package | Note |
 |---|---|---|
-| Servidor | `opentelemetry_phoenix` + `opentelemetry_bandit`/`_cowboy` | rota do router (`/users/:id`) |
-| Cliente HTTP | `opentelemetry_finch`, `opentelemetry_req`, `opentelemetry_tesla` | propagação: confira por pacote |
-| Banco | `opentelemetry_ecto` | |
-| Jobs | `opentelemetry_oban` | propaga contexto pelo job |
+| Server | `opentelemetry_phoenix` + `opentelemetry_bandit`/`_cowboy` | route from the router (`/users/:id`) |
+| HTTP client | `opentelemetry_finch`, `opentelemetry_req`, `opentelemetry_tesla` | propagation: check per package |
+| Database | `opentelemetry_ecto` | |
+| Jobs | `opentelemetry_oban` | propagates context through the job |
 
-## 5. Métricas
+## 5. Metrics
 
-O caminho estável na BEAM hoje é **`:telemetry` + `telemetry_metrics`** com um reporter (Prometheus via `PromEx`/`TelemetryMetricsPrometheus`, ou OTLP quando o SDK de métricas estabilizar). Defina as métricas com nomes e unidades da semconv:
+The stable path on the BEAM today is **`:telemetry` + `telemetry_metrics`** with a reporter (Prometheus through `PromEx`/`TelemetryMetricsPrometheus`, or OTLP once the metrics SDK stabilizes). Define the metrics with semconv names and units:
 
 ```elixir
 def metrics do
@@ -77,7 +77,7 @@ end
 :telemetry.execute([:checkout, :order, :created], %{count: 1}, %{payment_method: "pix"})
 ```
 
-Atributos (`tags`) seguem `attributes.md` — sem IDs.
+Attributes (`tags`) follow `attributes.md` — no IDs.
 
 ## 6. Traces
 
@@ -96,11 +96,11 @@ def authorize(order) do
 end
 ```
 
-Exceções: `Tracer.record_exception(e, __STACKTRACE__)` num `rescue`.
+Exceptions: `Tracer.record_exception(e, __STACKTRACE__)` in a `rescue`.
 
-**Propagação manual:** `:otel_propagator_text_map.inject([])` retorna a lista de headers; `:otel_propagator_text_map.extract(headers)` no consumidor, e crie o span com `links: [OpenTelemetry.link(...)]`.
+**Manual propagation:** `:otel_propagator_text_map.inject([])` returns the list of headers; `:otel_propagator_text_map.extract(headers)` in the consumer, and create the span with `links: [OpenTelemetry.link(...)]`.
 
-**Contexto por processo:** o contexto vive no dicionário do processo. **Um processo novo (`Task.async`, `spawn`, `GenServer.cast`) não herda.** Capture e reanexe:
+**Context per process:** the context lives in the process dictionary. **A new process (`Task.async`, `spawn`, `GenServer.cast`) does not inherit it.** Capture and reattach:
 
 ```elixir
 ctx = OpenTelemetry.Ctx.get_current()
@@ -110,48 +110,48 @@ Task.async(fn ->
 end)
 ```
 
-Ou use `OpentelemetryProcessPropagator.Task` (pacote `opentelemetry_process_propagator`).
+Or use `OpentelemetryProcessPropagator.Task` (package `opentelemetry_process_propagator`).
 
 ## 7. Logs
 
-`Logger` com formatter JSON (`LoggerJSON`) e metadados `trace_id`/`span_id` do span atual (pacote de metadados de logger do OTel ou processo que copia do contexto para `Logger.metadata`). Padrão: stdout + `filelog`.
+`Logger` with a JSON formatter (`LoggerJSON`) and `trace_id`/`span_id` metadata from the current span (OTel's logger metadata package or a process that copies from the context to `Logger.metadata`). Default: stdout + `filelog`.
 
-## 8. Erros
+## 8. Errors
 
-- Phoenix: a instrumentação registra exceções do endpoint; erros de domínio retornados como `{:error, _}` não são erro técnico (`errors.md`).
-- `error.type` = módulo da exceção (`inspect(e.__struct__)`) ou átomo do erro (`:timeout`).
-- Crashes de processo supervisionado: observe reinícios via `:telemetry` / logs do supervisor.
+- Phoenix: the instrumentation records endpoint exceptions; domain errors returned as `{:error, _}` are not technical errors (`errors.md`).
+- `error.type` = exception module (`inspect(e.__struct__)`) or the error atom (`:timeout`).
+- Crashes of supervised processes: observe restarts through `:telemetry` / supervisor logs.
 
-## 9. Convivência
+## 9. Coexistence
 
-`PromEx`/`telemetry_metrics_prometheus` existentes: mantenha. APMs proprietários (AppSignal, New Relic) também consomem `:telemetry` — evite spans duplicados.
+Existing `PromEx`/`telemetry_metrics_prometheus`: keep them. Proprietary APMs (AppSignal, New Relic) also consume `:telemetry` — avoid duplicated spans.
 
-## 10. Desligar com segurança
+## 10. Shutting down safely
 
-O `:opentelemetry` faz flush ao parar a aplicação; em scripts/`mix` tasks, chame `:otel_tracer_provider.force_flush()` antes de sair.
+`:opentelemetry` flushes when the application stops; in scripts/`mix` tasks, call `:otel_tracer_provider.force_flush()` before exiting.
 
-## 11. Testes
+## 11. Tests
 
 ```elixir
 # config/test.exs
 config :opentelemetry, traces_exporter: :none
-# no teste
+# in the test
 :otel_simple_processor.set_exporter(:otel_exporter_pid, self())
 authorize(order)
 assert_receive {:span, span(name: "checkout.payment.authorize")}
 ```
 
-(`span/1` via `Record.defrecord` a partir de `opentelemetry/include/otel_span.hrl`.)
+(`span/1` through `Record.defrecord` from `opentelemetry/include/otel_span.hrl`.)
 
-## 12. Armadilhas
+## 12. Pitfalls
 
-- Processos novos perdem contexto (seção 6) — o erro mais comum.
-- Rotas com parâmetro: use a rota do router (`/users/:id`), não o path.
-- Ordem de inicialização em releases (seção 2).
+- New processes lose context (section 6) — the most common mistake.
+- Routes with parameters: use the router's route (`/users/:id`), not the path.
+- Startup order in releases (section 2).
 
-## 13. Verificar localmente
+## 13. Verify locally
 
-Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+For one specific metric, follow the six steps in `metrics.md` §12 (exists → name/type/unit → distribution → tags → value moves → reaches the backend); the commands below cover steps 1–5.
 
 ```bash
 OTEL_TRACES_EXPORTER=console iex -S mix phx.server

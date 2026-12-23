@@ -1,39 +1,39 @@
-# OpenTelemetry Collector — AGENTE (um por host/pod). Distribuição: contrib, versão FIXADA.
-# Copie para observability/collector/otel-collector.yaml. Referência: references/collector.md
-# Validar: otelcol-contrib validate --config=otel-collector.yaml
+# OpenTelemetry Collector — AGENT (one per host/pod). Distribution: contrib, PINNED version.
+# Copy to observability/collector/otel-collector.yaml. Reference: references/collector.md
+# Validate: otelcol-contrib validate --config=otel-collector.yaml
 #
-# Fluxo: apps → (OTLP) → agente → enriquece, filtra, redige, deriva métricas de spans → gateway ou backend.
-# A amostragem (tail sampling) fica no GATEWAY (otel-collector-gateway.yaml); por isso o spanmetrics
-# roda AQUI, antes de qualquer amostragem.
+# Flow: apps → (OTLP) → agent → enriches, filters, redacts, derives metrics from spans → gateway or backend.
+# Sampling (tail sampling) lives in the GATEWAY (otel-collector-gateway.yaml); that is why spanmetrics
+# runs HERE, before any sampling.
 #
-# Variáveis de ambiente esperadas:
-#   OTLP_EXPORT_ENDPOINT   destino (gateway ou backend), ex.: otel-gateway:4317
-#   OTLP_EXPORT_INSECURE   "true" só em dev/rede local
+# Expected environment variables:
+#   OTLP_EXPORT_ENDPOINT   destination (gateway or backend), e.g. otel-gateway:4317
+#   OTLP_EXPORT_INSECURE   "true" only in dev/local network
 #   DEPLOYMENT_ENVIRONMENT production | staging | dev
 
 extensions:
   health_check:
-    endpoint: 0.0.0.0:13133                 # probe do orquestrador; não exponha fora do cluster
+    endpoint: 0.0.0.0:13133                 # orchestrator probe; do not expose outside the cluster
   file_storage:
-    directory: /var/lib/otelcol/queue       # fila persistente: sobrevive a restart (monte um volume)
+    directory: /var/lib/otelcol/queue       # persistent queue: survives a restart (mount a volume)
 
 receivers:
   otlp:
     protocols:
       grpc:
-        endpoint: 0.0.0.0:4317              # em k8s/docker precisa ouvir na rede do pod/container;
-      http:                                  # nunca exponha 4317/4318 à internet (Service interno apenas).
-        endpoint: 0.0.0.0:4318              # em máquina de dev sem container: 127.0.0.1
+        endpoint: 0.0.0.0:4317              # in k8s/docker it must listen on the pod/container network;
+      http:                                  # never expose 4317/4318 to the internet (internal Service only).
+        endpoint: 0.0.0.0:4318              # on a dev machine without containers: 127.0.0.1
 
-  # Logs dos containers lidos do disco (padrão de logs: JSON no stdout).
+  # Container logs read from disk (default for logs: JSON on stdout).
   filelog:
     include: [/var/log/pods/*/*/*.log]
-    exclude: [/var/log/pods/*/otel-collector*/*.log]   # não leia os próprios logs
+    exclude: [/var/log/pods/*/otel-collector*/*.log]   # do not read your own logs
     start_at: end
     include_file_path: true
     operators:
-      - type: container                     # entende o formato de log do runtime (containerd/docker/cri-o)
-      - type: json_parser                   # o corpo é JSON da aplicação
+      - type: container                     # understands the runtime's log format (containerd/docker/cri-o)
+      - type: json_parser                   # the body is the application's JSON
         if: 'body matches "^\\{"'
         parse_from: body
         parse_to: attributes
@@ -54,26 +54,26 @@ receivers:
       load: {}
 
 processors:
-  # 1) SEMPRE o primeiro: recusa dados perto do limite de memória em vez de morrer por OOM.
+  # 1) ALWAYS first: refuses data near the memory limit instead of dying from OOM.
   memory_limiter:
     check_interval: 1s
     limit_percentage: 80
     spike_limit_percentage: 20
 
-  # 2) Enriquecimento: host/cloud e (em k8s) pod, namespace, deployment.
+  # 2) Enrichment: host/cloud and (on k8s) pod, namespace, deployment.
   resourcedetection:
-    detectors: [env, system]                # acrescente eks, ecs, gcp, aks, azure… conforme o ambiente
+    detectors: [env, system]                # add eks, ecs, gcp, aks, azure… depending on the environment
     timeout: 5s
-  # k8sattributes:                          # habilite em k8s (precisa de RBAC para ler pods)
+  # k8sattributes:                          # enable on k8s (needs RBAC to read pods)
   #   extract:
   #     metadata: [k8s.namespace.name, k8s.pod.name, k8s.deployment.name, k8s.node.name]
   resource/env:
     attributes:
       - key: deployment.environment.name
         value: ${env:DEPLOYMENT_ENVIRONMENT}
-        action: insert                      # não sobrescreve o que a app já definiu
+        action: insert                      # does not overwrite what the app already set
 
-  # 3) Filtro, redação, transformação.
+  # 3) Filter, redaction, transformation.
   filter/healthchecks:
     error_mode: ignore
     traces:
@@ -97,19 +97,19 @@ processors:
     error_mode: ignore
     metric_statements:
       - context: datapoint
-        statements:                         # segunda barreira contra alta cardinalidade em métricas
+        statements:                         # second barrier against high cardinality in metrics
           - delete_key(attributes, "url.path")
           - delete_key(attributes, "url.full")
           - delete_key(attributes, "user.id")
           - delete_key(attributes, "session.id")
 
-  # 4) SEMPRE o último antes de exportar.
+  # 4) ALWAYS last before exporting.
   batch:
     send_batch_size: 8192
     timeout: 5s
 
 connectors:
-  # RED a partir de spans, ANTES da amostragem (que acontece no gateway).
+  # RED from spans, BEFORE sampling (which happens in the gateway).
   spanmetrics:
     histogram:
       explicit:
@@ -131,13 +131,13 @@ exporters:
     retry_on_failure:
       enabled: true
   debug:
-    verbosity: basic                        # "detailed" para depurar; tire do pipeline em produção
+    verbosity: basic                        # "detailed" to debug; take it out of the pipeline in production
 
 service:
   extensions: [health_check, file_storage]
   telemetry:
     metrics:
-      level: normal                         # métricas do próprio Collector (aceitos, recusados, falhas, fila)
+      level: normal                         # the Collector's own metrics (accepted, refused, failures, queue)
   pipelines:
     traces:
       receivers: [otlp]

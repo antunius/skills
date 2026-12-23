@@ -1,0 +1,21 @@
+{
+  "id": "7f3c2a10-0010-4c3e-9a51-000000000002",
+  "name": "saga-payment-declined",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/charges"
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "error": "card_declined"
+    }
+  },
+  "metadata": {
+    "description": "The middle step refuses for good: the saga must undo the previous ones. Change to 503 to test the other path (transient: repeats with the same key and completes when the partner comes back)."
+  }
+}

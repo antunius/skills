@@ -1,71 +1,71 @@
-# AWS: CloudWatch e X-Ray
+# AWS: CloudWatch and X-Ray
 
-Para Amazon Managed Service for Prometheus + Amazon Managed Grafana, use `prometheus-grafana.md`.
+For Amazon Managed Service for Prometheus + Amazon Managed Grafana, use `prometheus-grafana.md`.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11 (de memória do produto; a AWS vem ampliando a ingestão OTLP nativa — confira a documentação atual de CloudWatch/X-Ray e ADOT).
+- **Checked in:** 2026-11 (from product knowledge; AWS has been expanding native OTLP ingestion — check the current CloudWatch/X-Ray and ADOT documentation).
 - **Docs:** https://aws-otel.github.io/ · https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Application-Monitoring-Sections.html
 
-## 1. Detectar
+## 1. Detect
 
-`aws-otel-collector`/ADOT, CloudWatch Agent (`amazon-cloudwatch-agent.json`), `aws-xray-sdk`, EMF em logs (`_aws` no JSON), Lambda layers ADOT, Terraform `aws_cloudwatch_*`, `aws_xray_*`, Application Signals habilitado.
+`aws-otel-collector`/ADOT, CloudWatch Agent (`amazon-cloudwatch-agent.json`), `aws-xray-sdk`, EMF in logs (`_aws` in the JSON), ADOT Lambda layers, Terraform `aws_cloudwatch_*`, `aws_xray_*`, Application Signals enabled.
 
-## 2. Envio
+## 2. Sending
 
-- **ADOT** (AWS Distro for OpenTelemetry): Collector e SDKs com componentes AWS (exporters `awsxray`, `awsemf`, autenticação SigV4, detectores EC2/ECS/EKS/Lambda).
-- **Traces:** X-Ray (exporter `awsxray`, ou o endpoint OTLP do X-Ray quando disponível na região — confira).
-- **Métricas:** `awsemf` (Embedded Metric Format: métricas dentro de logs estruturados) ou CloudWatch Agent; Prometheus gerenciado como alternativa.
-- **Logs:** CloudWatch Logs (driver do container, Fluent Bit, ou exporter).
-- **Lambda:** layer ADOT/extension faz o flush por invocação.
+- **ADOT** (AWS Distro for OpenTelemetry): Collector and SDKs with AWS components (`awsxray`, `awsemf` exporters, SigV4 authentication, EC2/ECS/EKS/Lambda detectors).
+- **Traces:** X-Ray (`awsxray` exporter, or the X-Ray OTLP endpoint when available in the region — check).
+- **Metrics:** `awsemf` (Embedded Metric Format: metrics inside structured logs) or CloudWatch Agent; managed Prometheus as an alternative.
+- **Logs:** CloudWatch Logs (container driver, Fluent Bit, or exporter).
+- **Lambda:** the ADOT layer/extension flushes per invocation.
 
-## 3. Peculiaridades do modelo de dados
+## 3. Data model peculiarities
 
-- **Métricas:** cada combinação de dimensões é uma métrica cobrada; máximo de dimensões por métrica (30). Escolha dimensões com muito cuidado (`attributes.md`).
-- **Histogramas OTel → EMF:** viram estatísticas (min/max/sum/count) ou valores; percentis nativos só com métricas de alta resolução/estatísticas percentuais — confira o mapeamento do `awsemf`.
-- **X-Ray:** propagação própria (`X-Amzn-Trace-Id`); use propagator composto `tracecontext,baggage,xray` para atravessar serviços AWS (API Gateway, Lambda, SQS). IDs W3C são suportados nas versões atuais.
-- **Application Signals:** gera RED e SLOs a partir de spans de serviços instrumentados com ADOT/CloudWatch Agent.
+- **Metrics:** every combination of dimensions is a billed metric; maximum of 30 dimensions per metric. Choose dimensions very carefully (`attributes.md`).
+- **OTel histograms → EMF:** become statistics (min/max/sum/count) or values; native percentiles only with high-resolution metrics/percentile statistics — check the `awsemf` mapping.
+- **X-Ray:** its own propagation (`X-Amzn-Trace-Id`); use the composite propagator `tracecontext,baggage,xray` to cross AWS services (API Gateway, Lambda, SQS). W3C IDs are supported in current versions.
+- **Application Signals:** generates RED and SLOs from spans of services instrumented with ADOT/CloudWatch Agent.
 
-## 4. Receitas de query
+## 4. Query recipes
 
 ```sql
--- 1/2/3. CloudWatch Metrics Insights (sintaxe SQL)
+-- 1/2/3. CloudWatch Metrics Insights (SQL syntax)
 SELECT SUM(RequestCount) FROM SCHEMA("Checkout", Service, Route) GROUP BY Route
-SELECT AVG(Latency) FROM SCHEMA("Checkout", Service) WHERE Service = 'checkout'   -- percentis: use estatísticas p95/p99 no gráfico
+SELECT AVG(Latency) FROM SCHEMA("Checkout", Service) WHERE Service = 'checkout'   -- percentiles: use the p95/p99 statistics in the chart
 ```
 
 ```
-# 8. Logs de um trace (Logs Insights)
+# 8. Logs of a trace (Logs Insights)
 fields @timestamp, @message
 | filter trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
 | sort @timestamp asc
 
-# 2. Taxa de erro a partir de logs EMF/wide events
+# 2. Error rate from EMF logs/wide events
 stats count(*) as total, sum(error) as errors by bin(5m)
 | eval error_rate = errors / total
 ```
 
-- **9. Traces por atributo:** X-Ray / Transaction Search com filtros por anotação (`annotation.http_route = "/checkout"`), `service("checkout") { fault = true }`.
+- **9. Traces by attribute:** X-Ray / Transaction Search with annotation filters (`annotation.http_route = "/checkout"`), `service("checkout") { fault = true }`.
 - **SLI/burn rate:** Application Signals SLOs.
-- **Cardinalidade:** contagem de métricas por namespace no console; custos no Cost Explorer por "CW:MetricMonitorUsage".
+- **Cardinality:** metric count per namespace in the console; costs in Cost Explorer under "CW:MetricMonitorUsage".
 
-## 5. SLO e alertas
+## 5. SLO and alerts
 
-- **Application Signals SLOs:** sobre latência/disponibilidade de operações; janelas rolling ou de calendário; alarmes de burn rate.
-- **CloudWatch Alarms:** sobre métricas ou Metrics Insights; **composite alarms** para reduzir ruído; `TreatMissingData` para ausência; SNS → PagerDuty/Opsgenie/Chatbot.
-- **Como aplicar:** Terraform `aws_cloudwatch_metric_alarm`, `aws_cloudwatch_composite_alarm`, `aws_applicationsignals_service_level_objective` (confira o nome do recurso na versão do provider), CloudFormation/CDK.
+- **Application Signals SLOs:** on latency/availability of operations; rolling or calendar windows; burn rate alarms.
+- **CloudWatch Alarms:** on metrics or Metrics Insights; **composite alarms** to reduce noise; `TreatMissingData` for absence; SNS → PagerDuty/Opsgenie/Chatbot.
+- **How to apply:** Terraform `aws_cloudwatch_metric_alarm`, `aws_cloudwatch_composite_alarm`, `aws_applicationsignals_service_level_objective` (check the resource name in your provider version), CloudFormation/CDK.
 
 ## 6. Dashboards
 
-CloudWatch Dashboards (JSON, Terraform `aws_cloudwatch_dashboard`) ou Amazon Managed Grafana com data sources CloudWatch/X-Ray.
+CloudWatch Dashboards (JSON, Terraform `aws_cloudwatch_dashboard`) or Amazon Managed Grafana with CloudWatch/X-Ray data sources.
 
-## 7. Custo e uso
+## 7. Cost and usage
 
-Cobrança por **métrica custom** (cada combinação de dimensões), chamadas de API, **GB de logs ingeridos** e armazenados, consultas Logs Insights (GB escaneados), traces registrados/recuperados. Logs EMF cobram como logs + métricas. Retenção de log groups: defina sempre (padrão é "nunca expira").
+Billed by **custom metric** (each combination of dimensions), API calls, **GB of logs ingested** and stored, Logs Insights queries (GB scanned), traces recorded/retrieved. EMF logs are billed as logs + metrics. Log group retention: always set it (the default is "never expire").
 
-## 8. Limites e armadilhas
+## 8. Limits and pitfalls
 
-- Dimensão de alta cardinalidade em métrica custom → custo explode.
-- Log groups sem retenção configurada.
-- Propagação quebrada ao passar por serviços AWS sem o propagator X-Ray.
-- Lambda sem flush (sem layer/extension) → telemetria perdida.
+- High-cardinality dimension in a custom metric → cost explodes.
+- Log groups without retention configured.
+- Broken propagation when crossing AWS services without the X-Ray propagator.
+- Lambda without a flush (no layer/extension) → lost telemetry.

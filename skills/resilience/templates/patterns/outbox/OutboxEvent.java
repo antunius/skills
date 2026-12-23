@@ -1,4 +1,4 @@
-package com.exemplo.app.outbox; // AJUSTE
+package com.example.app.outbox; // ADJUST
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -12,15 +12,15 @@ import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
 /**
- * Linha do outbox (Hibernate 6 / Spring Boot 3). Salve com o repositório JPA DENTRO da mesma
- * transação que altera o agregado:
+ * Outbox row (Hibernate 6 / Spring Boot 3). Save it with the JPA repository INSIDE the same
+ * transaction that changes the aggregate:
  *
  * <pre>
  * &#64;Transactional
- * public Pedido criar(NovoPedido cmd) {
- *     var pedido = pedidos.save(Pedido.de(cmd));
- *     outbox.save(OutboxEvent.of("pedido", pedido.getId().toString(), "PedidoCriado", json(pedido)));
- *     return pedido; // nenhum kafkaTemplate.send aqui
+ * public Order create(NewOrder cmd) {
+ *     var order = orders.save(Order.from(cmd));
+ *     outbox.save(OutboxEvent.of("order", order.getId().toString(), "OrderCreated", json(order)));
+ *     return order; // no kafkaTemplate.send here
  * }
  * </pre>
  */

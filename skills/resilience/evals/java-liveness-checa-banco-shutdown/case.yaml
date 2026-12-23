@@ -1,9 +1,0 @@
-schema_version: "1.1"
-name: java-liveness-checa-banco-shutdown
-expected_outcome: |
-  Identifica que o grupo de liveness inclui `db` (banco piscando faz o kubelet reiniciar todos os pods) e que não há graceful
-  shutdown nem preStop (SIGTERM corta requisições em andamento e o pod sai do Service tarde); deixa liveness sem dependências e
-  readiness com db, configura server.shutdown=graceful + spring.lifecycle.timeout-per-shutdown-phase, adiciona preStop e
-  terminationGracePeriodSeconds coerentes no deployment e propõe cenário de SIGTERM durante carga e de banco fora.
-context:
-  scaffold_script: place-files.sh

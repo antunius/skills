@@ -1,0 +1,50 @@
+# Dual write with the broker down: writing to the database and publishing to Kafka in separate steps.
+# Domain: references/faults/consistency.md
+# Without protection: with Kafka stopped, either the POST fails after writing (order without an event) or it hangs on
+# max.block.ms; or it publishes and the commit fails (event without an order).
+# With protection: transactional outbox (templates/patterns/outbox): the POST only writes order + outbox in the same
+# transaction and the relay publishes when the broker comes back.
+name: dual-write-broker-down
+description: "Kafka stopped while orders are created; no order without an event and no event without an order after the broker comes back"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With Kafka stopped, POST /orders keeps error < 1% and p99 < 1000 ms, and within 30 s after the broker comes back 0 orders are without a published event and 0 events are without an order"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: docker
+    action: stop
+    container: chaos-kafka                         # ADJUST
+    when: before
+    undo: true                                     # docker start at the end
+load:
+  method: POST
+  path: /orders                                    # ADJUST
+  headers: {Content-Type: application/json}
+  body: {customerId: c-dw-1, amount: 100}          # ADJUST
+  requests: 200
+  concurrency: 10
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 1000
+  expect_status: [200, 201]
+invariants:
+  - name: no order without an outbox record
+    sql: "select count(*) from orders p where p.customer_id = 'c-dw-1' and not exists (select 1 from outbox o where o.aggregate_type = 'order' and o.aggregate_id = cast(p.id as varchar))"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: no orphan event (outbox without an order)
+    sql: "select count(*) from outbox o where o.aggregate_type = 'order' and not exists (select 1 from orders p where cast(p.id as varchar) = o.aggregate_id)"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: outbox drained within 30 s after the broker comes back
+    command: "sleep 30; psql postgresql://app:app@localhost:5432/app -tAc \"select count(*) from outbox where published_at is null\""   # ADJUST
+    expect: 0

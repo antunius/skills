@@ -1,22 +1,22 @@
-# Definições das métricas próprias do serviço — copie para observability/metrics.yaml.
-# Lido por scripts/lint_metrics.py (nomes, unidades, buckets, atributos, orçamento de cardinalidade).
-# Métricas da auto-instrumentação não precisam estar aqui, a menos que você queira estimar o custo delas.
+# Definitions of the service's own metrics — copy to observability/metrics.yaml.
+# Read by scripts/lint_metrics.py (names, units, buckets, attributes, cardinality budget).
+# Auto-instrumentation metrics do not need to be here, unless you want to estimate their cost.
 #
 #   python scripts/lint_metrics.py observability/metrics.yaml
 #
-# target: otel        → SDK OpenTelemetry com semconv (nomes com ponto, unidade no metadado)
-#         prometheus  → cliente Prometheus direto (nomes com _, counters com _total, unidade no nome)
-# attributes: atributo → cardinalidade estimada (número de valores distintos) ou "unbounded"
+# target: otel        → OpenTelemetry SDK with semconv (dotted names, unit in the metadata)
+#         prometheus  → direct Prometheus client (names with _, counters with _total, unit in the name)
+# attributes: attribute → estimated cardinality (number of distinct values) or "unbounded"
 
 service: checkout
 target: otel
-instances: 20            # réplicas típicas, para estimar séries
+instances: 20            # typical replicas, to estimate series
 
 metrics:
   - name: checkout.payment.duration
     type: histogram      # counter | updowncounter | gauge | histogram
     unit: s
-    description: Tempo para autorizar o pagamento
+    description: Time to authorize the payment
     buckets: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]
     attributes:
       checkout.payment.method: 4
@@ -25,7 +25,7 @@ metrics:
   - name: checkout.orders.created
     type: counter
     unit: "{order}"
-    description: Pedidos criados
+    description: Orders created
     attributes:
       checkout.payment.method: 4
       tenant.tier: 3
@@ -33,13 +33,13 @@ metrics:
   - name: checkout.payments.declined
     type: counter
     unit: "{payment}"
-    description: Pagamentos recusados (erro de negócio — não consome error budget)
+    description: Payments declined (business error — does not consume error budget)
     attributes:
       checkout.decline.reason: 4
 
   - name: reports.nightly.last_success
     type: gauge
     unit: s
-    description: Unix time do último sucesso do relatório noturno
+    description: Unix time of the nightly report's last success
     attributes:
       job.name: 1

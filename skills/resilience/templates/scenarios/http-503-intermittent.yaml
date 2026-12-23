@@ -1,0 +1,43 @@
+# Intermittent 503 (half of the calls fail). Domain: references/faults/http-dependency.md
+# Without protection: half of the checkouts fail. With protection: retry with backoff + jitter absorbs the
+# transient failure (the shipping endpoint is a query, therefore idempotent), within the time budget.
+name: http-503-intermittent
+description: "WireMock alternates 503 and 200 for shipping; the retry must absorb it without exceeding the budget"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With 50% of 503 from shipping, POST /checkout has error < 1% and p99 < 2000 ms, with at most 2 attempts per call"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 0.6
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: wiremock
+    url: http://localhost:8089
+    # File with two stubs (failure and success) in a stateful scenario; path relative to THIS file.
+    mapping_file: ../wiremock/mappings/shipping-503-intermittent.json
+load:
+  method: POST
+  path: /checkout                                  # ADJUST
+  headers: {Content-Type: application/json}
+  body: {customerId: c-1, items: [{sku: SKU-1, quantity: 1}], zip: "01001000"}   # ADJUST
+  requests: 200
+  concurrency: 10
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 2000
+  expect_status: [200, 201]
+invariants:
+  - name: no order created without shipping
+    sql: "select count(*) from orders where shipping_amount is null and created_at > now() - interval '10 minutes'"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: retry did not multiply calls (up to 2 per checkout, 200 checkouts)
+    http: "GET http://localhost:8080/actuator/metrics/http.client.requests?tag=uri:/quotes"   # ADJUST: uri of the shipping client
+    json_path: measurements.0.value
+    expect_max: 400

@@ -1,17 +1,17 @@
-# SLOs no formato OpenSLO (https://github.com/OpenSLO/OpenSLO) — fonte de verdade.
-# Copie para observability/slo/<jornada>.yaml e ajuste. Referência: references/slo.md
+# SLOs in the OpenSLO format (https://github.com/OpenSLO/OpenSLO) — source of truth.
+# Copy to observability/slo/<journey>.yaml and adjust. Reference: references/slo.md
 #
-# - Um documento por SLO (separados por ---).
-# - observability/provisional: "true" enquanto não houver 2–4 semanas de dados:
-#   meta conservadora, alertas derivados só como ticket, revisar na data indicada.
-# - As queries abaixo são exemplos em PromQL; troque pela sintaxe do backend em uso (references/backends/).
-# - O limite de latência precisa coincidir com uma fronteira de bucket do histograma.
+# - One document per SLO (separated by ---).
+# - observability/provisional: "true" until there are 2–4 weeks of data:
+#   conservative target, derived alerts only as tickets, review on the date given.
+# - The queries below are PromQL examples; replace them with the syntax of the backend in use (references/backends/).
+# - The latency threshold must match a bucket boundary of the histogram.
 
 apiVersion: openslo/v1
 kind: SLO
 metadata:
   name: checkout-availability
-  displayName: Checkout — disponibilidade
+  displayName: Checkout — availability
   annotations:
     observability/owner: team-payments
     observability/journey: checkout
@@ -19,13 +19,13 @@ metadata:
     observability/provisional: "true"
     observability/review-date: "2027-01-15"
     observability/error-budget-policy: |
-      Budget < 25%: releases com mais cuidado, priorizar confiabilidade.
-      Budget esgotado: congelar features não urgentes; exceções decididas por <papel>.
-      Manutenção planejada: <consome | não consome> budget.
+      Budget < 25%: more careful releases, prioritize reliability.
+      Budget exhausted: freeze non-urgent features; exceptions decided by <role>.
+      Planned maintenance: <consumes | does not consume> budget.
 spec:
   description: >-
-    Proporção de requisições POST /checkout em produção que retornam sem erro do servidor.
-    Válidas = todas exceto 429 próprio, cancelamentos (499) e tráfego sintético. 4xx contam como boas.
+    Proportion of POST /checkout requests in production that return without a server error.
+    Valid = all except our own 429s, cancellations (499) and synthetic traffic. 4xx count as good.
   service: checkout
   indicator:
     metadata:
@@ -50,21 +50,21 @@ spec:
       isRolling: true
   budgetingMethod: Occurrences
   objectives:
-    - displayName: Disponibilidade
+    - displayName: Availability
       target: 0.995
 ---
 apiVersion: openslo/v1
 kind: SLO
 metadata:
   name: checkout-latency
-  displayName: Checkout — latência
+  displayName: Checkout — latency
   annotations:
     observability/owner: team-payments
     observability/journey: checkout
     observability/runbook: observability/runbooks/checkout-latency.md
     observability/provisional: "true"
 spec:
-  description: Proporção de requisições POST /checkout respondidas em até 1 s (fronteira de bucket).
+  description: Proportion of POST /checkout requests answered within 1 s (bucket boundary).
   service: checkout
   indicator:
     metadata:
@@ -89,5 +89,5 @@ spec:
       isRolling: true
   budgetingMethod: Occurrences
   objectives:
-    - displayName: Latência até 1 s
+    - displayName: Latency up to 1 s
       target: 0.99

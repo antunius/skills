@@ -1,117 +1,117 @@
-# Falhas de rede e infraestrutura
+# Network and infrastructure failures
 
-Falhas que não são de uma dependência específica, e sim do chão onde o serviço roda: rede particionada, DNS, certificados, configuração e relógio. São raras, duram pouco ou acontecem uma vez por ano (certificado), e por isso ninguém testa. Quando acontecem, derrubam tudo ao mesmo tempo. A maioria se injeta com `command` (Docker network, arquivos, variáveis de ambiente) ou com Toxiproxy em vários proxies de uma vez.
+Failures that do not belong to a specific dependency, but to the ground the service runs on: partitioned network, DNS, certificates, configuration and clock. They are rare, short-lived or happen once a year (certificate), and so nobody tests them. When they happen, they take everything down at the same time. Most are injected with `command` (Docker network, files, environment variables) or with Toxiproxy on several proxies at once.
 
-## Partição de rede
+## Network partition
 
-**Sintoma:** parte das instâncias enxerga uma dependência e parte não; erros só em uma réplica; conexões penduradas (pacotes descartados não geram RST, então o cliente espera o timeout inteiro); em Kafka, consumer expulso do grupo; em lock distribuído, dois donos.
+**Symptom:** some of the instances see a dependency and some do not; errors on a single replica only; hanging connections (dropped packets produce no RST, so the client waits for the whole timeout); in Kafka, a consumer expelled from the group; with a distributed lock, two owners.
 
-**Como injetar:** desconectar o contêiner da rede do compose (pacotes somem, sem RST), ou blackhole em todos os proxies de uma instância.
+**How to inject:** disconnect the container from the compose network (packets vanish, no RST), or blackhole every proxy of one instance.
 ```yaml
 faults:
   - type: command
     run: "docker network disconnect resilience_default app-2"
     undo: "docker network connect resilience_default app-2"
-load: {method: GET, path: /pedidos/p-1, requests: 500, concurrency: 20, client_timeout_s: 3}
+load: {method: GET, path: /orders/p-1, requests: 500, concurrency: 20, client_timeout_s: 3}
 ```
 
-**O que quebra sem proteção:** sem connect/read timeout, threads presas até o TCP desistir (minutos, pelas retransmissões do kernel); a réplica isolada continua "ready" porque a readiness não testa nada, e o balanceador manda tráfego para ela; lock por TTL no Redis sem fencing permite que a instância isolada continue achando que tem o lock.
+**What breaks without protection:** without connect/read timeouts, threads stuck until TCP gives up (minutes, because of the kernel's retransmissions); the isolated replica stays "ready" because readiness tests nothing, and the load balancer sends traffic to it; a TTL lock in Redis without fencing lets the isolated instance keep believing it holds the lock.
 
-**Padrão correto:** timeouts explícitos em todo I/O (`java-spring.md` §2) transformam partição em erro rápido; readiness com as dependências **essenciais** tira a instância isolada do balanceador (`instance-lifecycle.md`); idempotência e retry no cliente para a requisição ser refeita na outra réplica; operações que exigem exclusividade usam o banco (unique, update condicional, `for update`) ou fencing token, não só lock com TTL.
+**Correct pattern:** explicit timeouts on all I/O (`java-spring.md` §2) turn a partition into a fast error; readiness with the **essential** dependencies takes the isolated instance out of the load balancer (`instance-lifecycle.md`); idempotency and retry on the client so the request is redone on the other replica; operations that require exclusivity use the database (unique, conditional update, `for update`) or a fencing token, not only a lock with a TTL.
 
-**Erro comum ao aplicar:** testar só com `proxy-down` (conexão recusada é a partição "boazinha", o cliente descobre na hora); readiness checando a dependência com o mesmo timeout longo da aplicação (a probe também fica pendurada e o kubelet marca falha tarde).
+**Common mistake when applying it:** testing only with `proxy-down` (connection refused is the "friendly" partition, the client finds out right away); readiness checking the dependency with the application's same long timeout (the probe hangs too and the kubelet marks the failure late).
 
-**Como verificar:** com a partição, erro concentrado no tempo do timeout (não minutos); depois do `undo`, a réplica volta à readiness `UP` sozinha; invariantes de unicidade se havia lock/efeito em jogo.
+**How to verify:** with the partition, errors concentrated within the timeout's duration (not minutes); after the `undo`, the replica returns to readiness `UP` on its own; uniqueness invariants if a lock/effect was at stake.
 
-## DNS falhando
+## DNS failing
 
-**Sintoma:** `UnknownHostException` em rajada; ou o contrário: depois de a dependência mudar de IP (failover, novo pod, blue/green), o serviço continua batendo no IP antigo por muito tempo.
+**Symptom:** a burst of `UnknownHostException`; or the opposite: after the dependency changes IP (failover, new pod, blue/green), the service keeps hitting the old IP for a long time.
 
-**Como injetar:** parar o contêiner da dependência faz o DNS interno do Docker deixar de resolver o nome (NXDOMAIN, diferente do `proxy-down`, que recusa a conexão). Para IP que muda: recriar o contêiner com outro IP.
+**How to inject:** stopping the dependency's container makes Docker's internal DNS stop resolving the name (NXDOMAIN, unlike `proxy-down`, which refuses the connection). For a changing IP: recreate the container with another IP.
 ```yaml
 faults:
   - type: docker
     action: stop
-    container: frete-api
-load: {method: POST, path: /checkout, body: {pedidoId: p-1}, requests: 200, concurrency: 20}
+    container: shipping-api
+load: {method: POST, path: /checkout, body: {orderId: p-1}, requests: 200, concurrency: 20}
 ```
 
-**O que quebra sem proteção:** a JVM guarda resolução positiva por `networkaddress.cache.ttl` (30 s por padrão sem security manager; infinito em configurações antigas com security manager) e negativa por `networkaddress.cache.negative.ttl` (10 s); pools de conexão (Hikari, HTTP keep-alive, Lettuce) mantêm conexões para o IP antigo até fechá-las.
+**What breaks without protection:** the JVM caches positive resolution for `networkaddress.cache.ttl` (30 s by default without a security manager; infinite in old configurations with a security manager) and negative resolution for `networkaddress.cache.negative.ttl` (10 s); connection pools (Hikari, HTTP keep-alive, Lettuce) keep connections to the old IP until they close them.
 
-**Padrão correto:** TTL de DNS controlado e curto (`-Dsun.net.inetaddr.ttl=30` ou `networkaddress.cache.ttl` no `java.security`), coerente com o TTL do registro; conexões com vida máxima (Hikari `max-lifetime`, `maxLifeTime`/evict idle no pool HTTP) para reabrir e re-resolver; `UnknownHostException` tratado como falha transitória pelo CB/retry (é `ResourceAccessException` no `RestClient`); fallback igual ao de dependência fora.
+**Correct pattern:** controlled and short DNS TTL (`-Dsun.net.inetaddr.ttl=30` or `networkaddress.cache.ttl` in `java.security`), coherent with the record's TTL; connections with a maximum lifetime (Hikari `max-lifetime`, `maxLifeTime`/evict idle in the HTTP pool) to reopen and re-resolve; `UnknownHostException` treated as a transient failure by the CB/retry (it is a `ResourceAccessException` in `RestClient`); same fallback as for a dependency that is down.
 
-**Erro comum ao aplicar:** TTL 0 (cada requisição consulta o DNS, que vira gargalo e ponto de falha); pool HTTP sem limite de vida, então o TTL de DNS não adianta nada.
+**Common mistake when applying it:** TTL 0 (each request queries DNS, which becomes a bottleneck and a point of failure); an HTTP pool without a lifetime limit, so the DNS TTL achieves nothing.
 
-**Como verificar:** durante a falha, CB abre e fallback responde; ao voltar a dependência com outro IP, o serviço recupera em ≤ TTL de DNS + vida máxima da conexão.
+**How to verify:** during the failure, the CB opens and the fallback responds; when the dependency comes back with another IP, the service recovers in ≤ DNS TTL + maximum connection lifetime.
 
-## TLS / certificado expirado
+## TLS / expired certificate
 
-**Sintoma:** `SSLHandshakeException: PKIX path validation failed: … validity check failed` em 100% das chamadas a partir de um horário exato; ou, do lado servidor, todos os clientes falhando ao mesmo tempo.
+**Symptom:** `SSLHandshakeException: PKIX path validation failed: … validity check failed` on 100% of the calls from an exact time onwards; or, on the server side, all clients failing at the same time.
 
-**Como injetar:** subir a dependência (WireMock HTTPS) com um certificado vencido gerado localmente, ou confiável mas para outro host.
+**How to inject:** start the dependency (WireMock HTTPS) with an expired certificate generated locally, or one that is trusted but for another host.
 ```yaml
 faults:
   - type: command
-    run: "keytool -genkeypair -alias wm -keyalg RSA -keystore /tmp/expirado.jks -storepass senha123 -dname CN=localhost -startdate -2d -validity 1 && docker compose -f resilience/docker-compose.chaos.yaml run -d --name wiremock-tls -v /tmp/expirado.jks:/ks.jks -p 8443:8443 wiremock --https-port 8443 --https-keystore /ks.jks --keystore-password senha123"
+    run: "keytool -genkeypair -alias wm -keyalg RSA -keystore /tmp/expired.jks -storepass password123 -dname CN=localhost -startdate -2d -validity 1 && docker compose -f resilience/docker-compose.chaos.yaml run -d --name wiremock-tls -v /tmp/expired.jks:/ks.jks -p 8443:8443 wiremock --https-port 8443 --https-keystore /ks.jks --keystore-password password123"
     undo: "docker rm -f wiremock-tls"
 ```
 
-**O que quebra sem proteção:** tudo, de uma vez, e sem degradação possível: não é falha transitória, retry não ajuda.
+**What breaks without protection:** everything, all at once, and with no possible degradation: it is not a transient failure, retry does not help.
 
-**Padrão correto:** renovação automática (cert-manager, ACME) e alerta de expiração com antecedência (dias, via skill `observability`); Spring Boot 3.1+ SSL bundles (`spring.ssl.bundle.pem.<nome>`) e, no 3.2+, `reload-on-update: true` para trocar o certificado sem restart; truststore explícito por cliente em vez do global da JVM; erro de TLS classificado como **não** retryable e com alarme próprio.
+**Correct pattern:** automatic renewal (cert-manager, ACME) and an expiration alert ahead of time (days, through the `observability` skill); Spring Boot 3.1+ SSL bundles (`spring.ssl.bundle.pem.<name>`) and, on 3.2+, `reload-on-update: true` to change the certificate without a restart; an explicit truststore per client instead of the JVM's global one; TLS errors classified as **not** retryable and with their own alarm.
 
-**Erro comum ao aplicar:** desligar a verificação (`TrustAllStrategy`, `NoopHostnameVerifier`) "para destravar a produção" e esquecer lá; retry e CB tratando TLS como transitório (esconde a causa como "dependência instável").
+**Common mistake when applying it:** turning verification off (`TrustAllStrategy`, `NoopHostnameVerifier`) "to unblock production" and forgetting it there; retry and CB treating TLS as transient (hides the cause as an "unstable dependency").
 
-**Como verificar:** com o certificado vencido, a chamada falha rápido com erro classificado (log/métrica específicos), sem retry; teste de que a verificação continua ativa (certificado inválido **deve** falhar).
+**How to verify:** with the expired certificate, the call fails fast with a classified error (specific log/metric), without retry; a test that verification is still active (an invalid certificate **must** fail).
 
-## Config ou segredo ausente
+## Missing config or secret
 
-**Sintoma:** app sobe "saudável" e falha na primeira requisição que usa a config (`NullPointerException`, URL `null`, 401 por senha vazia); ou sobe com default de desenvolvimento em produção.
+**Symptom:** the app starts "healthy" and fails on the first request that uses the config (`NullPointerException`, `null` URL, 401 because of an empty password); or it starts with a development default in production.
 
-**Como injetar:** recriar a app sem a variável de ambiente.
+**How to inject:** recreate the app without the environment variable.
 ```yaml
 faults:
   - type: command
-    run: "docker compose -f resilience/docker-compose.chaos.yaml stop app && docker compose -f resilience/docker-compose.chaos.yaml run -d --name app-sem-config -e FRETE_API_KEY= -p 8080:8080 app"
-    undo: "docker rm -f app-sem-config && docker compose -f resilience/docker-compose.chaos.yaml start app"
+    run: "docker compose -f resilience/docker-compose.chaos.yaml stop app && docker compose -f resilience/docker-compose.chaos.yaml run -d --name app-no-config -e SHIPPING_API_KEY= -p 8080:8080 app"
+    undo: "docker rm -f app-no-config && docker compose -f resilience/docker-compose.chaos.yaml start app"
 hold_s: 30
 ```
 
-**O que quebra sem proteção:** `@Value("${frete.api-key:}")` com default vazio; config lida só no momento do uso; a readiness fica `UP` e recebe tráfego.
+**What breaks without protection:** `@Value("${shipping.api-key:}")` with an empty default; config read only at the moment of use; readiness stays `UP` and receives traffic.
 
-**Padrão correto:** fail-fast no startup: `@ConfigurationProperties` + `@Validated` com `@NotBlank`/`@NotNull` (a app não sobe, o deploy para e a versão anterior continua servindo); sem default para segredos; secret manager com falha explícita no boot.
+**Correct pattern:** fail-fast at startup: `@ConfigurationProperties` + `@Validated` with `@NotBlank`/`@NotNull` (the app does not start, the deploy stops and the previous version keeps serving); no default for secrets; a secret manager with an explicit failure at boot.
 
-**Erro comum ao aplicar:** default "seguro" que mascara a ausência (`localhost`, `changeme`); validar config em `@PostConstruct` de um bean `@Lazy` (só roda na primeira chamada).
+**Common mistake when applying it:** a "safe" default that masks the absence (`localhost`, `changeme`); validating config in the `@PostConstruct` of a `@Lazy` bean (it only runs on the first call).
 
-**Como verificar:** sem a variável, o contêiner termina no startup com mensagem clara (`Binding to target … failed`), e o rolling não avança; com a variável, sobe normal.
+**How to verify:** without the variable, the container ends at startup with a clear message (`Binding to target … failed`), and the rolling deploy does not advance; with the variable, it starts normally.
 
 ## Clock skew
 
-**Sintoma:** JWT recusado por `exp`/`nbf` em uma réplica só; eventos ordenados errado; TTL/lock expirando cedo ou tarde; "o registro foi atualizado antes de ser criado".
+**Symptom:** JWT rejected because of `exp`/`nbf` on a single replica; events ordered wrongly; TTL/lock expiring early or late; "the record was updated before it was created".
 
-**Como injetar:** relógio deslocado num contêiner com libfaketime (o Docker compartilha o relógio do kernel com o host, então `date -s` não serve).
+**How to inject:** shifted clock in a container with libfaketime (Docker shares the kernel clock with the host, so `date -s` does not work).
 ```yaml
 faults:
   - type: command
     run: "docker compose -f resilience/docker-compose.chaos.yaml stop app-2 && docker compose -f resilience/docker-compose.chaos.yaml run -d --name app-2-skew -e LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 -e FAKETIME=-5m app-2"
     undo: "docker rm -f app-2-skew && docker compose -f resilience/docker-compose.chaos.yaml start app-2"
 ```
-A imagem precisa ter `libfaketime` instalada; em Kubernetes, Chaos Mesh `TimeChaos` (`injectors.md` §8).
+The image must have `libfaketime` installed; on Kubernetes, Chaos Mesh `TimeChaos` (`injectors.md` §8).
 
-**O que quebra sem proteção:** ordenação e deduplicação baseadas em `Instant.now()` de máquinas diferentes; validação de token sem tolerância; "último a escrever vence" por timestamp.
+**What breaks without protection:** ordering and deduplication based on `Instant.now()` from different machines; token validation without tolerance; "last write wins" by timestamp.
 
-**Padrão correto:** não confiar no relógio para ordenar: versão/sequence do agregado ou sequência do banco (`business-rules.md` "Eventos fora de ordem"); timestamps de negócio gerados num lugar só (banco, `now()` no insert); tolerância explícita em tokens (Spring Security `JwtTimestampValidator` usa 60 s por padrão, ajuste com consciência); NTP/chrony monitorado; injetar `Clock` nos serviços para testar regras temporais.
+**Correct pattern:** do not trust the clock for ordering: aggregate version/sequence or a database sequence (`business-rules.md` "Out-of-order events"); business timestamps generated in a single place (database, `now()` in the insert); explicit tolerance on tokens (Spring Security's `JwtTimestampValidator` uses 60 s by default, adjust it consciously); monitored NTP/chrony; inject a `Clock` into the services to test time-based rules.
 
-**Erro comum ao aplicar:** aumentar a tolerância do JWT para minutos e esconder o NTP quebrado; comparar timestamps de produtores diferentes para decidir "mais novo".
+**Common mistake when applying it:** raising the JWT tolerance to minutes and hiding the broken NTP; comparing timestamps from different producers to decide which is "newer".
 
-**Como verificar:** com a réplica deslocada, invariante de ordem (versão final correta) e tokens válidos aceitos em todas as réplicas; alerta de skew disparando.
+**How to verify:** with the shifted replica, ordering invariant (correct final version) and valid tokens accepted on all replicas; skew alert firing.
 
-## Resumo
+## Summary
 
-| Falha | Injetor | Padrão | Erro comum |
+| Failure | Injector | Pattern | Common mistake |
 |---|---|---|---|
-| Partição | `docker network disconnect` | timeouts + readiness com essenciais + exclusividade no banco/fencing | testar só com conexão recusada |
-| DNS | `docker stop` da dependência (NXDOMAIN), IP novo | TTL de DNS curto e coerente + vida máxima de conexão | TTL 0; pool sem vida máxima |
-| TLS expirado | WireMock HTTPS com cert vencido | renovação automática, alerta, SSL bundle com reload, TLS não retryable | desligar a verificação |
-| Config ausente | recriar a app sem a variável | `@ConfigurationProperties` + `@Validated`, fail-fast | default que mascara |
-| Clock skew | libfaketime / `TimeChaos` | versão/sequence, timestamp de fonte única, `Clock` injetável | ordenar por timestamp de máquinas diferentes |
+| Partition | `docker network disconnect` | timeouts + readiness with essentials + exclusivity in the database/fencing | testing only with connection refused |
+| DNS | `docker stop` of the dependency (NXDOMAIN), new IP | short and coherent DNS TTL + maximum connection lifetime | TTL 0; pool without a maximum lifetime |
+| Expired TLS | WireMock HTTPS with an expired cert | automatic renewal, alert, SSL bundle with reload, TLS not retryable | turning verification off |
+| Missing config | recreate the app without the variable | `@ConfigurationProperties` + `@Validated`, fail-fast | default that masks it |
+| Clock skew | libfaketime / `TimeChaos` | version/sequence, single-source timestamp, injectable `Clock` | ordering by timestamps from different machines |

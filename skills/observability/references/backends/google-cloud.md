@@ -1,52 +1,52 @@
 # Google Cloud Observability (Monitoring, Trace, Logging)
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11 (de memória do produto; a ingestão OTLP nativa via Telemetry API e o Collector do Google evoluem — confira a documentação).
+- **Checked in:** 2026-11 (from product knowledge; native OTLP ingestion through the Telemetry API and Google's Collector evolve — check the documentation).
 - **Docs:** https://cloud.google.com/stackdriver/docs · https://cloud.google.com/stackdriver/docs/managed-prometheus
 
-## 1. Detectar
+## 1. Detect
 
-`GOOGLE_CLOUD_PROJECT`, exporters `googlecloud`/`googlemanagedprometheus` no Collector, bibliotecas `@google-cloud/opentelemetry-*`, Ops Agent, GKE com Managed Prometheus, Terraform `google_monitoring_*`, `google_logging_*`.
+`GOOGLE_CLOUD_PROJECT`, `googlecloud`/`googlemanagedprometheus` exporters in the Collector, `@google-cloud/opentelemetry-*` libraries, Ops Agent, GKE with Managed Prometheus, Terraform `google_monitoring_*`, `google_logging_*`.
 
-## 2. Envio
+## 2. Sending
 
-- **Collector** (upstream contrib ou o "Google-Built OpenTelemetry Collector") com exporters `googlecloud` (traces, logs, métricas) e `googlemanagedprometheus` (métricas no Managed Service for Prometheus).
-- **OTLP nativo** para traces/métricas via a Telemetry API (`telemetry.googleapis.com`), onde disponível — confira.
-- GKE/Cloud Run: detectores de recurso (`gcp`) no Collector/SDK.
+- **Collector** (upstream contrib or the "Google-Built OpenTelemetry Collector") with the `googlecloud` (traces, logs, metrics) and `googlemanagedprometheus` (metrics into Managed Service for Prometheus) exporters.
+- **Native OTLP** for traces/metrics through the Telemetry API (`telemetry.googleapis.com`), where available — check.
+- GKE/Cloud Run: resource detectors (`gcp`) in the Collector/SDK.
 
-## 3. Peculiaridades do modelo de dados
+## 3. Data model peculiarities
 
-- **Managed Service for Prometheus:** PromQL completo; as receitas de `prometheus-grafana.md` valem.
-- **Cloud Monitoring (métricas custom):** tipos `workload.googleapis.com/...`; limites de labels por métrica e de séries.
-- **Logging:** correlação com trace pelos campos `logging.googleapis.com/trace` (`projects/<id>/traces/<trace_id>`) e `logging.googleapis.com/spanId` no JSON do log — o exporter `googlecloud` faz o mapeamento; em stdout JSON, escreva esses campos.
+- **Managed Service for Prometheus:** full PromQL; the recipes in `prometheus-grafana.md` apply.
+- **Cloud Monitoring (custom metrics):** `workload.googleapis.com/...` types; limits on labels per metric and on series.
+- **Logging:** correlation with traces through the `logging.googleapis.com/trace` (`projects/<id>/traces/<trace_id>`) and `logging.googleapis.com/spanId` fields in the log JSON — the `googlecloud` exporter does the mapping; with JSON on stdout, write those fields.
 
-## 4. Receitas de query
+## 4. Query recipes
 
-- **1–7 (métricas):** PromQL no Managed Prometheus (mesmas queries de `prometheus-grafana.md`) ou MQL/PromQL no Metrics Explorer.
-- **8. Logs de um trace (Logs Explorer):**
+- **1–7 (metrics):** PromQL on Managed Prometheus (same queries as in `prometheus-grafana.md`) or MQL/PromQL in the Metrics Explorer.
+- **8. Logs of a trace (Logs Explorer):**
   ```
   trace="projects/my-project/traces/4bf92f3577b34da6a3ce929d0e0e4736"
   ```
-- **9. Traces por atributo:** Trace Explorer com filtros por atributo de span (`http.route:/checkout`) e status.
-- **Cardinalidade:** página de uso/cotas de métricas; "Metrics Management".
+- **9. Traces by attribute:** Trace Explorer with filters by span attribute (`http.route:/checkout`) and status.
+- **Cardinality:** metrics usage/quota page; "Metrics Management".
 
-## 5. SLO e alertas
+## 5. SLO and alerts
 
-- **SLOs nativos** em Cloud Monitoring (serviços → SLOs): request-based (bons/total) ou windows-based; janelas rolling (até 30 dias) ou calendário. Traduza o `slo.yaml` para request-based.
-- **Alerting policies:** burn rate sobre SLO (`select_slo_burn_rate`), condições PromQL, ausência de dados; canais de notificação; documentação do alerta (markdown com runbook).
-- **Como aplicar:** Terraform `google_monitoring_custom_service`, `google_monitoring_slo`, `google_monitoring_alert_policy`, `google_monitoring_notification_channel`.
+- **Native SLOs** in Cloud Monitoring (services → SLOs): request-based (good/total) or windows-based; rolling windows (up to 30 days) or calendar. Translate `slo.yaml` to request-based.
+- **Alerting policies:** burn rate on an SLO (`select_slo_burn_rate`), PromQL conditions, absence of data; notification channels; alert documentation (markdown with the runbook).
+- **How to apply:** Terraform `google_monitoring_custom_service`, `google_monitoring_slo`, `google_monitoring_alert_policy`, `google_monitoring_notification_channel`.
 
 ## 6. Dashboards
 
-Cloud Monitoring dashboards (JSON, Terraform `google_monitoring_dashboard`) ou Grafana com data source Managed Prometheus.
+Cloud Monitoring dashboards (JSON, Terraform `google_monitoring_dashboard`) or Grafana with the Managed Prometheus data source.
 
-## 7. Custo e uso
+## 7. Cost and usage
 
-Métricas: por amostras ingeridas (Managed Prometheus) ou por volume (custom metrics); Logging: por GB ingerido (com cota gratuita) e retenção além do padrão; Trace: por spans ingeridos. Use exclusões de logs (log sinks/exclusion filters) e amostragem.
+Metrics: by samples ingested (Managed Prometheus) or by volume (custom metrics); Logging: by GB ingested (with a free quota) and retention beyond the default; Trace: by spans ingested. Use log exclusions (log sinks/exclusion filters) and sampling.
 
-## 8. Limites e armadilhas
+## 8. Limits and pitfalls
 
-- Logs sem os campos de trace → sem correlação na UI.
-- Labels de alta cardinalidade em métricas custom → limites e custo.
-- Exportar a mesma métrica pelos dois exporters (`googlecloud` e `googlemanagedprometheus`).
+- Logs without the trace fields → no correlation in the UI.
+- High-cardinality labels on custom metrics → limits and cost.
+- Exporting the same metric through both exporters (`googlecloud` and `googlemanagedprometheus`).

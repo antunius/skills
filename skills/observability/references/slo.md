@@ -1,136 +1,136 @@
-# SLI, SLO e error budget
+# SLI, SLO and error budget
 
-Leia nos modos `slo`, `plan` e `alerts`. Objetivo: SLIs que representam a experiência do usuário e um error budget que muda decisões.
+Read in the `slo`, `plan` and `alerts` modes. Goal: SLIs that represent the user experience and an error budget that changes decisions.
 
-## Sumário
-1. Conceitos
-2. SLIs a partir das jornadas
-3. Onde medir
-4. Especificação vs implementação
-5. Escolher a meta
-6. Janela
-7. Pouco tráfego
-8. Política de error budget
-9. SLO por jornada vs por serviço
-10. Formato e ferramentas
-11. Projeto sem histórico
-12. Revisão
+## Contents
+1. Concepts
+2. SLIs from the journeys
+3. Where to measure
+4. Specification vs implementation
+5. Choosing the target
+6. Window
+7. Low traffic
+8. Error budget policy
+9. SLO per journey vs per service
+10. Format and tools
+11. Project without history
+12. Review
 13. Anti-patterns
 
-## 1. Conceitos
+## 1. Concepts
 
-- **SLI** (indicador): proporção de eventos bons entre os eventos válidos. `SLI = bons ÷ válidos`.
-- **SLO** (objetivo): a meta para o SLI numa janela. "99,5% das requisições de checkout bem-sucedidas em 28 dias."
-- **SLA** (acordo): contrato com o cliente, com penalidade. Sempre **mais folgado** que o SLO, para haver margem de reação.
-- **Error budget:** `1 − SLO`. Quanto dá para falhar sem violar o SLO. Com 99,5%, 0,5% dos eventos podem ser ruins.
-- **Burn rate:** velocidade de consumo do budget. `burn rate = taxa de erro observada ÷ (1 − SLO)`. Burn rate 1 consome o budget exatamente no fim da janela; 14,4 consome em ~2 dias numa janela de 30. Usado pelos alertas (`alerting.md`).
+- **SLI** (indicator): proportion of good events among valid events. `SLI = good ÷ valid`.
+- **SLO** (objective): the target for the SLI over a window. "99.5% of checkout requests successful over 28 days."
+- **SLA** (agreement): contract with the customer, with a penalty. Always **looser** than the SLO, to leave room to react.
+- **Error budget:** `1 − SLO`. How much can fail without violating the SLO. With 99.5%, 0.5% of the events can be bad.
+- **Burn rate:** speed at which the budget is consumed. `burn rate = observed error rate ÷ (1 − SLO)`. A burn rate of 1 consumes the budget exactly at the end of the window; 14.4 consumes it in ~2 days in a 30-day window. Used by the alerts (`alerting.md`).
 
-## 2. SLIs a partir das jornadas
+## 2. SLIs from the journeys
 
-Comece pelas jornadas críticas (comprar, entrar, buscar, exportar) e pelas dependências críticas marcadas em `coverage.md`. Para cada jornada, pergunte "o que o usuário sente quando isso piora?".
+Start with the critical journeys (buy, sign in, search, export) and the critical dependencies marked in `coverage.md`. For each journey, ask "what does the user feel when this gets worse?".
 
-| Tipo de SLI | Pergunta | Exemplo |
+| SLI type | Question | Example |
 |---|---|---|
-| Disponibilidade | funcionou? | requisições sem erro ÷ requisições válidas |
-| Latência | foi rápido o bastante? | requisições abaixo de 800 ms ÷ requisições válidas |
-| Qualidade / correção | a resposta foi boa? | respostas sem fallback ÷ respostas |
-| Freshness | o dado está atualizado? | minutos em que o dado tinha menos de 10 min ÷ minutos |
-| Cobertura / vazão | processou tudo? | registros processados ÷ registros esperados |
-| Durabilidade | o dado foi preservado? | objetos legíveis ÷ objetos gravados |
+| Availability | did it work? | requests without errors ÷ valid requests |
+| Latency | was it fast enough? | requests below 800 ms ÷ valid requests |
+| Quality / correctness | was the response good? | responses without fallback ÷ responses |
+| Freshness | is the data up to date? | minutes in which the data was less than 10 min old ÷ minutes |
+| Coverage / throughput | was everything processed? | records processed ÷ records expected |
+| Durability | was the data preserved? | readable objects ÷ objects written |
 
-| Sistema | SLIs típicos |
+| System | Typical SLIs |
 |---|---|
-| API síncrona | disponibilidade + latência |
-| Worker de fila | latência de ponta a ponta (publicação → processado) + taxa de sucesso |
-| Pipeline de dados | freshness + completude + correção |
-| Frontend | Core Web Vitals no p75 + sucesso das chamadas vistas pelo cliente (`frontend-mobile.md`) |
-| Feature com LLM | tempo até o primeiro token + taxa de sucesso + qualidade mínima (`llm.md`) |
+| Synchronous API | availability + latency |
+| Queue worker | end-to-end latency (published → processed) + success rate |
+| Data pipeline | freshness + completeness + correctness |
+| Frontend | Core Web Vitals at p75 + success of the calls seen by the client (`frontend-mobile.md`) |
+| Feature with LLM | time to first token + success rate + minimum quality (`llm.md`) |
 
-## 3. Onde medir
+## 3. Where to measure
 
-| Ponto | Vê | Não vê |
+| Point | Sees | Does not see |
 |---|---|---|
-| Cliente (RUM, app) | experiência real, rede inclusive | ruído de rede/dispositivo do usuário; precisa de volume |
-| Synthetic | disponibilidade de fora, mesmo sem tráfego | só os caminhos roteirizados |
-| Load balancer / gateway | todas as requisições, inclusive as que o serviço nem viu | detalhes da aplicação |
-| Servidor (aplicação) | contexto rico (rota, erro) | falhas antes de chegar (DNS, LB, TLS) |
+| Client (RUM, app) | real experience, network included | noise from the user's network/device; needs volume |
+| Synthetic | availability from outside, even without traffic | only the scripted paths |
+| Load balancer / gateway | all requests, including those the service never saw | application details |
+| Server (application) | rich context (route, error) | failures before arriving (DNS, LB, TLS) |
 
-Regra: meça **o mais perto do usuário que for viável**. Na prática, servidor ou LB para APIs, complementado por synthetic e RUM.
+Rule: measure **as close to the user as is feasible**. In practice, server or LB for APIs, complemented by synthetic and RUM.
 
-## 4. Especificação vs implementação
+## 4. Specification vs implementation
 
-Escreva as duas:
+Write both:
 
-- **Especificação** (para humanos): "proporção de requisições `POST /checkout` em produção que retornam sem erro do servidor em menos de 800 ms".
-- **Implementação** (para a máquina): consulta sobre `http.server.request.duration` filtrando `http.route="/checkout"`, `deployment.environment.name="production"`; válidos = total exceto exclusões; bons = sem `error.type` **e** no bucket `≤ 0.8`. Sintaxe por backend em `backends/`.
+- **Specification** (for humans): "proportion of `POST /checkout` requests in production that return without a server error in less than 800 ms".
+- **Implementation** (for the machine): query over `http.server.request.duration` filtering `http.route="/checkout"`, `deployment.environment.name="production"`; valid = total minus exclusions; good = no `error.type` **and** in the `≤ 0.8` bucket. Syntax per backend in `backends/`.
 
-Eventos bons e válidos seguem a tabela "entra no SLI?" de `errors.md`: 4xx conta como bom; 429 próprio, cancelamentos e tráfego sintético saem dos válidos.
+Good and valid events follow the "counts toward the SLI?" table in `errors.md`: 4xx counts as good; own 429, cancellations and synthetic traffic are left out of the valid ones.
 
-**Armadilha:** o limite de latência do SLI precisa **coincidir com uma fronteira de bucket** do histograma. Com buckets `…0.75, 1…` e limite de 0,8 s, o backend interpola e o SLI fica impreciso. Escolha o limite entre as fronteiras existentes ou ajuste os buckets (via View, `metrics.md`).
+**Pitfall:** the SLI's latency threshold has to **coincide with a bucket boundary** of the histogram. With buckets `…0.75, 1…` and a 0.8 s threshold, the backend interpolates and the SLI becomes imprecise. Choose the threshold among the existing boundaries or adjust the buckets (through a View, `metrics.md`).
 
-## 5. Escolher a meta
+## 5. Choosing the target
 
-Parta dos **dados históricos** (2–4 semanas): qual foi o SLI real? A meta inicial fica um pouco abaixo do desempenho típico, para não estourar no primeiro dia nem ser folgada demais. Nunca escolha "99,99%" no chute.
+Start from the **historical data** (2–4 weeks): what was the real SLI? The initial target sits slightly below typical performance, so it neither breaks on the first day nor is too loose. Never pick "99.99%" as a guess.
 
-| SLO | Budget em 28 dias | Budget em 30 dias |
+| SLO | Budget in 28 days | Budget in 30 days |
 |---|---|---|
 | 99% | 6h43 | 7h12 |
-| 99,5% | 3h22 | 3h36 |
-| 99,9% | 40 min | 43 min |
-| 99,95% | 20 min | 22 min |
-| 99,99% | 4 min | 4 min |
+| 99.5% | 3h22 | 3h36 |
+| 99.9% | 40 min | 43 min |
+| 99.95% | 20 min | 22 min |
+| 99.99% | 4 min | 4 min |
 
-- **Dependências em série limitam a meta:** se o checkout depende de três serviços com 99,9% cada, o máximo realista é ~99,7% (0,999³).
-- **Cada nove a mais custa caro:** redundância, plantão mais rígido, menos velocidade de entrega. A meta deve ser a que o usuário realmente percebe, não a maior possível.
+- **Serial dependencies limit the target:** if checkout depends on three services at 99.9% each, the realistic maximum is ~99.7% (0.999³).
+- **Every extra nine is expensive:** redundancy, stricter on-call, slower delivery. The target should be the one users actually notice, not the highest possible.
 
-## 6. Janela
+## 6. Window
 
-Padrão: **janela móvel de 28 dias** — sempre contém 4 de cada dia da semana, então segundas-feiras de pico não distorcem a comparação. A alternativa é o mês do calendário (útil para alinhar com SLA contratual), que "zera" o budget no dia 1 e incentiva comportamento errado no fim do mês.
+Default: **28-day rolling window** — it always contains 4 of each weekday, so peak Mondays do not distort the comparison. The alternative is the calendar month (useful for aligning with a contractual SLA), which "resets" the budget on day 1 and encourages the wrong behavior at the end of the month.
 
-## 7. Pouco tráfego
+## 7. Low traffic
 
-Com 50 requisições por hora, uma falha vira 2% de erro. Opções:
+With 50 requests per hour, one failure becomes 2% errors. Options:
 
-- **Tráfego sintético** constante para ter base estatística (marcado e excluído do SLI de usuários, ou usado num SLI próprio);
-- **janela maior** ou SLI agregado de várias jornadas parecidas;
-- **limite por contagem** ("no máximo N falhas por semana") em vez de proporção;
-- **volume mínimo** nos alertas (`alerting.md`).
+- constant **synthetic traffic** to have a statistical base (marked and excluded from the user SLI, or used in its own SLI);
+- a **longer window** or an SLI aggregated over several similar journeys;
+- a **count threshold** ("at most N failures per week") instead of a proportion;
+- **minimum volume** in the alerts (`alerting.md`).
 
-## 8. Política de error budget
+## 8. Error budget policy
 
-O SLO só muda decisões se houver uma política escrita e acordada com produto:
+The SLO only changes decisions if there is a written policy agreed with product:
 
-- **Budget saudável:** entrega normal; dá para arriscar (deploys maiores, experimentos).
-- **Budget acabando (ex.: < 25% restante):** releases com mais cuidado, priorize itens de confiabilidade.
-- **Budget esgotado:** congelar features não urgentes até recuperar; foco em confiabilidade; postmortem dos maiores consumidores.
-- **Quem decide** exceções (ex.: lançamento com data de marketing).
-- **Manutenção planejada** consome ou não budget — decida e escreva.
+- **Healthy budget:** normal delivery; you can take risks (larger deploys, experiments).
+- **Budget running out (e.g. < 25% left):** releases with more care, prioritize reliability items.
+- **Budget exhausted:** freeze non-urgent features until it recovers; focus on reliability; postmortem of the biggest consumers.
+- **Who decides** exceptions (e.g. a launch with a marketing date).
+- **Planned maintenance** consumes budget or not — decide and write it down.
 
-Template no `instrumentation-plan.md`/`slo.yaml` (campo de descrição) ou documento próprio.
+Template in `instrumentation-plan.md`/`slo.yaml` (description field) or its own document.
 
-## 9. SLO por jornada vs por serviço
+## 9. SLO per journey vs per service
 
-- **Por jornada** (preferido para usuários): mede o que o usuário sente, atravessa serviços.
-- **Por serviço** (interno entre times): a plataforma oferece SLO aos times de produto; útil para contratos internos.
-- Compor: o SLO de uma jornada não pode ser maior que o produto dos SLOs das dependências críticas em série — use isso para negociar metas internas.
+- **Per journey** (preferred for users): measures what the user feels, spans services.
+- **Per service** (internal, between teams): the platform offers an SLO to the product teams; useful for internal contracts.
+- Composing: a journey's SLO cannot be higher than the product of the SLOs of its critical serial dependencies — use that to negotiate internal targets.
 
-## 10. Formato e ferramentas
+## 10. Format and tools
 
-`observability/slo/<jornada>.yaml` no formato **OpenSLO** é a **fonte de verdade**; regras de alerta e dashboards derivam dele. Template: `templates/slo.yaml`.
+`observability/slo/<journey>.yaml` in the **OpenSLO** format is the **source of truth**; alert rules and dashboards derive from it. Template: `templates/slo.yaml`.
 
 ```yaml
 apiVersion: openslo/v1
 kind: SLO
 metadata:
   name: checkout-availability
-  displayName: Checkout — disponibilidade
+  displayName: Checkout — availability
   annotations:
     observability/owner: team-payments
     observability/journey: checkout
     observability/runbook: observability/runbooks/checkout-availability.md
     observability/provisional: "false"
 spec:
-  description: Requisições POST /checkout sem erro do servidor
+  description: POST /checkout requests without a server error
   service: checkout
   indicator:
     metadata:
@@ -140,36 +140,36 @@ spec:
         counter: true
         good:
           metricSource:
-            type: Prometheus          # ou o backend em uso
+            type: Prometheus          # or the backend in use
             spec:
-              query: <consulta de eventos bons — ver backends/>
+              query: <good events query — see backends/>
         total:
           metricSource:
             type: Prometheus
             spec:
-              query: <consulta de eventos válidos — ver backends/>
+              query: <valid events query — see backends/>
   timeWindow:
     - duration: 28d
       isRolling: true
   budgetingMethod: Occurrences
   objectives:
-    - displayName: Disponibilidade
+    - displayName: Availability
       target: 0.995
 ```
 
-Geração de regras:
-- **Prometheus/Mimir:** sugira **Sloth** ou **Pyrra** para gerar recording rules e alertas de burn rate a partir do SLO (ver `backends/prometheus-grafana.md`).
-- **Fornecedores** (Datadog, New Relic, Honeycomb, Grafana Cloud, Dynatrace…): use a função nativa de SLO, traduzindo os campos do `slo.yaml`.
-- Escreva regras à mão só se o usuário não quiser ferramenta extra.
+Rule generation:
+- **Prometheus/Mimir:** suggest **Sloth** or **Pyrra** to generate recording rules and burn rate alerts from the SLO (see `backends/prometheus-grafana.md`).
+- **Vendors** (Datadog, New Relic, Honeycomb, Grafana Cloud, Dynatrace…): use the native SLO feature, translating the `slo.yaml` fields.
+- Write rules by hand only if the user does not want an extra tool.
 
-## 11. Projeto sem histórico
+## 11. Project without history
 
-Não invente meta. Crie o SLO **provisório** (`observability/provisional: "true"`), com uma meta conservadora explicada, meça por **2–4 semanas** e só então fixe a meta. Até lá, os alertas derivados são **ticket**, não page. Registre a data de revisão.
+Do not make up a target. Create the SLO as **provisional** (`observability/provisional: "true"`), with an explained conservative target, measure for **2–4 weeks** and only then set the target. Until then, the derived alerts are **tickets**, not pages. Record the review date.
 
-## 12. Revisão
+## 12. Review
 
-Trimestral (ou após incidentes grandes). Leve: SLI real vs meta, budget consumido e por quê, alertas disparados vs incidentes reais, reclamações de usuários não captadas pelo SLI (sinal de SLI errado). Ajuste a meta, o SLI ou a política. Dashboard de SLO: `dashboards.md`.
+Quarterly (or after big incidents). Bring: real SLI vs target, budget consumed and why, alerts fired vs real incidents, user complaints not captured by the SLI (a sign of the wrong SLI). Adjust the target, the SLI or the policy. SLO dashboard: `dashboards.md`.
 
 ## 13. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `SLO-01` (SLO de CPU/memória), `SLO-02` (meta de 100%), `SLO-03` (SLOs demais — ideal 3–5 por serviço), `SLO-04` (limite de latência fora de fronteira de bucket), `SLO-05` (meta sem dados históricos), `MET-03` (SLI de latência média), `ERR-01` (4xx contado contra o SLO do servidor).
+Details in `anti-patterns.md`: `SLO-01` (SLO on CPU/memory), `SLO-02` (100% target), `SLO-03` (too many SLOs — ideally 3–5 per service), `SLO-04` (latency threshold off a bucket boundary), `SLO-05` (target without historical data), `MET-03` (average latency SLI), `ERR-01` (4xx counted against the server's SLO).

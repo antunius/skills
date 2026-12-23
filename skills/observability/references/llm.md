@@ -1,86 +1,86 @@
-# LLM e agentes
+# LLM and agents
 
-Leia em qualquer modo quando a `coverage.md` encontrar chamadas a provedores de LLM (OpenAI, Anthropic, Google, Bedrock, Azure OpenAI, modelos self-hosted) ou frameworks de agentes. Objetivo: desempenho, custo, confiabilidade do provedor e qualidade das respostas, sem vazar dados.
+Read in any mode when `coverage.md` finds calls to LLM providers (OpenAI, Anthropic, Google, Bedrock, Azure OpenAI, self-hosted models) or agent frameworks. Goal: performance, cost, provider reliability and response quality, without leaking data.
 
-A semconv de GenAI (`gen_ai.*`) ainda evolui rápido; confira a versão suportada pela instrumentação em uso.
+The GenAI semconv (`gen_ai.*`) still evolves fast; check the version supported by the instrumentation in use.
 
-## Sumário
-1. Métricas
-2. Confiabilidade do provedor
-3. Traces de agente
-4. Qualidade
-5. Privacidade
-6. Custo
+## Contents
+1. Metrics
+2. Provider reliability
+3. Agent traces
+4. Quality
+5. Privacy
+6. Cost
 7. SLIs
-8. Instrumentação
+8. Instrumentation
 9. Anti-patterns
 
-## 1. Métricas
+## 1. Metrics
 
-| Métrica | Nome | Atributos |
+| Metric | Name | Attributes |
 |---|---|---|
-| Duração da chamada | `gen_ai.client.operation.duration` (unit `s`) | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.operation.name`, `error.type` |
-| Tokens | `gen_ai.client.token.usage` (unit `{token}`) | os acima + `gen_ai.token.type` (`input`/`output`) |
-| **Tempo até o primeiro token** (streaming) | do lado cliente, se a versão da semconv não tiver métrica equivalente, crie no namespace do domínio — ex.: `assistant.llm.time_to_first_token` (unit `s`) — **não** invente nomes em `gen_ai.*` | provedor, modelo |
-| Custo estimado | `assistant.llm.cost` (unit da moeda, ex.: `USD`) — counter | provedor, modelo, feature |
-| Cache | acerto de cache de prompt (tokens em cache, se o provedor informa) e de cache semântico próprio | `cache.result` |
+| Call duration | `gen_ai.client.operation.duration` (unit `s`) | `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.operation.name`, `error.type` |
+| Tokens | `gen_ai.client.token.usage` (unit `{token}`) | the above + `gen_ai.token.type` (`input`/`output`) |
+| **Time to first token** (streaming) | on the client side, if the semconv version has no equivalent metric, create one in the domain namespace — e.g. `assistant.llm.time_to_first_token` (unit `s`) — do **not** invent names in `gen_ai.*` | provider, model |
+| Estimated cost | `assistant.llm.cost` (currency unit, e.g. `USD`) — counter | provider, model, feature |
+| Cache | prompt cache hits (cached tokens, if the provider reports them) and your own semantic cache hits | `cache.result` |
 
-Em streaming, a duração total sozinha engana: o usuário sente o **primeiro token**. Meça os dois.
+With streaming, total duration alone is misleading: the user feels the **first token**. Measure both.
 
-## 2. Confiabilidade do provedor
+## 2. Provider reliability
 
-- **429 / limite de taxa e de tokens:** `error.type="429"`, métrica própria; costuma pedir alerta (cota) — ver `errors.md`.
-- **Timeouts** e erros 5xx por provedor e modelo.
-- **Fallback entre modelos/provedores** como métrica própria (`assistant.llm.fallback` com motivo) — a requisição "deu certo", mas com outro modelo.
-- **Retries:** span por tentativa, como em `errors.md`.
-- **Respostas truncadas** (limite de tokens atingido, `finish_reason=length`) e **recusas** como atributos/contadores.
+- **429 / rate and token limits:** `error.type="429"`, own metric; usually calls for an alert (quota) — see `errors.md`.
+- **Timeouts** and 5xx errors per provider and model.
+- **Fallback between models/providers** as its own metric (`assistant.llm.fallback` with a reason) — the request "worked", but with another model.
+- **Retries:** span per attempt, as in `errors.md`.
+- **Truncated responses** (token limit reached, `finish_reason=length`) and **refusals** as attributes/counters.
 
-## 3. Traces de agente
+## 3. Agent traces
 
-- **Span por chamada de modelo** (`CLIENT`, atributos `gen_ai.*`: provedor, modelo pedido e respondido, tokens, `finish_reason`).
-- **Span por tool call** (`execute_tool` na semconv): nome da ferramenta, sucesso/erro, duração.
-- **Span por etapa do agente** (planejar, agir, refletir) agrupando as chamadas.
-- Atributos do agente: número de passos por execução, ferramenta mais usada, **loops** (mesma tool chamada N vezes) — limite e alerte.
-- Spans de retrieval (RAG): consulta ao vetor, número de documentos, duração — sem o conteúdo.
+- **Span per model call** (`CLIENT`, `gen_ai.*` attributes: provider, requested and responding model, tokens, `finish_reason`).
+- **Span per tool call** (`execute_tool` in semconv): tool name, success/error, duration.
+- **Span per agent step** (plan, act, reflect) grouping the calls.
+- Agent attributes: number of steps per run, most used tool, **loops** (same tool called N times) — limit and alert.
+- Retrieval spans (RAG): vector query, number of documents, duration — without the content.
 
-## 4. Qualidade
+## 4. Quality
 
-Métricas de negócio (não `error.type`):
+Business metrics (not `error.type`):
 
-- **Feedback do usuário** (polegar para cima/baixo, edição da resposta);
-- **Notas de avaliação** (evals online por amostragem, com outro modelo ou regras; offline por dataset);
-- **Recusas**, respostas vazias ou truncadas;
-- **Versão do modelo e do prompt** como atributos **limitados** (`assistant.prompt.version="v12"`), para comparar versões como deploys.
+- **User feedback** (thumbs up/down, edits to the response);
+- **Evaluation scores** (online evals by sampling, with another model or rules; offline by dataset);
+- **Refusals**, empty or truncated responses;
+- **Model and prompt version** as **limited** attributes (`assistant.prompt.version="v12"`), to compare versions like deploys.
 
-## 5. Privacidade
+## 5. Privacy
 
-- **Prompt e resposta só com opt-in**, nunca por padrão. Contêm dados pessoais, segredos colados pelo usuário e propriedade intelectual. As instrumentações oficiais costumam ter uma variável para captura de conteúdo desligada por padrão (o nome varia por linguagem/biblioteca — confira em `languages/`).
-- Quando habilitado: **redação de PII**, **retenção curta**, acesso restrito, preferencialmente como evento/log separado do span (que vai para muitos lugares).
-- **Nunca em métrica.**
-- Embeddings e documentos recuperados também podem conter dados sensíveis.
+- **Prompt and response only with opt-in**, never by default. They contain personal data, secrets pasted by the user and intellectual property. Official instrumentations usually have a content capture variable that is off by default (the name varies by language/library — check in `languages/`).
+- When enabled: **PII redaction**, **short retention**, restricted access, preferably as an event/log separate from the span (which goes to many places).
+- **Never on a metric.**
+- Embeddings and retrieved documents may also contain sensitive data.
 
-## 6. Custo
+## 6. Cost
 
-- **Custo por requisição** = tokens de entrada × preço + tokens de saída × preço (+ cache, se aplicável). Mantenha a tabela de preços em configuração versionada (preços mudam); a métrica de custo é estimativa.
-- Atribua por **feature** e por **modelo** (métrica) e por **tenant/usuário** (**só em span/log**, nunca em métrica — alta cardinalidade).
-- **Alerta de gasto anormal:** custo por hora acima de N× a média, ou orçamento diário perto do fim (ticket; page se houver risco de corte pelo provedor).
+- **Cost per request** = input tokens × price + output tokens × price (+ cache, if applicable). Keep the price table in versioned configuration (prices change); the cost metric is an estimate.
+- Attribute it by **feature** and by **model** (metric) and by **tenant/user** (**span/log only**, never on a metric — high cardinality).
+- **Abnormal spending alert:** cost per hour above N× the average, or the daily budget close to exhausted (ticket; page if there is a risk of being cut off by the provider).
 
 ## 7. SLIs
 
-- **Latência:** tempo até o primeiro token abaixo do limite (ex.: 95% em < 2 s).
-- **Disponibilidade:** chamadas bem-sucedidas (incluindo via fallback) ÷ chamadas.
-- **Qualidade mínima:** proporção de respostas com nota/feedback acima do limite (SLI de qualidade, revisado com mais calma que os técnicos).
+- **Latency:** time to first token below the threshold (e.g. 95% in < 2 s).
+- **Availability:** successful calls (including through fallback) ÷ calls.
+- **Minimum quality:** proportion of responses with a score/feedback above the threshold (a quality SLI, reviewed at a slower pace than the technical ones).
 
-Como montar o SLO: `slo.md`.
+How to build the SLO: `slo.md`.
 
-## 8. Instrumentação
+## 8. Instrumentation
 
-- Prefira **instrumentação OTel oficial** (pacotes `opentelemetry-instrumentation-*` para os SDKs dos provedores, quando houver) ou as integrações nativas dos frameworks de agentes que emitem `gen_ai.*`.
-- Ferramentas especializadas de observabilidade de LLM existem (algumas compatíveis com OTel): respeite a que o projeto já usa.
-- Sem instrumentação disponível: envolva o cliente do provedor num wrapper que cria o span, registra tokens (da resposta), custo e erros.
+- Prefer **official OTel instrumentation** (`opentelemetry-instrumentation-*` packages for the providers' SDKs, when they exist) or the native integrations of agent frameworks that emit `gen_ai.*`.
+- Specialized LLM observability tools exist (some OTel-compatible): respect the one the project already uses.
+- No instrumentation available: wrap the provider's client in a wrapper that creates the span and records tokens (from the response), cost and errors.
 
 ```
-# pseudocódigo de wrapper
+# wrapper pseudocode
 with tracer.start_span(f"chat {model}", kind=CLIENT) as span:
     span.set_attributes({"gen_ai.provider.name": provider, "gen_ai.request.model": model,
                          "gen_ai.operation.name": "chat"})
@@ -98,4 +98,4 @@ with tracer.start_span(f"chat {model}", kind=CLIENT) as span:
 
 ## 9. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `LLM-01` (prompt logado por padrão), `LLM-02` (custo sem atribuição), `LLM-03` (429 do provedor ignorado), `MET-01` (usuário/tenant como label de métrica de custo).
+Details in `anti-patterns.md`: `LLM-01` (prompt logged by default), `LLM-02` (cost without attribution), `LLM-03` (provider 429 ignored), `MET-01` (user/tenant as a label on the cost metric).

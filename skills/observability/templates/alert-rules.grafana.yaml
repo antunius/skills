@@ -1,11 +1,11 @@
-# Alertas Grafana-managed no formato de provisioning por arquivo.
-# Copie para observability/alerts/grafana/<serviço>.yaml. Aplicar: montar em provisioning/alerting/,
-# Terraform (grafana_rule_group) ou scripts/grafana_apply.py (dry-run + confirmação).
-# Passo a passo: references/backends/prometheus-grafana.md, seção 5.1.
+# Grafana-managed alerts in the file provisioning format.
+# Copy to observability/alerts/grafana/<service>.yaml. To apply: mount in provisioning/alerting/,
+# Terraform (grafana_rule_group) or scripts/grafana_apply.py (dry-run + confirmation).
+# Step by step: references/backends/prometheus-grafana.md, section 5.1.
 #
-# Troque: datasourceUid (UID real do data source), folder, job/rota, 0.995 (meta do SLO),
-# volume mínimo (> 100), labels de roteamento, URLs, __dashboardUid__/__panelId__.
-# Templates de anotação no Grafana usam $values.<refId>.Value (não o $value do Prometheus).
+# Replace: datasourceUid (real UID of the data source), folder, job/route, 0.995 (SLO target),
+# minimum volume (> 100), routing labels, URLs, __dashboardUid__/__panelId__.
+# Annotation templates in Grafana use $values.<refId>.Value (not Prometheus' $value).
 
 apiVersion: 1
 groups:
@@ -56,8 +56,8 @@ groups:
           service: checkout
           env: production
         annotations:
-          summary: Checkout consumindo o error budget 14x mais rápido que o normal
-          description: "Burn rate 1h = {{ humanize $values.A.Value }}, 5m = {{ humanize $values.B.Value }} (SLO 99,5%)."
+          summary: Checkout consuming the error budget 14x faster than normal
+          description: "Burn rate 1h = {{ humanize $values.A.Value }}, 5m = {{ humanize $values.B.Value }} (SLO 99.5%)."
           runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
           __dashboardUid__: checkout-overview
           __panelId__: "2"
@@ -103,8 +103,8 @@ groups:
           service: checkout
           env: production
         annotations:
-          summary: Checkout consumindo o error budget acima do ritmo sustentável
-          description: "Burn rate 3d = {{ humanize $values.A.Value }} (SLO 99,5%)."
+          summary: Checkout consuming the error budget above the sustainable pace
+          description: "Burn rate 3d = {{ humanize $values.A.Value }} (SLO 99.5%)."
           runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
           __dashboardUid__: checkout-overview
           __panelId__: "2"
@@ -127,7 +127,7 @@ groups:
               type: math
               expression: "$A > 0"
         for: 5m
-        noDataState: OK          # absent_over_time não retorna nada enquanto há dados
+        noDataState: OK          # absent_over_time returns nothing while there is data
         execErrState: Error
         labels:
           severity: ticket
@@ -135,5 +135,5 @@ groups:
           service: checkout
           env: production
         annotations:
-          summary: Checkout parou de enviar telemetria
+          summary: Checkout stopped sending telemetry
           runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/telemetry-absent.md

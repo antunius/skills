@@ -1,39 +1,39 @@
--- Saga orquestrada com estado persistido. Copie para db/migration e renomeie para a próxima versão.  -- AJUSTE
--- A saga nasce na MESMA transação do pedido (e do inbox, num consumer). Os passos remotos rodam depois.
+-- Orchestrated saga with persisted state. Copy it to db/migration and rename it to the next version.  -- ADJUST
+-- The saga is born in the SAME transaction as the order (and the inbox, in a consumer). The remote steps run later.
 
 create table saga (
     id               uuid         primary key,
-    tipo             varchar(60)  not null,
-    chave_negocio    varchar(100) not null,           -- ex.: pedidoId. Request ou evento repetido não abre outra saga
-    status           varchar(20)  not null default 'EXECUTANDO'
-        check (status in ('EXECUTANDO', 'COMPENSANDO', 'CONCLUIDA', 'COMPENSADA', 'INTERVENCAO')),
-    status_anterior  varchar(20),                     -- para onde voltar quando alguém resolver a INTERVENCAO
+    type             varchar(60)  not null,
+    business_key     varchar(100) not null,           -- e.g. orderId. A repeated request or event does not open another saga
+    status           varchar(20)  not null default 'RUNNING'
+        check (status in ('RUNNING', 'COMPENSATING', 'COMPLETED', 'COMPENSATED', 'INTERVENTION')),
+    previous_status  varchar(20),                     -- where to go back to when someone resolves the INTERVENTION
     payload          jsonb        not null,
-    cancelar         boolean      not null default false, -- pedido de cancelamento; vale só antes do ponto sem volta
-    tentativas       integer      not null default 0,     -- do passo atual; zera a cada avanço
-    proxima_em       timestamptz  not null default now(),
-    prazo_em         timestamptz  not null,           -- passou do prazo antes do ponto sem volta: compensa
-    lease_token      uuid,                            -- quem está executando; toda gravação confere o token
-    lease_ate        timestamptz,
-    ultimo_erro      text,
-    criado_em        timestamptz  not null default now(),
-    atualizado_em    timestamptz  not null default now(),
-    unique (tipo, chave_negocio)
+    cancel_requested boolean      not null default false, -- only valid before the point of no return
+    attempts         integer      not null default 0,     -- of the current step; reset on each advance
+    next_run_at      timestamptz  not null default now(),
+    deadline_at      timestamptz  not null,           -- past the deadline before the point of no return: compensates
+    lease_token      uuid,                            -- who is executing it; every write checks the token
+    lease_until      timestamptz,
+    last_error       text,
+    created_at       timestamptz  not null default now(),
+    updated_at       timestamptz  not null default now(),
+    unique (type, business_key)
 );
 
--- o que o worker lê a cada ciclo
-create index ix_saga_pendentes on saga (proxima_em) where status in ('EXECUTANDO', 'COMPENSANDO');
+-- what the worker reads on each cycle
+create index ix_saga_pending on saga (next_run_at) where status in ('RUNNING', 'COMPENSATING');
 
-create table saga_passo (
-    saga_id       uuid        not null references saga (id) on delete cascade,
-    passo         varchar(60) not null,
-    -- INICIADO é gravado ANTES da chamada: depois de um crash ele significa "pode ter acontecido"
-    status        varchar(20) not null check (status in ('INICIADO', 'CONCLUIDO', 'COMPENSADO')),
-    resultado     text,                               -- ex.: id da cobrança, para os passos seguintes
-    atualizado_em timestamptz not null default now(),
-    primary key (saga_id, passo)
+create table saga_step (
+    saga_id    uuid        not null references saga (id) on delete cascade,
+    step       varchar(60) not null,
+    -- STARTED is written BEFORE the call: after a crash it means "it may have happened"
+    status     varchar(20) not null check (status in ('STARTED', 'COMPLETED', 'COMPENSATED')),
+    result     text,                               -- e.g. the charge id, for the next steps
+    updated_at timestamptz not null default now(),
+    primary key (saga_id, step)
 );
 
--- Alertas (skill observability):
---   select count(*) from saga where status = 'INTERVENCAO';                                         -- > 0: alguém precisa agir
---   select count(*) from saga where status in ('EXECUTANDO','COMPENSANDO') and prazo_em < now() - interval '5 minutes';
+-- Alerts (observability skill):
+--   select count(*) from saga where status = 'INTERVENTION';                                        -- > 0: someone must act
+--   select count(*) from saga where status in ('RUNNING','COMPENSATING') and deadline_at < now() - interval '5 minutes';

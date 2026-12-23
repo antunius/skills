@@ -1,8 +1,8 @@
 spring:
   application:
-    name: loja
+    name: store
   datasource:
-    url: jdbc:postgresql://localhost:5432/loja
+    url: jdbc:postgresql://localhost:5432/store
     username: app
   data:
     redis:
@@ -13,7 +13,7 @@ spring:
     producer:
       acks: 1
     consumer:
-      group-id: loja
+      group-id: store
       enable-auto-commit: true
 
 management:
@@ -26,6 +26,6 @@ management:
 resilience4j:
   retry:
     instances:
-      pagamento:
+      payment:
         max-attempts: 3
         wait-duration: 500ms

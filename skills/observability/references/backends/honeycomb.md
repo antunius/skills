@@ -1,59 +1,59 @@
 # Honeycomb
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11 (de memória do produto; confira a documentação de "Send data with OpenTelemetry").
+- **Checked in:** 2026-11 (from product knowledge; check the "Send data with OpenTelemetry" documentation).
 - **Docs:** https://docs.honeycomb.io/send-data/opentelemetry/ · https://docs.honeycomb.io/notify/alert/slos/
 
-## 1. Detectar
+## 1. Detect
 
-`HONEYCOMB_API_KEY`, `x-honeycomb-team` em config de exporter, endpoint `api.honeycomb.io`, Terraform `honeycombio_*`, Refinery (tail sampling da Honeycomb).
+`HONEYCOMB_API_KEY`, `x-honeycomb-team` in the exporter config, `api.honeycomb.io` endpoint, Terraform `honeycombio_*`, Refinery (Honeycomb's tail sampling).
 
-## 2. Envio
+## 2. Sending
 
-- **OTLP nativo:** `api.honeycomb.io:443` (gRPC) ou `https://api.honeycomb.io` (HTTP), header `x-honeycomb-team: <api key>` (EU: `api.eu1.honeycomb.io`).
-- **Tail sampling:** Collector `tail_sampling` ou **Refinery** (proxy de amostragem da Honeycomb), que também ajusta contagens pelo sample rate.
-- O SDK OTel puro é o caminho padrão.
+- **Native OTLP:** `api.honeycomb.io:443` (gRPC) or `https://api.honeycomb.io` (HTTP), header `x-honeycomb-team: <api key>` (EU: `api.eu1.honeycomb.io`).
+- **Tail sampling:** Collector `tail_sampling` or **Refinery** (Honeycomb's sampling proxy), which also adjusts counts by the sample rate.
+- The plain OTel SDK is the default path.
 
-## 3. Peculiaridades do modelo de dados
+## 3. Data model peculiarities
 
-- Modelo orientado a **eventos largos**: cada span é um evento com todas as colunas; **alta cardinalidade é bem-vinda** (`user.id`, `tenant.id` como colunas).
-- Datasets por `service.name` (ambientes separados por environment/API key).
-- Métricas OTel são suportadas, mas o forte é consultar spans: RED sai direto de queries sobre spans.
-- Amostragem: a Honeycomb usa o sample rate para reponderar contagens — com Refinery/atributo `SampleRate` as contagens ficam corretas mesmo amostradas.
+- Model oriented to **wide events**: each span is an event with all the columns; **high cardinality is welcome** (`user.id`, `tenant.id` as columns).
+- Datasets per `service.name` (environments separated by environment/API key).
+- OTel metrics are supported, but the strength is querying spans: RED comes straight out of queries over spans.
+- Sampling: Honeycomb uses the sample rate to reweight counts — with Refinery/the `SampleRate` attribute the counts stay correct even when sampled.
 
-## 4. Receitas de query (Query Builder)
+## 4. Query recipes (Query Builder)
 
-| Pergunta | Query |
+| Question | Query |
 |---|---|
-| Taxa de requisições | `VISUALIZE COUNT` · `WHERE span.kind = server` · `GROUP BY http.route` |
-| Taxa de erro por `error.type` | `VISUALIZE COUNT` · `WHERE error = true` (ou `error.type exists`) · `GROUP BY error.type`; razão com derived column |
+| Request rate | `VISUALIZE COUNT` · `WHERE span.kind = server` · `GROUP BY http.route` |
+| Error rate by `error.type` | `VISUALIZE COUNT` · `WHERE error = true` (or `error.type exists`) · `GROUP BY error.type`; ratio with a derived column |
 | p95/p99 | `VISUALIZE P95(duration_ms), P99(duration_ms)` · `WHERE span.kind = server` |
-| SLI | derived column booleana (ex.: `AND(LT($duration_ms, 800), NOT($error))`) usada pelo SLO |
-| Burn rate | burn alerts do SLO |
-| Rotas mais lentas | `VISUALIZE P95(duration_ms)` · `GROUP BY http.route` · `ORDER BY P95 desc` · `LIMIT 10` |
-| Cardinalidade | não é custo em spans; para métricas, página de uso |
-| Logs de um trace | logs OTel aparecem no trace (mesmo `trace.trace_id`) |
-| Traces por atributo | `WHERE tenant.id = t_9 AND http.route = /checkout` → clique num trace |
-| "Por que está diferente?" | **BubbleUp**: compara os eventos lentos/com erro com a linha de base em todas as colunas |
+| SLI | boolean derived column (e.g. `AND(LT($duration_ms, 800), NOT($error))`) used by the SLO |
+| Burn rate | the SLO's burn alerts |
+| Slowest routes | `VISUALIZE P95(duration_ms)` · `GROUP BY http.route` · `ORDER BY P95 desc` · `LIMIT 10` |
+| Cardinality | not a cost on spans; for metrics, the usage page |
+| Logs of a trace | OTel logs show up in the trace (same `trace.trace_id`) |
+| Traces by attribute | `WHERE tenant.id = t_9 AND http.route = /checkout` → click a trace |
+| "Why is it different?" | **BubbleUp**: compares the slow/erroring events with the baseline across all columns |
 
-## 5. SLO e alertas
+## 5. SLO and alerts
 
-- **SLOs** baseados em uma derived column booleana (evento bom = true); janela configurável; traduza `good`/`total` do `slo.yaml` para a expressão da coluna.
-- **Burn alerts** (exaustão do budget em N horas) para page/ticket.
-- **Triggers** para alertas sobre queries (taxa de erro, ausência com `COUNT = 0`).
-- **Como aplicar:** Terraform `honeycombio_derived_column`, `honeycombio_slo`, `honeycombio_burn_alert`, `honeycombio_trigger`.
+- **SLOs** based on a boolean derived column (good event = true); configurable window; translate `good`/`total` from `slo.yaml` into the column expression.
+- **Burn alerts** (budget exhaustion in N hours) for page/ticket.
+- **Triggers** for alerts on queries (error rate, absence with `COUNT = 0`).
+- **How to apply:** Terraform `honeycombio_derived_column`, `honeycombio_slo`, `honeycombio_burn_alert`, `honeycombio_trigger`.
 
 ## 6. Dashboards
 
-Boards com queries salvas; Terraform `honeycombio_board`. Marcações (markers) de deploy via API/CLI.
+Boards with saved queries; Terraform `honeycombio_board`. Deploy annotations (markers) through the API/CLI.
 
-## 7. Custo e uso
+## 7. Cost and usage
 
-Cobrança por **eventos** (spans, logs) por mês, não por cardinalidade. Controle com amostragem (Refinery/tail sampling) e filtros de spans ruidosos. Confira a página de preços.
+Billed by **events** (spans, logs) per month, not by cardinality. Control it with sampling (Refinery/tail sampling) and filters for noisy spans. Check the pricing page.
 
-## 8. Limites e armadilhas
+## 8. Limits and pitfalls
 
-- Spans demais (granularidade fina) é o principal custo.
-- Amostragem sem registrar o sample rate → contagens subestimadas.
-- Colunas demais por dataset têm limite — evite atributos com nomes dinâmicos.
+- Too many spans (fine granularity) is the main cost.
+- Sampling without recording the sample rate → underestimated counts.
+- There is a limit on columns per dataset — avoid attributes with dynamic names.

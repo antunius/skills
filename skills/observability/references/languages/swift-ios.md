@@ -1,18 +1,18 @@
 # Swift (iOS)
 
-Aplicações foco: SwiftUI/UIKit com `URLSession`. Regras gerais (crash-free, privacidade, consentimento, custo): `frontend-mobile.md`.
+Focus applications: SwiftUI/UIKit with `URLSession`. General rules (crash-free, privacy, consent, cost): `frontend-mobile.md`.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11, contra a documentação do `opentelemetry-swift`.
-- **Versões:** `opentelemetry-swift` (Swift Package Manager) — API de traces utilizável; métricas, logs e instrumentações de mobile ainda evoluem. Crash reporting **não** é o ponto forte do OTel em iOS: combine com uma ferramenta dedicada. Confira o repositório para a versão atual.
+- **Checked in:** 2026-11, against the `opentelemetry-swift` documentation.
+- **Versions:** `opentelemetry-swift` (Swift Package Manager) — the traces API is usable; metrics, logs and mobile instrumentations are still evolving. Crash reporting is **not** OTel's strong point on iOS: combine it with a dedicated tool. Check the repository for the current version.
 - **Docs:** https://opentelemetry.io/docs/languages/swift/ · https://github.com/open-telemetry/opentelemetry-swift
 
-## 1. Detectar
+## 1. Detect
 
-- **Manifestos:** `Package.swift`, `Package.resolved`, `Podfile`, `*.xcodeproj`.
-- **Instrumentação existente:** `OpenTelemetryApi`/`OpenTelemetrySdk`, `FirebaseCrashlytics`, `Sentry`, `Datadog*`, `NewRelic`, `Embrace`, MetricKit (`MXMetricManager`).
-- **Pontos:** telas/rotas (SwiftUI `NavigationStack`, view controllers), chamadas `URLSession`/Alamofire, gravações locais (Core Data), deep links, push notifications.
+- **Manifests:** `Package.swift`, `Package.resolved`, `Podfile`, `*.xcodeproj`.
+- **Existing instrumentation:** `OpenTelemetryApi`/`OpenTelemetrySdk`, `FirebaseCrashlytics`, `Sentry`, `Datadog*`, `NewRelic`, `Embrace`, MetricKit (`MXMetricManager`).
+- **Points:** screens/routes (SwiftUI `NavigationStack`, view controllers), `URLSession`/Alamofire calls, local writes (Core Data), deep links, push notifications.
 
 ## 2. Setup
 
@@ -36,31 +36,31 @@ func setupTelemetry() {
     OpenTelemetry.registerTracerProvider(tracerProvider: provider)
 
     _ = URLSessionInstrumentation(configuration: URLSessionInstrumentationConfiguration(
-        shouldInjectTracingHeaders: { request in request.url?.host == "api.example.com" }   // só APIs próprias
+        shouldInjectTracingHeaders: { request in request.url?.host == "api.example.com" }   // own APIs only
     ))
 }
 ```
 
-(Nomes de tipos e inicializadores podem mudar entre versões — confira os exemplos do repositório.)
+(Type and initializer names may change between versions — check the examples in the repository.)
 
 ## 3. Resource attributes
 
-`service.name` do app, `service.version` (versão do app), `os.name`/`os.version`, `device.model.identifier` — limitados. Nunca IDs de usuário em resource.
+The app's `service.name`, `service.version` (app version), `os.name`/`os.version`, `device.model.identifier` — limited. Never user IDs in the resource.
 
-## 4. Auto-instrumentação
+## 4. Auto-instrumentation
 
-| Tipo | Como |
+| Type | How |
 |---|---|
-| Rede | `URLSessionInstrumentation` (spans + `traceparent` com filtro de host) |
-| Hangs, tempo de abertura, consumo | **MetricKit** (`MXMetricManager`): relatórios diários e diagnósticos de hang/crash — converta em métricas/eventos |
-| Crashes | ferramenta dedicada (Crashlytics, Sentry, PLCrashReporter/KSCrash) com **upload de dSYM** |
-| Telas | spans/eventos manuais por tela (template do nome da tela, não dados) |
+| Network | `URLSessionInstrumentation` (spans + `traceparent` with a host filter) |
+| Hangs, startup time, consumption | **MetricKit** (`MXMetricManager`): daily reports and hang/crash diagnostics — convert to metrics/events |
+| Crashes | dedicated tool (Crashlytics, Sentry, PLCrashReporter/KSCrash) with **dSYM upload** |
+| Screens | manual spans/events per screen (template of the screen name, not data) |
 
-## 5. Métricas
+## 5. Metrics
 
-- **Sessões sem crash** e **tempo de abertura** (a frio/a quente): via ferramenta de crash e MetricKit.
-- Métricas próprias: o SDK de métricas do `opentelemetry-swift` existe mas evolui — avalie; alternativa estável é enviar eventos e agregar no backend.
-- Atributos limitados: versão do app, versão do iOS, tipo de dispositivo, tela (template).
+- **Crash-free sessions** and **startup time** (cold/warm): through the crash tool and MetricKit.
+- Custom metrics: the `opentelemetry-swift` metrics SDK exists but is evolving — evaluate it; a stable alternative is sending events and aggregating in the backend.
+- Limited attributes: app version, iOS version, device type, screen (template).
 
 ## 6. Traces
 
@@ -80,40 +80,40 @@ func buy(cart: Cart) async throws {
 }
 ```
 
-**Contexto em async/await:** a propagação automática de span ativo entre `Task`s depende do context manager configurado — confira o suporte da versão; na dúvida, passe o span pai explicitamente (`setParent`).
+**Context in async/await:** automatic propagation of the active span between `Task`s depends on the configured context manager — check the support in your version; when in doubt, pass the parent span explicitly (`setParent`).
 
 ## 7. Logs
 
-`os.Logger` para diagnóstico local; para telemetria, eventos estruturados (mensagem constante + atributos) enviados em lote. Nada de PII.
+`os.Logger` for local diagnosis; for telemetry, structured events (constant message + attributes) sent in batches. No PII.
 
-## 8. Erros
+## 8. Errors
 
-- `error.type` = tipo do erro (`String(describing: type(of: error))`) ou código de domínio; nunca `localizedDescription`.
-- Erros de rede (`URLError.notConnectedToInternet`, `.timedOut`) com valores fixos (`network`, `timeout`).
+- `error.type` = error type (`String(describing: type(of: error))`) or domain code; never `localizedDescription`.
+- Network errors (`URLError.notConnectedToInternet`, `.timedOut`) with fixed values (`network`, `timeout`).
 
-## 9. Convivência
+## 9. Coexistence
 
-Se Crashlytics/Sentry/Datadog já estão no app, mantenha e use o OTel para traces de rede/jornada (ou o SDK do fornecedor em modo OTel). Não instrumente `URLSession` com dois SDKs.
+If Crashlytics/Sentry/Datadog are already in the app, keep them and use OTel for network/journey traces (or the vendor's SDK in OTel mode). Do not instrument `URLSession` with two SDKs.
 
-## 10. Offline e envio
+## 10. Offline and sending
 
-- **Buffer em disco** para eventos sem rede (o `opentelemetry-swift` tem decorators de persistência — confira) com limite de tamanho e idade.
-- Envio em lote; respeite modo de economia de dados/bateria.
-- Flush ao ir para background (`scenePhase == .background`).
+- **Disk buffer** for events without a network (`opentelemetry-swift` has persistence decorators — check) with a size and age limit.
+- Batched sending; respect data/battery saver mode.
+- Flush when going to the background (`scenePhase == .background`).
 
-## 11. Testes
+## 11. Tests
 
-`InMemoryExporter` do SDK em testes unitários; teste de UI verificando que requisições para terceiros **não** levam `traceparent`.
+The SDK's `InMemoryExporter` in unit tests; UI test checking that requests to third parties do **not** carry `traceparent`.
 
-## 12. Armadilhas
+## 12. Pitfalls
 
-- Sem upload de **dSYM** no build → crashes ilegíveis.
-- `shouldInjectTracingHeaders` liberado para todos os hosts.
-- Telemetria antes do consentimento (`frontend-mobile.md`).
-- Usar texto da tela ou nome do usuário como atributo.
+- No **dSYM** upload in the build → unreadable crashes.
+- `shouldInjectTracingHeaders` allowed for every host.
+- Telemetry before consent (`frontend-mobile.md`).
+- Using screen text or the user's name as an attribute.
 
-## 13. Verificar localmente
+## 13. Verify locally
 
-Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+For one specific metric, follow the six steps in `metrics.md` §12 (exists → name/type/unit → distribution → tags → value moves → reaches the backend); the commands below cover steps 1–5.
 
-Aponte o exporter para o Collector local (via IP da máquina no simulador), percorra a jornada e confira o trace do app ao backend no Grafana.
+Point the exporter to the local Collector (through the machine's IP in the simulator), go through the journey and check the trace from the app to the backend in Grafana.

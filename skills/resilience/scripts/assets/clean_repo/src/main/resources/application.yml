@@ -3,11 +3,11 @@ server:
 
 spring:
   application:
-    name: loja
+    name: store
   lifecycle:
     timeout-per-shutdown-phase: 20s
   datasource:
-    url: jdbc:postgresql://localhost:5432/loja?options=-c%20statement_timeout=5000
+    url: jdbc:postgresql://localhost:5432/store?options=-c%20statement_timeout=5000
     username: app
     hikari:
       connection-timeout: 2000
@@ -28,7 +28,7 @@ spring:
         enable.idempotence: true
         max.block.ms: 2000
     consumer:
-      group-id: loja
+      group-id: store
       enable-auto-commit: false
     listener:
       ack-mode: manual
@@ -36,7 +36,7 @@ spring:
     openfeign:
       client:
         config:
-          frete:
+          shipping:
             connect-timeout: 500
             read-timeout: 800
 
@@ -54,7 +54,7 @@ management:
 resilience4j:
   retry:
     instances:
-      pagamento:
+      payment:
         max-attempts: 3
         wait-duration: 200ms
         enable-exponential-backoff: true
@@ -62,6 +62,6 @@ resilience4j:
         enable-randomized-wait: true
   circuitbreaker:
     instances:
-      pagamento:
+      payment:
         sliding-window-size: 20
         failure-rate-threshold: 50

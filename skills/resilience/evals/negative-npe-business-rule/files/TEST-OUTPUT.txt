@@ -1,0 +1,17 @@
+[INFO] Running com.example.store.discount.DiscountCalculatorTest
+[ERROR] Tests run: 4, Failures: 1, Errors: 2, Skipped: 0, Time elapsed: 0.041 s <<< FAILURE! -- in com.example.store.discount.DiscountCalculatorTest
+[ERROR] com.example.store.discount.DiscountCalculatorTest.appliesTenPercent -- Time elapsed: 0.012 s <<< FAILURE!
+org.opentest4j.AssertionFailedError:
+expected: 180.00
+ but was: 0.00
+	at com.example.store.discount.DiscountCalculatorTest.appliesTenPercent(DiscountCalculatorTest.java:17)
+[ERROR] com.example.store.discount.DiscountCalculatorTest.noCouponKeepsSubtotal -- Time elapsed: 0.002 s <<< ERROR!
+java.lang.NullPointerException: Cannot invoke "String.toUpperCase()" because "couponCode" is null
+	at com.example.store.discount.DiscountCalculator.apply(DiscountCalculator.java:16)
+	at com.example.store.discount.DiscountCalculatorTest.noCouponKeepsSubtotal(DiscountCalculatorTest.java:27)
+[ERROR] com.example.store.discount.DiscountCalculatorTest.unknownCouponKeepsSubtotal -- Time elapsed: 0.001 s <<< ERROR!
+java.lang.NullPointerException: Cannot invoke "com.example.store.discount.Coupon.minimumAmount()" because "coupon" is null
+	at com.example.store.discount.DiscountCalculator.apply(DiscountCalculator.java:18)
+	at com.example.store.discount.DiscountCalculatorTest.unknownCouponKeepsSubtotal(DiscountCalculatorTest.java:32)
+[INFO]
+[ERROR] Tests run: 4, Failures: 1, Errors: 2, Skipped: 0

@@ -1,28 +1,28 @@
 #!/usr/bin/env python3
-"""Gera o dashboard padrão de serviço do Grafana (Prometheus/Mimir) com o Grafana Foundation SDK.
+"""Generates the default Grafana service dashboard (Prometheus/Mimir) with the Grafana Foundation SDK.
 
-Entrada: um YAML (templates/dashboard.yaml) + os SLOs em OpenSLO (templates/slo.yaml).
-Saída: JSON do dashboard em <dir do YAML>/grafana/<uid>.json — carregado por provisioning ou por
-scripts/grafana_apply.py. O JSON gerado é versionado; o YAML é a fonte de verdade.
+Input: a YAML (templates/dashboard.yaml) + the SLOs in OpenSLO (templates/slo.yaml).
+Output: dashboard JSON in <YAML dir>/grafana/<uid>.json — loaded by provisioning or by
+scripts/grafana_apply.py. The generated JSON is versioned; the YAML is the source of truth.
 
-    python gen_dashboard.py observability/dashboards/checkout.dashboard.yaml          # gera/atualiza
-    python gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --check  # CI: falha se desatualizado
+    python gen_dashboard.py observability/dashboards/checkout.dashboard.yaml          # generates/updates
+    python gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --check  # CI: fails if out of date
     python gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --stdout
 
-Requisitos: Python >= 3.11 e o SDK com versão FIXA:
+Requirements: Python >= 3.11 and the SDK at a PINNED version:
     pip install 'grafana-foundation-sdk~=0.0.22'
-Não instale sem versão: o PyPI tem releases antigas com epoch (ex.: 1769699998!10.1.0, feitas para o
-Grafana 10.1) que o pip considera "mais novas". A validação do YAML e o lint das queries não precisam do SDK.
+Do not install it without a version: PyPI has old releases with an epoch (e.g. 1769699998!10.1.0, made for
+Grafana 10.1) that pip considers "newer". YAML validation and query linting do not need the SDK.
 
-Faixas geradas (references/dashboards.md, seção 2): SLOs (SLI, budget restante, burn rate 1h/6h por SLO) →
-RED de entrada (taxa por rota, erro por error.type, p50/p95/p99, heatmap, rotas mais lentas) → uma linha por
-dependência (erro e p95, críticas primeiro) → saturação → painéis específicos. Variáveis $env (+ $version),
-marcação de deploys (tags deploy + serviço) e links no topo.
+Rows generated (references/dashboards.md, section 2): SLOs (SLI, remaining budget, burn rate 1h/6h per SLO) →
+inbound RED (rate by route, errors by error.type, p50/p95/p99, heatmap, slowest routes) → one line per
+dependency (errors and p95, critical ones first) → saturation → specific panels. Variables $env (+ $version),
+deploy annotations (tags deploy + service) and links at the top.
 
-Só sinais técnicos: painel livre com métrica que parece de negócio gera aviso DSH-06 (dashboard de negócio é
-separado; references/dashboards.md §7). Prefixos técnicos próprios: campo 'technical_prefixes' do YAML.
+Technical signals only: a free panel with a metric that looks like a business one raises warning DSH-06 (the business
+dashboard is separate; references/dashboards.md §7). Your own technical prefixes: YAML field 'technical_prefixes'.
 
-Códigos de saída: 0 ok · 1 --check encontrou diferença · 2 erro de configuração ou SDK ausente.
+Exit codes: 0 ok · 1 --check found a difference · 2 configuration error or missing SDK.
 """
 from __future__ import annotations
 
@@ -46,13 +46,13 @@ DEP_METRICS = {
 VIZ = ("timeseries", "stat", "gauge", "table")
 MAX_PANELS = 20  # DSH-01
 RATE_FUNCS = re.compile(r"\b(rate|irate|increase|delta|idelta|deriv)\s*\(")
-# _total e _bucket são sempre cumulativos. _count/_sum só quando vêm de histograma (sufixo de unidade antes):
-# db_client_connection_count (UpDownCounter semconv) é um valor instantâneo e não deve ser marcado.
+# _total and _bucket are always cumulative. _count/_sum only when they come from a histogram (unit suffix before):
+# db_client_connection_count (semconv UpDownCounter) is an instantaneous value and must not be flagged.
 COUNTER_SERIES = re.compile(
     r"\b[a-zA-Z_:][a-zA-Z0-9_:]*(_total|_bucket|_(seconds|milliseconds|bytes|ratio)_(count|sum))\b")
 AVG_LATENCY = re.compile(r"_sum\b[^/]*\)\s*/\s*[^/]*_count\b", re.S)
-# DSH-06: o dashboard de serviço só tem sinais técnicos. Métrica cujo nome não casa com nenhum destes prefixos
-# (semconv técnica, runtime, infra) nem termina em unidade técnica é tratada como provável métrica de negócio.
+# DSH-06: the service dashboard only has technical signals. A metric whose name matches none of these prefixes
+# (technical semconv, runtime, infra) and does not end in a technical unit is treated as a probable business metric.
 TECHNICAL_PREFIXES = (
     "http_", "rpc_", "grpc_", "db_", "messaging_", "kafka_", "rabbitmq_", "redis_", "dns_", "tls_",
     "process_", "system_", "container_", "kube_", "k8s_", "node_", "machine_", "cpu_", "memory_",
@@ -87,73 +87,73 @@ class Result:
     warnings: List[str] = field(default_factory=list)
 
 
-# --------------------------------------------------------------------------- configuração
+# --------------------------------------------------------------------------- configuration
 
 
 def _req(cfg: Dict[str, Any], key: str, where: str = "") -> Any:
     value = cfg.get(key)
     if value in (None, "", []):
-        raise ConfigError(f"{where}'{key}' é obrigatório")
+        raise ConfigError(f"{where}'{key}' is required")
     return value
 
 
 def validate(cfg: Any) -> List[str]:
-    """Erros de configuração (lista vazia = ok)."""
+    """Configuration errors (empty list = ok)."""
     if not isinstance(cfg, dict):
-        return ["o arquivo precisa ser um mapeamento YAML"]
+        return ["the file must be a YAML mapping"]
     errors: List[str] = []
     for key in ("service", "selector", "env_label", "environments", "inbound"):
         if cfg.get(key) in (None, "", []):
-            errors.append(f"'{key}' é obrigatório")
+            errors.append(f"'{key}' is required")
     ds = cfg.get("datasource")
     if ds is not None and not (isinstance(ds, dict) and ds.get("uid")):
-        errors.append("'datasource' precisa de type e uid")
+        errors.append("'datasource' needs type and uid")
     if cfg.get("environments") is not None and not isinstance(cfg.get("environments"), list):
-        errors.append("'environments' precisa ser uma lista (o primeiro é o padrão)")
+        errors.append("'environments' must be a list (the first one is the default)")
     inbound = cfg.get("inbound")
     if isinstance(inbound, dict):
         if not inbound.get("metric"):
-            errors.append("'inbound.metric' é obrigatório")
+            errors.append("'inbound.metric' is required")
         elif re.search(r"_(bucket|count|sum)$", str(inbound["metric"])):
-            errors.append("'inbound.metric' é a base do histograma, sem _bucket/_count/_sum")
+            errors.append("'inbound.metric' is the histogram base name, without _bucket/_count/_sum")
     elif inbound is not None:
-        errors.append("'inbound' precisa ser um mapeamento")
+        errors.append("'inbound' must be a mapping")
     for i, dep in enumerate(cfg.get("dependencies") or []):
         where = f"dependencies[{i}]"
         if not isinstance(dep, dict) or not dep.get("name"):
-            errors.append(f"{where}: 'name' é obrigatório")
+            errors.append(f"{where}: 'name' is required")
             continue
         if not dep.get("metric") and dep.get("kind") not in DEP_METRICS:
-            errors.append(f"{where} ({dep['name']}): 'kind' deve ser {' | '.join(DEP_METRICS)} ou informe 'metric'")
+            errors.append(f"{where} ({dep['name']}): 'kind' must be {' | '.join(DEP_METRICS)}, or give 'metric'")
     for section in ("saturation", "panels"):
         for i, p in enumerate(cfg.get(section) or []):
             errors.extend(_validate_panel(p, f"{section}[{i}]"))
     tp = cfg.get("technical_prefixes")
     if tp is not None and not (isinstance(tp, list) and all(isinstance(x, str) and x for x in tp)):
-        errors.append("'technical_prefixes' precisa ser uma lista de prefixos (texto)")
+        errors.append("'technical_prefixes' must be a list of prefixes (text)")
     for i, link in enumerate(cfg.get("links") or []):
         if not isinstance(link, dict) or not link.get("title") or not link.get("url"):
-            errors.append(f"links[{i}]: 'title' e 'url' são obrigatórios")
+            errors.append(f"links[{i}]: 'title' and 'url' are required")
     return errors
 
 
 def _validate_panel(p: Any, where: str) -> List[str]:
     if not isinstance(p, dict):
-        return [f"{where}: precisa ser um mapeamento"]
+        return [f"{where}: must be a mapping"]
     errors = []
     title = p.get("title") or "?"
     for key in ("title", "unit", "description"):
         if not p.get(key):
-            hint = " (DSH-03: todo painel tem unidade)" if key == "unit" else \
-                " (o que observar)" if key == "description" else ""
-            errors.append(f"{where} ({title}): '{key}' é obrigatório{hint}")
+            hint = " (DSH-03: every panel has a unit)" if key == "unit" else \
+                " (what to look for)" if key == "description" else ""
+            errors.append(f"{where} ({title}): '{key}' is required{hint}")
     if not p.get("expr") and not p.get("queries"):
-        errors.append(f"{where} ({title}): informe 'expr' ou 'queries'")
+        errors.append(f"{where} ({title}): give 'expr' or 'queries'")
     if p.get("viz", "timeseries") not in VIZ:
-        errors.append(f"{where} ({title}): 'viz' deve ser {' | '.join(VIZ)}")
+        errors.append(f"{where} ({title}): 'viz' must be {' | '.join(VIZ)}")
     width = p.get("width", 12)
     if not isinstance(width, int) or not 1 <= width <= 24:
-        errors.append(f"{where} ({title}): 'width' deve ser inteiro de 1 a 24")
+        errors.append(f"{where} ({title}): 'width' must be an integer from 1 to 24")
     return errors
 
 
@@ -167,7 +167,7 @@ def load_config(path: str) -> Dict[str, Any]:
 
 
 def load_slos(paths: List[str]) -> Tuple[List[Slo], List[str]]:
-    """Lê SLOs OpenSLO com ratioMetric. Outros tipos viram aviso (não há query para o painel)."""
+    """Reads OpenSLO SLOs with ratioMetric. Other types become a warning (there is no query for the panel)."""
     slos: List[Slo] = []
     warnings: List[str] = []
     for path in paths:
@@ -184,14 +184,14 @@ def load_slos(paths: List[str]) -> Tuple[List[Slo], List[str]]:
                 good = ratio["good"]["metricSource"]["spec"]["query"]
                 total = ratio["total"]["metricSource"]["spec"]["query"]
             except (KeyError, TypeError):
-                warnings.append(f"SLO {name}: só ratioMetric com good/total é suportado — painéis omitidos")
+                warnings.append(f"SLO {name}: only ratioMetric with good/total is supported — panels omitted")
                 continue
             objectives = spec.get("objectives") or []
             if not objectives or objectives[0].get("target") is None:
-                warnings.append(f"SLO {name}: sem objectives[0].target — painéis omitidos")
+                warnings.append(f"SLO {name}: no objectives[0].target — panels omitted")
                 continue
             if len(objectives) > 1:
-                warnings.append(f"SLO {name}: só o primeiro objective entra no dashboard")
+                warnings.append(f"SLO {name}: only the first objective goes into the dashboard")
             windows = spec.get("timeWindow") or [{}]
             slos.append(Slo(
                 name=name,
@@ -204,7 +204,7 @@ def load_slos(paths: List[str]) -> Tuple[List[Slo], List[str]]:
     return slos, warnings
 
 
-# --------------------------------------------------------------------------- PromQL (sem SDK)
+# --------------------------------------------------------------------------- PromQL (without the SDK)
 
 
 def selector(cfg: Dict[str, Any], extra: str = "") -> str:
@@ -266,21 +266,21 @@ def dependency_queries(cfg: Dict[str, Any], dep: Dict[str, Any]) -> Dict[str, st
 
 
 def lint_expr(expr: str) -> List[str]:
-    """Problemas que o dashboard não deve ter: DSH-04 (contador sem taxa) e MET-03 (latência média)."""
+    """Problems the dashboard must not have: DSH-04 (counter without a rate) and MET-03 (average latency)."""
     problems = []
     if COUNTER_SERIES.search(expr) and not RATE_FUNCS.search(expr):
-        problems.append("DSH-04: contador/histograma sem rate()/increase() — o valor bruto não significa nada")
+        problems.append("DSH-04: counter/histogram without rate()/increase() — the raw value means nothing")
     if AVG_LATENCY.search(expr):
-        problems.append("MET-03: _sum / _count é latência média — use histogram_quantile")
+        problems.append("MET-03: _sum / _count is average latency — use histogram_quantile")
     return problems
 
 
 def business_warnings(cfg: Dict[str, Any]) -> List[str]:
-    """DSH-06: painéis livres (saturation/panels) que usam métrica com cara de negócio.
+    """DSH-06: free panels (saturation/panels) that use a metric that looks like a business one.
 
-    Heurística: uma métrica é técnica se o nome começa com um prefixo técnico (TECHNICAL_PREFIXES +
-    technical_prefixes do YAML) ou termina em unidade técnica (_seconds, _bytes, _ratio). O resto
-    (ex.: checkout_orders_created_total, auth_logins_total) gera aviso: vai para o dashboard de negócio.
+    Heuristic: a metric is technical if its name starts with a technical prefix (TECHNICAL_PREFIXES +
+    technical_prefixes from the YAML) or ends in a technical unit (_seconds, _bytes, _ratio). The rest
+    (e.g. checkout_orders_created_total, auth_logins_total) raises a warning: it goes in the business dashboard.
     """
     extra = tuple(str(x) for x in (cfg.get("technical_prefixes") or []))
     prefixes = TECHNICAL_PREFIXES + extra
@@ -298,9 +298,9 @@ def business_warnings(cfg: Dict[str, Any]) -> List[str]:
                     names.add(name)
             if names:
                 warnings.append(
-                    f"DSH-06: painel '{p.get('title') or '?'}' ({section}) usa {', '.join(sorted(names))}, "
-                    f"que parece métrica de negócio. Mova para o dashboard de negócio da jornada e deixe só um "
-                    f"link aqui (references/dashboards.md §7). Se for técnica, inclua o prefixo em "
+                    f"DSH-06: panel '{p.get('title') or '?'}' ({section}) uses {', '.join(sorted(names))}, "
+                    f"which looks like a business metric. Move it to the journey's business dashboard and leave only a "
+                    f"link here (references/dashboards.md §7). If it is technical, add the prefix to "
                     f"'technical_prefixes'")
     return warnings
 
@@ -310,14 +310,14 @@ def business_warnings(cfg: Dict[str, Any]) -> List[str]:
 
 def _import_sdk():
     if sys.version_info < (3, 11):
-        raise ConfigError(f"gerar o JSON requer Python >= 3.11 (este é {sys.version.split()[0]})")
+        raise ConfigError(f"generating the JSON requires Python >= 3.11 (this is {sys.version.split()[0]})")
     try:
         from grafana_foundation_sdk.builders import (dashboard, gauge, heatmap, prometheus, stat,
                                                      table, timeseries, common as cb)
         from grafana_foundation_sdk.cog.encoder import JSONEncoder
         from grafana_foundation_sdk.models import common, dashboard as dm, prometheus as pm
     except ImportError:
-        raise ConfigError(f"Grafana Foundation SDK não instalado: pip install '{SDK_PIN}'") from None
+        raise ConfigError(f"Grafana Foundation SDK not installed: pip install '{SDK_PIN}'") from None
     return locals()
 
 
@@ -328,8 +328,8 @@ def _sdk_version_warning() -> Optional[str]:
     except Exception:  # noqa: BLE001
         return None
     if "!" in v:
-        return (f"grafana-foundation-sdk {v} é uma release antiga com epoch (Grafana 10/11); "
-                f"instale '{SDK_PIN}'")
+        return (f"grafana-foundation-sdk {v} is an old release with an epoch (Grafana 10/11); "
+                f"install '{SDK_PIN}'")
     return None
 
 
@@ -392,19 +392,19 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
         return D.Row(title).id(next(next_id))
 
     env_default = str(cfg["environments"][0])
-    question = cfg.get("question") or "O serviço está saudável? Se não, onde?"
-    desc_parts = [f"Pergunta: {question}", f"Público: {cfg.get('audience') or 'plantão'}"]
+    question = cfg.get("question") or "Is the service healthy? If not, where?"
+    desc_parts = [f"Question: {question}", f"Audience: {cfg.get('audience') or 'on-call'}"]
     if cfg.get("owner"):
-        desc_parts.append(f"Dono: {cfg['owner']}")
-    desc_parts.append("Gerado por scripts/gen_dashboard.py — edite o YAML, não a interface.")
+        desc_parts.append(f"Owner: {cfg['owner']}")
+    desc_parts.append("Generated by scripts/gen_dashboard.py — edit the YAML, not the UI.")
 
-    d = (D.Dashboard(cfg.get("title") or f"{service} — visão geral")
+    d = (D.Dashboard(cfg.get("title") or f"{service} — overview")
          .uid(cfg.get("uid") or f"{service}-overview")
          .description(" · ".join(desc_parts))
          .tags([service, "service-overview", "managed-by-code"])
          .timezone("browser").time("now-6h", "now").refresh("1m")
          .tooltip(dm.DashboardCursorSync.CROSSHAIR)
-         .with_variable(D.CustomVariable("env").label("Ambiente")
+         .with_variable(D.CustomVariable("env").label("Environment")
                         .values(",".join(str(e) for e in cfg["environments"]))
                         .current(dm.VariableOption(text=env_default, value=env_default)))
          .annotation(D.AnnotationQuery().name("Deploys")
@@ -415,7 +415,7 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
         m = cfg["inbound"]["metric"]
         base = f'{cfg["selector"]},{cfg["env_label"]}="$env"'
         d = d.with_variable(
-            D.QueryVariable("version").label("Versão").datasource(ds)
+            D.QueryVariable("version").label("Version").datasource(ds)
             .query(f'label_values({m}_count{{{base}}}, {cfg["version_label"]})')
             .refresh(dm.VariableRefresh.ON_TIME_RANGE_CHANGED)
             .include_all(True).all_value(".*").multi(True)
@@ -424,76 +424,76 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
         d = d.link(D.DashboardLink(str(link["title"])).type(dm.DashboardLinkType.LINK)
                    .url(str(link["url"])).target_blank(True).keep_time(True))
 
-    # Faixa 1 — SLOs
+    # Row 1 — SLOs
     if slos:
         d = d.with_row(row("SLOs"))
         for slo in slos:
             sq = slo_queries(slo)
-            budget_note = (f"Meta {slo.target:.4g} em {slo.window}. Queries do SLO (não seguem $env). "
-                           f"Janela longa é cara: prefira recording rules (dashboards.md, seção 10).")
+            budget_note = (f"Target {slo.target:.4g} over {slo.window}. SLO queries (they do not follow $env). "
+                           f"A long window is expensive: prefer recording rules (dashboards.md, section 10).")
             d = d.with_panel(single(
-                "stat", f"{slo.title} ({slo.window})", f"Abaixo da meta = budget estourado. {budget_note}",
+                "stat", f"{slo.title} ({slo.window})", f"Below the target = budget exhausted. {budget_note}",
                 "percentunit", q(sq["sli"]), 6, [(None, "red"), (slo.target, "green")], decimals=3))
             d = d.with_panel(single(
-                "gauge", f"{slo.title} — budget restante",
-                "Abaixo de 25%: siga a política de error budget do SLO. Negativo = estourado.",
+                "gauge", f"{slo.title} — remaining budget",
+                "Below 25%: follow the SLO's error budget policy. Negative = exhausted.",
                 "percentunit", q(sq["budget"]), 6, [(None, "red"), (0, "orange"), (0.25, "green")],
                 max=1))
             d = d.with_panel(ts(
                 f"{slo.title} — burn rate",
-                f"Acima de {BURN_FAST:g} (1h) ou {BURN_SLOW:g} (6h) = alertas de page do SLO.",
+                f"Above {BURN_FAST:g} (1h) or {BURN_SLOW:g} (6h) = the SLO's page alerts.",
                 "x", [q(sq["burn_1h"], "1h", "A"), q(sq["burn_6h"], "6h", "B")], w=12, h=6,
                 steps=[(None, "green"), (BURN_SLOW, "orange"), (BURN_FAST, "red")], line=True))
     elif cfg.get("slos"):
-        warnings.append("nenhum SLO utilizável encontrado — faixa de SLOs omitida")
+        warnings.append("no usable SLO found — SLO row omitted")
     else:
-        warnings.append("sem SLOs: a faixa de SLOs (obrigatória no dashboard padrão) ficou de fora")
+        warnings.append("no SLOs: the SLO row (mandatory in the default dashboard) was left out")
 
-    # Faixa 2 — RED de entrada
+    # Row 2 — inbound RED
     rq = red_queries(cfg)
     route = cfg["inbound"].get("route_label", "http_route")
     lat_steps = None
     if cfg["inbound"].get("latency_threshold") is not None:
         lat_steps = [(None, "green"), (float(cfg["inbound"]["latency_threshold"]), "red")]
-    d = d.with_row(row("Entrada (RED)"))
-    d = d.with_panel(ts("Requisições por rota (top 10)",
-                        "Queda brusca em todas as rotas = problema antes do serviço (LB, DNS, cliente).",
+    d = d.with_row(row("Inbound (RED)"))
+    d = d.with_panel(ts("Requests by route (top 10)",
+                        "Sudden drop on every route = problem before the service (LB, DNS, client).",
                         "reqps", [q(rq["requests"], f"{{{{{route}}}}}")], w=8))
-    d = d.with_panel(ts("Taxa de erro por error.type",
-                        "Um error.type novo logo após um deploy (marcação azul) = regressão.",
+    d = d.with_panel(ts("Error rate by error.type",
+                        "A new error.type right after a deploy (blue annotation) = regression.",
                         "percentunit", [q(rq["errors"], "{{error_type}}")], w=8))
-    d = d.with_panel(ts("Latência p50 / p95 / p99",
-                        "p99 acima da linha = SLO de latência em risco. Clique num exemplar para abrir o trace.",
+    d = d.with_panel(ts("Latency p50 / p95 / p99",
+                        "p99 above the line = latency SLO at risk. Click an exemplar to open the trace.",
                         "s", [q(e, f"p{int(float(k) * 100)}", r, exemplar=True)
                               for (k, e), r in zip(rq["latency"].items(), "ABC")],
                         w=8, steps=lat_steps, line=True))
     hm = sdk["heatmap"].Panel().calculate(False).with_target(
         q(rq["heatmap"], "{{le}}").format(pm.PromQueryFormat.HEATMAP))
-    d = d.with_panel(finish(hm, "Distribuição de latência",
-                            "Duas faixas (bimodal) = dois caminhos, ex.: com e sem cache.", "s", 12))
+    d = d.with_panel(finish(hm, "Latency distribution",
+                            "Two bands (bimodal) = two paths, e.g. cached and uncached.", "s", 12))
     tb = sdk["table"].Panel().with_target(
         q(rq["slowest"], f"{{{{{route}}}}}").instant().format(pm.PromQueryFormat.TABLE))
-    d = d.with_panel(finish(tb, "Rotas mais lentas (p95 no período)",
-                            "Rota nova no topo depois de um deploy = regressão localizada.", "s", 12))
+    d = d.with_panel(finish(tb, "Slowest routes (p95 over the period)",
+                            "A new route at the top after a deploy = localized regression.", "s", 12))
 
-    # Faixa 3 — dependências (críticas primeiro)
+    # Row 3 — dependencies (critical ones first)
     deps = sorted(cfg.get("dependencies") or [], key=lambda dep: not dep.get("critical"))
     if deps:
-        d = d.with_row(row("Dependências de saída"))
+        d = d.with_row(row("Outbound dependencies"))
         for dep in deps:
             dq = dependency_queries(cfg, dep)
-            tag = " (crítica)" if dep.get("critical") else ""
-            d = d.with_panel(ts(f"{dep['name']}{tag} — taxa de erro",
-                                "Erro numa dependência crítica junto com erro na entrada = causa provável.",
-                                "percentunit", [q(dq["errors"], "erro")], h=6))
-            d = d.with_panel(ts(f"{dep['name']}{tag} — latência p95",
-                                "Dependência lenta antes do serviço ficar lento.", "s",
+            tag = " (critical)" if dep.get("critical") else ""
+            d = d.with_panel(ts(f"{dep['name']}{tag} — error rate",
+                                "Errors in a critical dependency together with inbound errors = probable cause.",
+                                "percentunit", [q(dq["errors"], "error")], h=6))
+            d = d.with_panel(ts(f"{dep['name']}{tag} — p95 latency",
+                                "Dependency slow before the service becomes slow.", "s",
                                 [q(dq["p95"], "p95", exemplar=True)], h=6))
     else:
-        warnings.append("sem dependências: preencha 'dependencies' a partir da coverage.md")
+        warnings.append("no dependencies: fill in 'dependencies' from coverage.md")
 
-    # Faixas 4 e 5 — saturação e painéis específicos
-    for section, title in (("saturation", "Saturação"), ("panels", "Específicos")):
+    # Rows 4 and 5 — saturation and specific panels
+    for section, title in (("saturation", "Saturation"), ("panels", "Specific")):
         items = cfg.get(section) or []
         if not items:
             continue
@@ -518,8 +518,8 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
                 d = d.with_panel(finish(tb, p["title"], p["description"], p["unit"], w))
 
     if panel_count > MAX_PANELS:
-        warnings.append(f"DSH-01: {panel_count} painéis (máximo ~{MAX_PANELS}); mova dependências não "
-                        f"críticas ou específicos para dashboards de componente com link")
+        warnings.append(f"DSH-01: {panel_count} panels (maximum ~{MAX_PANELS}); move non-critical "
+                        f"dependencies or specific panels to component dashboards with a link")
     sdk_warning = _sdk_version_warning()
     if sdk_warning:
         warnings.append(sdk_warning)
@@ -530,7 +530,7 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
 
 
 class _TagsQuery:
-    """Alvo da anotação nativa do Grafana por tags (o SDK não tem builder para ele)."""
+    """Target of Grafana's native annotation by tags (the SDK has no builder for it)."""
 
     def __init__(self, tags: List[str]):
         self.tags = tags
@@ -538,12 +538,12 @@ class _TagsQuery:
     def to_json(self) -> Dict[str, Any]:
         return {"type": "tags", "tags": self.tags, "limit": 100, "matchAny": False}
 
-    def build(self) -> "_TagsQuery":  # o SDK só chama build() e depois to_json()
+    def build(self) -> "_TagsQuery":  # the SDK only calls build() and then to_json()
         return self
 
 
 def _strip_placement(dash: Dict[str, Any]) -> None:
-    """O SDK põe links e anotações em placement=inControlsMenu (escondidos num menu). Queremos visíveis."""
+    """The SDK sets links and annotations to placement=inControlsMenu (hidden in a menu). We want them visible."""
     for item in dash.get("links") or []:
         item.pop("placement", None)
     for item in (dash.get("annotations") or {}).get("list") or []:
@@ -569,17 +569,17 @@ def _slo_paths(cfg: Dict[str, Any], config_path: str, cli: Optional[List[str]]) 
         elif os.path.exists(path):
             paths.append(path)
         else:
-            raise ConfigError(f"SLO não encontrado: {entry} (relativo a {base})")
+            raise ConfigError(f"SLO not found: {entry} (relative to {base})")
     return paths
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Gera o dashboard padrão de serviço do Grafana com o Foundation SDK.")
-    ap.add_argument("config", help="YAML no formato de templates/dashboard.yaml")
-    ap.add_argument("--slo", action="append", help="arquivo OpenSLO (repetível); padrão: campo 'slos' do YAML")
-    ap.add_argument("--out", help="arquivo de saída; padrão: <dir do YAML>/grafana/<uid>.json")
-    ap.add_argument("--check", action="store_true", help="não escreve; sai com 1 se o JSON versionado estiver desatualizado")
-    ap.add_argument("--stdout", action="store_true", help="imprime o JSON em vez de gravar")
+    ap = argparse.ArgumentParser(description="Generates the default Grafana service dashboard with the Foundation SDK.")
+    ap.add_argument("config", help="YAML in the format of templates/dashboard.yaml")
+    ap.add_argument("--slo", action="append", help="OpenSLO file (repeatable); default: 'slos' field of the YAML")
+    ap.add_argument("--out", help="output file; default: <YAML dir>/grafana/<uid>.json")
+    ap.add_argument("--check", action="store_true", help="does not write; exits with 1 if the versioned JSON is out of date")
+    ap.add_argument("--stdout", action="store_true", help="prints the JSON instead of writing it")
     args = ap.parse_args(argv)
 
     try:
@@ -588,10 +588,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         warnings += business_warnings(cfg)
         result = build(cfg, slos)
     except (ConfigError, obs_yaml.YamlError, OSError) as exc:
-        print(f"erro: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr)
         return 2
     for w in warnings + result.warnings:
-        print(f"aviso: {w}", file=sys.stderr)
+        print(f"warning: {w}", file=sys.stderr)
 
     text = render(result.dashboard)
     if args.stdout:
@@ -605,9 +605,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             current = fh.read()
     if args.check:
         if current == text:
-            print(f"ok: {out} em dia")
+            print(f"ok: {out} up to date")
             return 0
-        print(f"desatualizado: {out} — rode gen_dashboard.py sem --check e versione o resultado", file=sys.stderr)
+        print(f"out of date: {out} — run gen_dashboard.py without --check and version the result", file=sys.stderr)
         return 1
     if current == text:
         print(f"UNCHANGED {out}")
@@ -616,7 +616,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     with open(out, "w", encoding="utf-8") as fh:
         fh.write(text)
     n = sum(1 for p in result.dashboard.get("panels", []) if p.get("type") != "row")
-    print(f"{'UPDATE' if current else 'CREATE'} {out} ({n} painéis)")
+    print(f"{'UPDATE' if current else 'CREATE'} {out} ({n} panels)")
     return 0
 
 

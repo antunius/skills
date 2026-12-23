@@ -1,9 +1,0 @@
-schema_version: "1.1"
-name: java-api-pedido-duplo-clique
-expected_outcome: |
-  Identifica que o `existsByClienteIdAndCarrinhoId` seguido de `save` em PedidoService.criar é check-then-act com race (duas
-  requisições simultâneas passam na checagem) e que não há unique constraint na tabela; implementa Idempotency-Key armazenando a
-  resposta (status em andamento/concluído, hash do payload, 409/422 em conflito) e/ou unique constraint na chave natural
-  (cliente_id, carrinho_id), de modo que a requisição repetida devolva o mesmo pedido, com teste de requisições concorrentes.
-context:
-  scaffold_script: place-files.sh

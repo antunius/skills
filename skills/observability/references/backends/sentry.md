@@ -1,60 +1,60 @@
 # Sentry
 
-Foco em **erros** e **performance** (traces), forte em frontend e mobile. Não é um backend de métricas de infraestrutura nem substitui SLOs/alertas de burn rate — combine com outro backend para isso.
+Focused on **errors** and **performance** (traces), strong on frontend and mobile. It is not an infrastructure metrics backend and does not replace SLOs/burn rate alerts — combine it with another backend for that.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11 (de memória do produto; a integração com OpenTelemetry e a ingestão OTLP evoluem — confira a documentação).
+- **Checked in:** 2026-11 (from product knowledge; the OpenTelemetry integration and OTLP ingestion evolve — check the documentation).
 - **Docs:** https://docs.sentry.io/ · https://docs.sentry.io/concepts/otlp/
 
-## 1. Detectar
+## 1. Detect
 
-`SENTRY_DSN`, pacotes `@sentry/*`, `sentry-sdk`, `sentry-java`, `Sentry` (.NET/Swift/Android), `sentry.properties`, plugin de upload de source maps/símbolos no build.
+`SENTRY_DSN`, `@sentry/*`, `sentry-sdk`, `sentry-java`, `Sentry` (.NET/Swift/Android) packages, `sentry.properties`, source map/symbol upload plugin in the build.
 
-## 2. Envio
+## 2. Sending
 
-- **SDK do Sentry** (padrão): captura erros, performance, releases; em várias linguagens é construído sobre o OTel (ex.: JavaScript a partir da v8) — compartilhe o `TracerProvider` em vez de dois SDKs.
-- **OTLP:** o Sentry aceita traces OTLP em alguns planos/linguagens — confira.
-- **Source maps, dSYM, mapping R8:** upload no build (`sentry-cli` ou plugins) — essencial (`FE-02`).
+- **Sentry SDK** (default): captures errors, performance, releases; in several languages it is built on top of OTel (e.g. JavaScript from v8 on) — share the `TracerProvider` instead of running two SDKs.
+- **OTLP:** Sentry accepts OTLP traces on some plans/languages — check.
+- **Source maps, dSYM, R8 mapping:** upload in the build (`sentry-cli` or plugins) — essential (`FE-02`).
 
-## 3. Peculiaridades do modelo de dados
+## 3. Data model peculiarities
 
-- **Issues:** erros agrupados por fingerprint; atributos como tags (alta cardinalidade tem limites por tag).
-- **Releases e environments:** `service.version` → release; `deployment.environment.name` → environment.
-- **Propagação:** o SDK usa `sentry-trace` + `baggage`; para interoperar com serviços OTel, habilite a propagação W3C (`traceparent`) se o SDK suportar na versão — confira — e restrinja a domínios próprios (`tracePropagationTargets`).
-- **Privacidade:** `sendDefaultPii` desligado por padrão; scrubbing de dados no servidor; session replay com máscara (`FE-03`).
+- **Issues:** errors grouped by fingerprint; attributes as tags (high cardinality has per-tag limits).
+- **Releases and environments:** `service.version` → release; `deployment.environment.name` → environment.
+- **Propagation:** the SDK uses `sentry-trace` + `baggage`; to interoperate with OTel services, enable W3C propagation (`traceparent`) if the SDK supports it in your version — check — and restrict it to your own domains (`tracePropagationTargets`).
+- **Privacy:** `sendDefaultPii` off by default; server-side data scrubbing; session replay with masking (`FE-03`).
 
-## 4. Receitas de query
+## 4. Query recipes
 
-| Pergunta | Onde |
+| Question | Where |
 |---|---|
-| Taxa de erro, erros novos por release | Issues (filtro `release:`, `is:unresolved`, "first seen") e Releases (crash-free) |
-| p95/p99 por rota/transação | Performance / Insights (`transaction:"/checkout"`) |
-| Traces por atributo | Trace Explorer com filtros de span |
-| Logs de um trace | Logs do Sentry (se habilitado) ou link para o backend de logs pelo `trace_id` |
+| Error rate, new errors per release | Issues (`release:`, `is:unresolved` filters, "first seen") and Releases (crash-free) |
+| p95/p99 per route/transaction | Performance / Insights (`transaction:"/checkout"`) |
+| Traces by attribute | Trace Explorer with span filters |
+| Logs of a trace | Sentry Logs (if enabled) or a link to the logs backend by `trace_id` |
 | Crash-free sessions/users | Releases |
 | Web Vitals | Insights → Web Vitals (p75) |
 
-Cardinalidade e SLI/burn rate: fora do foco do Sentry.
+Cardinality and SLI/burn rate: outside Sentry's focus.
 
-## 5. SLO e alertas
+## 5. SLO and alerts
 
-- **Alertas de issue** (novo erro, regressão, frequência) e **alertas de métrica** (taxa de erro, latência, crash-free) com ações (Slack, PagerDuty, e-mail).
-- Erro novo após deploy (`alerting.md`, seção 11) é um caso de uso natural do Sentry.
-- SLOs formais: em outro backend.
-- **Como aplicar:** Terraform (provider `jianyuan/sentry`, mantido pela comunidade) para projetos e regras de alerta; ou API do Sentry — fora da v1 da skill.
+- **Issue alerts** (new error, regression, frequency) and **metric alerts** (error rate, latency, crash-free) with actions (Slack, PagerDuty, e-mail).
+- A new error after a deploy (`alerting.md`, section 11) is a natural use case for Sentry.
+- Formal SLOs: in another backend.
+- **How to apply:** Terraform (`jianyuan/sentry` provider, community maintained) for projects and alert rules; or the Sentry API — outside v1 of the skill.
 
 ## 6. Dashboards
 
-Dashboards do Sentry (widgets de erros e performance); para o dashboard padrão de serviço, use o backend principal.
+Sentry dashboards (error and performance widgets); for the standard service dashboard, use the main backend.
 
-## 7. Custo e uso
+## 7. Cost and usage
 
-Cobrança por **eventos de erro**, **spans/transactions**, replays e anexos; controle com `sampleRate`/`tracesSampleRate`, filtros (`beforeSend`, inbound filters) e quotas por projeto (spike protection).
+Billed by **error events**, **spans/transactions**, replays and attachments; control it with `sampleRate`/`tracesSampleRate`, filters (`beforeSend`, inbound filters) and quotas per project (spike protection).
 
-## 8. Limites e armadilhas
+## 8. Limits and pitfalls
 
-- Dois SDKs (Sentry + OTel) instrumentando HTTP sem compartilhar o provider → spans e headers duplicados.
-- `tracePropagationTargets` amplo → headers para terceiros.
-- Sem upload de source maps/símbolos → stack traces inúteis.
-- Usar o Sentry como único monitoramento de backend: faltam métricas de saturação e SLOs.
+- Two SDKs (Sentry + OTel) instrumenting HTTP without sharing the provider → duplicated spans and headers.
+- Broad `tracePropagationTargets` → headers sent to third parties.
+- No source map/symbol upload → useless stack traces.
+- Using Sentry as the only backend monitoring: saturation metrics and SLOs are missing.

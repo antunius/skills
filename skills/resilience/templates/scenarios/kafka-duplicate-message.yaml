@@ -1,0 +1,33 @@
+# Kafka message delivered twice (at-least-once). Domain: references/faults/messaging.md and business-rules.md
+# Without protection: the listener does balance = balance + amount twice.
+# With protection: idempotent consumer (inbox: processed_messages with unique on eventId, in the SAME transaction as the effect).
+# No HTTP load: publishes the messages and waits hold_s for the consumer to process them.
+name: kafka-duplicate-message
+description: "Each payment event is published 2 times; the effect must be applied exactly once"
+maturity: L2
+target: http://localhost:8080                      # ADJUST: service that consumes the topic
+hypothesis: "With each event published 2 times, 100% of the 3 eventIds are applied exactly 1 time (0 duplicate ledger entries) within 15 s and the balance matches the sum of the entries"
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+faults:
+  - type: kafka-publish
+    broker: localhost:9092
+    topic: payments                                # ADJUST
+    via: kcat                                      # or docker:<container> with kafka-console-producer on the PATH
+    messages:                                      # ADJUST: the event's real format; the key is the aggregate id
+      - {key: account-1, value: '{"eventId":"dup-e-1","accountId":"account-1","amount":100}'}
+      - {key: account-1, value: '{"eventId":"dup-e-2","accountId":"account-1","amount":50}'}
+      - {key: account-1, value: '{"eventId":"dup-e-3","accountId":"account-1","amount":25}'}
+    repeat: 2
+    order: as-is
+hold_s: 15                                         # time for the consumer to process before the invariants
+invariants:
+  - name: each eventId applied exactly once
+    sql: "select count(*) from ledger_entry where event_id in ('dup-e-1', 'dup-e-2', 'dup-e-3')"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 3
+  - name: balance equals the sum of the entries
+    sql: "select abs(a.balance - coalesce(sum(l.amount), 0)) from account a left join ledger_entry l on l.account_id = a.id where a.id = 'account-1' group by a.balance"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0

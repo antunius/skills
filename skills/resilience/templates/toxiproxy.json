@@ -1,6 +1,6 @@
 [
   {
-    "name": "frete",
+    "name": "shipping",
     "listen": "0.0.0.0:8666",
     "upstream": "wiremock:8080",
     "enabled": true
