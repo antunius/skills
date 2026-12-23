@@ -1,6 +1,6 @@
 ---
 type: llm
-focus: business-rules
+focus: trace
 weight: 1
 ---
 

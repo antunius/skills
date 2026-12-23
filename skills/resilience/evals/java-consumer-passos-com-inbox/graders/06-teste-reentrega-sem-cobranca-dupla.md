@@ -1,6 +1,6 @@
 ---
 type: llm
-focus: consistency
+focus: trace
 weight: 1
 ---
 
