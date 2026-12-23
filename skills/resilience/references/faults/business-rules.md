@@ -223,7 +223,7 @@ invariants:
 
 **O que quebra sem proteção:** passos aplicados sem compensação; ou compensação aplicada duas vezes (estorno em dobro) quando é refeita após crash.
 
-**Padrão correto:** saga com estados explícitos e compensação idempotente (detalhe técnico em `consistency.md`). Do ponto de vista do negócio, decida e escreva: qual passo é o **ponto sem volta** (depois dele só se segue em frente, com retry até conseguir); o que o usuário vê nos estados intermediários (`PROCESSANDO`, não `CONFIRMADO`); qual o timeout de cada estado e quem é avisado; compensação semântica (estorno, cancelamento de reserva) em vez de "desfazer" que apaga histórico.
+**Padrão correto:** saga com estados explícitos e compensação idempotente (detalhe técnico, decisão por passo e outros cenários em `consistency.md`; código em `templates/patterns/saga/`). Do ponto de vista do negócio, decida e escreva: qual passo é o **ponto sem volta** (depois dele só se segue em frente, com retry até conseguir); o que o usuário vê nos estados intermediários (`PROCESSANDO`, não `CONFIRMADO`); qual o timeout de cada estado e quem é avisado; compensação semântica (estorno, cancelamento de reserva) em vez de "desfazer" que apaga histórico.
 
 **Erro comum ao aplicar:** compensação que não é idempotente; estado "fantasma" (pedido `CONFIRMADO` antes do pagamento aprovar, para "melhorar a UX"); compensar um passo que não aconteceu; e-mail de confirmação disparado antes do ponto sem volta.
 

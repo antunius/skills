@@ -31,7 +31,8 @@ import chaos  # noqa: E402
 import scan_risks  # noqa: E402
 
 ALL_RULES = {
-    "RES-HTTP-01", "RES-HTTP-02", "RES-RETRY-01", "RES-RETRY-02", "RES-CB-01", "RES-CONS-01", "RES-MSG-01",
+    "RES-HTTP-01", "RES-HTTP-02", "RES-RETRY-01", "RES-RETRY-02", "RES-CB-01", "RES-CONS-01", "RES-CONS-02",
+    "RES-CONS-03", "RES-CONS-04", "RES-CONS-05", "RES-MSG-01",
     "RES-MSG-02", "RES-MSG-03", "RES-BIZ-01", "RES-BIZ-02", "RES-BIZ-03", "RES-LIFE-01", "RES-LIFE-02",
     "RES-DB-01", "RES-DB-02", "RES-CACHE-01", "RES-KAFKA-01",
 }
@@ -160,6 +161,13 @@ class TestScanSampleRepo(unittest.TestCase):
         self.assertRule("RES-MSG-03", "PagamentoListener.java", "high")
         self.assertRule("RES-MSG-03", "application.yml", "medium")
         self.assertRule("RES-KAFKA-01", "application.yml", "medium")
+
+    def test_partial_flow(self):
+        hit = self.assertRule("RES-CONS-02", "CheckoutService.java", "high")[0]
+        self.assertIn("4 efeitos externos", hit.message)
+        self.assertRule("RES-CONS-03", "CheckoutService.java", "medium")
+        self.assertRule("RES-CONS-04", "CheckoutService.java", "medium")
+        self.assertRule("RES-CONS-05", "CheckoutService.java", "medium")
 
     def test_business_rules(self):
         self.assertRule("RES-BIZ-01", "PedidoController.java", "medium")
@@ -298,6 +306,122 @@ class TestScanFixtures(unittest.TestCase):
         self.java("S.java", """class S { void f(P p) { jdbcTemplate.update("insert", p.id());
             streamBridge.send("out", p); } }""")
         self.assertEqual(self.ids(), ["RES-CONS-01"])
+
+    # ---- fluxo parcial (RES-CONS-02..05)
+    FEIGN = """@FeignClient(name = "x")
+interface %s {
+    @PostMapping("/a") void %s(@RequestParam("id") Long id);
+    @GetMapping("/b/{id}") Info consultar(@PathVariable("id") Long id);
+}"""
+
+    def clients(self) -> None:
+        self.java("EstoqueClient.java", self.FEIGN % ("EstoqueClient", "reservar"))
+        self.java("PagamentoClient.java", self.FEIGN % ("PagamentoClient", "cobrar"))
+
+    def cons(self) -> List[scan_risks.Finding]:
+        return [f for f in self.found() if f.id in ("RES-CONS-02", "RES-CONS-03", "RES-CONS-04", "RES-CONS-05")]
+
+    def flow(self, body: str, header: str = "", extra: str = "") -> List[scan_risks.Finding]:
+        self.clients()
+        self.java("S.java", """class S {
+    private final EstoqueClient estoque;
+    private final PagamentoClient pagamento;
+    private final InboxRepository inbox;
+    %s
+    %s
+    void f(Evento e) { %s }
+}""" % (extra, header, body))
+        return self.cons()
+
+    def test_partial_flow_endpoint_vs_listener_with_inbox(self):
+        body = "estoque.reservar(e.id()); pagamento.cobrar(e.id());"
+        hits = self.flow(body)
+        self.assertEqual([(f.id, f.severity) for f in hits], [("RES-CONS-02", "medium")])
+        # inbox cala o RES-MSG-01, mas não protege as chamadas remotas
+        hits = self.flow("if (inbox.registrar(e.eventId()) == 0) return; " + body,
+                         '@KafkaListener(topics = "t") @Transactional')
+        self.assertEqual([(f.id, f.severity) for f in hits], [("RES-CONS-02", "high")])
+        self.assertIn("inbox sozinha não evita", hits[0].message)
+        self.assertIn("rollback do @Transactional", hits[0].message)
+
+    def test_partial_flow_ignores_reads_and_single_write(self):
+        self.assertEqual(self.flow("estoque.consultar(e.id()); pagamento.consultar(e.id()); pagamento.cobrar(e.id());"),
+                         [])
+
+    def test_partial_flow_exclusive_branches(self):
+        self.assertEqual(self.flow("if (e.a()) { estoque.reservar(e.id()); } else { pagamento.cobrar(e.id()); }"), [])
+
+    def test_partial_flow_through_private_methods_reports_once(self):
+        hits = self.flow("a(e); b(e);", extra="""void entrada(Evento e) { f(e); }
+    private void a(Evento e) { estoque.reservar(e.id()); }
+    private void b(Evento e) { this.pagamento.cobrar(e.id()); }""")
+        self.assertEqual([f.id for f in hits], ["RES-CONS-02"])
+        self.assertIn("f():", hits[0].message)
+
+    def test_partial_flow_listener_delegates_to_service_and_port(self):
+        self.java("L.java", """class L { private final S s;
+            @KafkaListener(topics = "t") void on(Evento e) { s.processar(e); } }""")
+        self.java("Porta.java", "interface Cobranca { void cobrar(Long id); }")
+        self.java("Adapter.java", """class HttpCobranca implements Cobranca { private final RestClient http;
+            public void cobrar(Long id) { http.post().uri("/c").retrieve(); } }""")
+        self.java("S.java", """class S { private final Cobranca cobranca; private final NotaGateway nota;
+            void processar(Evento e) { cobranca.cobrar(e.id()); nota.emitir(e.id()); } }""")
+        hits = self.cons()
+        self.assertEqual([(f.id, f.severity, f.confidence) for f in hits], [("RES-CONS-02", "high", "medium")])
+
+    def test_partial_flow_http_plus_message(self):
+        hits = self.flow('pagamento.cobrar(e.id()); kafkaTemplate.send("pago", e);')
+        self.assertEqual([f.id for f in hits], ["RES-CONS-02"])
+        self.assertIn("publicação de mensagem", hits[0].message)
+
+    def test_partial_flow_compensation_without_state_still_reported(self):
+        hits = self.flow("""estoque.reservar(e.id());
+            try { pagamento.cobrar(e.id()); } catch (Exception x) { compensar(e); throw x; }""")
+        self.assertEqual([f.id for f in hits], ["RES-CONS-02"])
+        self.assertIn("se perde num crash", hits[0].message)
+
+    def test_partial_flow_durable_saga_is_clean(self):
+        body = "estoque.reservar(e.id()); pagamento.cobrar(e.id());"
+        self.assertEqual(self.flow(body, extra="private final SagaRepository sagas;"), [])
+        self.clients()
+        self.java("S.java", """package x;
+import io.temporal.workflow.Workflow;
+class S { EstoqueClient estoque; PagamentoClient pagamento; void f(Evento e) { %s } }""" % body)
+        self.assertEqual(self.cons(), [])
+
+    def test_remote_write_in_transaction(self):
+        self.assertEqual([f.id for f in self.flow("pagamento.cobrar(e.id());", "@Transactional")], ["RES-CONS-03"])
+        self.assertEqual(self.flow("pagamento.cobrar(e.id());"), [])
+        self.assertEqual(self.flow("pagamento.consultar(e.id());", "@Transactional"), [])
+
+    def test_remote_write_in_loop(self):
+        for body in ("for (Long id : e.ids()) { pagamento.cobrar(id); }", "for (Long id : e.ids()) pagamento.cobrar(id);",
+                     "e.ids().forEach(id -> pagamento.cobrar(id));"):
+            self.assertEqual([f.id for f in self.flow(body)], ["RES-CONS-04"], body)
+        self.assertEqual(self.flow("for (Long id : e.ids()) { log.info(id); } pagamento.cobrar(e.id());"), [])
+
+    def test_swallowed_remote_error(self):
+        self.assertEqual([f.id for f in self.flow(
+            'try { pagamento.cobrar(e.id()); } catch (Exception x) { log.error("falhou", x); }')], ["RES-CONS-05"])
+        for handled in ("throw new Falha(x);", "pedido.setStatus(PAGAMENTO_PENDENTE);", "return;"):
+            self.assertEqual(self.flow("try { pagamento.cobrar(e.id()); } catch (Exception x) { %s }" % handled), [],
+                             handled)
+
+    def test_partial_flow_kotlin(self):
+        write(os.path.join(self.tmp, "src/main/kotlin/x/S.kt"), """class S(private val estoque: EstoqueClient, private val pagamento: PagamentoClient) {
+    @KafkaListener(topics = ["t"])
+    fun on(e: Evento) {
+        estoque.reservar(e.id)
+        pagamento.cobrar(e.id)
+    }
+}""")
+        self.clients()
+        self.assertIn(("RES-CONS-02", "high"), [(f.id, f.severity) for f in self.cons()])
+
+    def test_saga_template_is_clean(self):
+        folder = os.path.join(TEMPLATES, "patterns", "saga")
+        found, _ = scan_risks.scan(folder)
+        self.assertEqual([(f.id, f.file, f.line) for f in found if f.id.startswith("RES-CONS")], [])
 
     def test_listener_with_dedupe_is_clean(self):
         self.java("L.java", """class L {
@@ -901,6 +1025,29 @@ class TestChaosRun(ChaosRunBase):
         self.assertEqual(methods[0], ("POST", "/__admin/mappings"))
         self.assertEqual(methods[1][0], "DELETE")
         self.assertEqual(self.wm.mappings, {})
+
+    def test_hold_after_load_and_invariant_timeout(self):
+        py = shlex.quote(sys.executable)
+        path = self.scenario('hypothesis: "falha segue ativa 0.6 s depois da carga"\nabort: {max_error_rate: 0.9}\n'
+                             "hold_after_load_s: 0.6\n"
+                             "faults:\n  - type: wiremock\n    url: {WM}\n"
+                             "    mapping: {request: {method: POST, urlPath: /x}, response: {status: 503}}\n"
+                             "load: {method: POST, path: /cobrancas, body: {a: 1}, requests: 1, concurrency: 1}\n"
+                             "invariants:\n  - name: demora demais\n"
+                             f"    command: \"{py} -c 'import time; time.sleep(5); print(1)'\"\n"
+                             "    timeout_s: 0.5\n    expect: 1\n")
+        start = time.perf_counter()
+        code, out = self.run_scn(path, "--format", "json", "--skip-baseline")
+        self.assertEqual(code, 1, out)
+        self.assertGreaterEqual(time.perf_counter() - start, 1.1)      # 0.6 s segurando + 0.5 s de timeout
+        self.assertIn("TimeoutExpired", json.loads(out)["invariants"][0]["error"])
+        self.assertEqual(self.wm.mappings, {})
+        bad = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "erro < 1%",
+               "abort": {"max_error_rate": 0.5}, "hold_after_load_s": "muito",
+               "invariants": [{"name": "i", "command": "x", "expect": 1, "timeout_s": "x"}]}
+        probs = "\n".join(chaos.validate(bad))
+        self.assertIn("hold_after_load_s precisa ser numérico", probs)
+        self.assertIn("timeout_s precisa ser numérico", probs)
 
     def test_mapping_file_relative_to_scenario(self):
         write(os.path.join(self.tmp, "wiremock", "m.json"),

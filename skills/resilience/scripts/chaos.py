@@ -158,6 +158,8 @@ def validate(scn: Dict[str, Any]) -> List[str]:
         p.extend(f"invariants[{i}]: {msg}" for msg in _validate_invariant(inv))
     if not scn.get("assertions") and not invs:
         p.append("nada a verificar: defina assertions e/ou invariants")
+    if "hold_after_load_s" in scn and not _num(scn["hold_after_load_s"]):
+        p.append("hold_after_load_s precisa ser numérico")
     return p
 
 
@@ -214,6 +216,8 @@ def _validate_invariant(inv: Any) -> List[str]:
     if not exp:
         p.append("defina expect, expect_min ou expect_max")
     p += [f"{k} precisa ser numérico" for k in exp if not _num(inv[k])]
+    if "timeout_s" in inv and not _num(inv["timeout_s"]):
+        p.append("timeout_s precisa ser numérico")
     return p
 
 
@@ -771,7 +775,7 @@ def check_invariant(inv: Dict[str, Any]) -> Dict[str, Any]:
             data = json.loads(raw_bytes.decode("utf-8") or "null")
             raw = json_path(data, inv["json_path"]) if inv.get("json_path") else data
         else:
-            raw = run_cmd(str(inv["command"]), shell=True, timeout=60).strip()
+            raw = run_cmd(str(inv["command"]), shell=True, timeout=float(inv.get("timeout_s", 60))).strip()
         if isinstance(raw, str):
             lines = [ln for ln in raw.splitlines() if ln.strip()]
             raw = lines[-1].strip() if lines else ""
@@ -926,6 +930,8 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
         if load:
             stats = run_load(target, load, scn.get("abort"), expect_status, name)
             rep.with_fault = asdict(stats)
+            if not stats.aborted:       # fluxo assíncrono: a falha continua enquanto os workers processam
+                stop.wait(float(scn.get("hold_after_load_s", 0) or 0))
         else:
             stop.wait(float(scn.get("hold_s", 0) or 0))
     except KeyboardInterrupt:

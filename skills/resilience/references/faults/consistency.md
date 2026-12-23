@@ -57,13 +57,131 @@ invariants:
     expect: 0
 ```
 
-**O que quebra sem proteção:** orquestração em sequência de chamadas HTTP dentro de um método: exceção no passo 3 deixa os passos 1 e 2 aplicados; crash deixa sem registro de onde parou.
+**O que quebra sem proteção:** orquestração em sequência de chamadas HTTP dentro de um método: exceção no passo 3 deixa os passos 1 e 2 aplicados; crash deixa sem registro de onde parou. O scanner aponta como `RES-CONS-02`.
 
-**Padrão correto:** saga com estados explícitos persistidos (`CRIADO → ESTOQUE_RESERVADO → PAGO → CONFIRMADO`, e `COMPENSANDO → CANCELADO`); cada passo e cada compensação idempotentes (chamada com idempotency key derivada de `sagaId + passo`); timeout de saga (job que encontra sagas paradas além do SLA e retoma ou compensa); orquestrada quando há mais de 3 passos ou decisões, coreografada quando é curta. Visão de negócio em `business-rules.md` "Fluxo parcial".
+| Entrada | Falha no passo 7 de 10 | O que piora |
+|---|---|---|
+| Endpoint | passos 1–6 aplicados, cliente recebe 500 | o cliente refaz e os passos 1–6 rodam de novo |
+| Consumer, inbox na mesma transação | rollback apaga também o registro da inbox | a reentrega repete os passos 1–6 (cobra de novo) |
+| Consumer, inbox em outra transação | a mensagem já consta como processada | a reentrega é ignorada e o fluxo fica pela metade |
+| Consumer, tentativas esgotadas | a mensagem vai para a DLT | os passos 1–6 continuam aplicados; reprocessar a DLT os repete |
 
-**Erro comum ao aplicar:** compensação que não é idempotente (estorno executado duas vezes); compensação que assume que o passo aconteceu (estornar cobrança que nunca existiu → erro → saga presa em `COMPENSANDO`); estado da saga só em memória; sem timeout (saga parada para sempre).
+A inbox protege efeitos **no mesmo banco**. Para chamadas remotas ela só pode proteger a criação da saga.
 
-**Como verificar:** depois do kill e do restart, rodar o job de retomada (ou esperar) e checar: nenhum estado intermediário com idade > timeout (`select count(*) from saga where status not in ('CONFIRMADO','CANCELADO') and atualizado_em < now() - interval '5 minutes'` = 0) e as invariantes acima.
+**Decida passo a passo, antes de escrever código.** Nem tudo precisa de saga:
+
+| Pergunta sobre o passo | Resposta | O que usar |
+|---|---|---|
+| Está tudo no mesmo banco? | sim | uma transação local; saga não |
+| É um efeito remoto só + gravação local? | sim | outbox, ou `PENDENTE` → chamada com chave → `CONCLUIDO`; saga não |
+| Dá para desfazer? (reserva, bloqueio) | sim | passo compensável, **antes** do ponto sem volta |
+| É o passo caro ou difícil de desfazer? (cobrança) | sim | ponto sem volta: depois dele só se anda para frente |
+| Tem que terminar, e o destino não recusa? (entrega, nota) | sim | passo repetível, **depois** do ponto sem volta |
+| O destino pode recusar de vez? | sim | nunca depois do ponto sem volta: valide ou pré-reserve antes |
+| Não dá para desfazer e é acessório? (e-mail, push) | sim | outbox no último passo; falha dele não derruba o fluxo |
+
+A ordem fica: compensáveis → ponto sem volta → repetíveis. Só reordenar os passos já elimina boa parte das compensações.
+
+**Padrão correto:** saga com estados explícitos persistidos (`CRIADO → ESTOQUE_RESERVADO → PAGO → CONFIRMADO`, e `COMPENSANDO → CANCELADO`); cada passo e cada compensação idempotentes (chamada com idempotency key derivada de `sagaId + passo`); timeout de saga (job que encontra sagas paradas além do SLA e retoma ou compensa); orquestrada quando há mais de 3 passos ou decisões, coreografada quando é curta. O endpoint ou listener só grava pedido + saga (e inbox) numa transação e responde (202); um worker executa os passos. Código em `templates/patterns/saga/` e `java-spring.md` §5.1; visão de negócio em `business-rules.md` "Fluxo parcial"; cenários `saga-passo-falha.yaml` e `saga-crash-entre-passos.yaml`.
+
+**Erro comum ao aplicar:** compensação que não é idempotente (estorno executado duas vezes); compensação que assume que o passo aconteceu (estornar cobrança que nunca existiu → erro → saga presa em `COMPENSANDO`); estado da saga só em memória; sem timeout (saga parada para sempre); `try/catch` que chama `compensar()` sem gravar estado (crash durante a compensação perde tudo); gravar o passo só depois da chamada (depois do crash ninguém sabe que ela saiu).
+
+**Como verificar:** depois do kill e do restart, rodar o job de retomada (ou esperar) e checar: nenhum estado intermediário com idade > timeout (`select count(*) from saga where status not in ('CONCLUIDA','COMPENSADA') and criado_em < now() - interval '5 minutes'` = 0) e as invariantes acima.
+
+## Resultado desconhecido e compensação que falha
+
+**Sintoma:** cobrança feita e pedido cancelado; estorno em dobro; reserva que "ressuscita" depois do cancelamento; saga parada em `COMPENSANDO`.
+
+**Como injetar:** resposta perdida: toxic `latency` ou `timeout` (`stream: downstream`) no proxy do parceiro, maior que o read timeout. Compensação com falha: WireMock 503 no endpoint de estorno/cancelamento junto com 422 no passo seguinte.
+```yaml
+faults:
+  - {type: toxic, proxy: pagamento, toxic: timeout, stream: downstream, attributes: {timeout: 0}}   # aplica lá, a resposta não chega
+```
+
+**O que quebra sem proteção:** timeout tratado como "não aconteceu" (segue sem estornar, ou cobra de novo com outra chave); compensação executada uma vez e esquecida se falhar.
+
+**Padrão correto:**
+- Timeout e 5xx = **desconhecido**. Repita com a mesma chave, ou consulte o status pela chave. Só 4xx de negócio é "não aconteceu".
+- Desistiu com resultado desconhecido: compense também esse passo, pela chave original.
+- O destino aceita cancelar uma chave que nunca viu, e passa a recusá-la. Sem isso, a requisição original atrasada chega **depois** do cancelamento e aplica o efeito.
+- Compensação não pode "falhar": repete com backoff e, esgotou, vira `INTERVENCAO` com alerta e dono.
+
+**Erro comum ao aplicar:** compensar por um id que veio na resposta (na resposta perdida ele não existe); 401/403 tratado como recusa do negócio (credencial vencida cancela todos os pedidos); 409 "em processamento" tratado como recusa.
+
+**Como verificar:** "cobrança de pedido cancelado tem estorno" = 0 pendências; "no máximo 1 estorno por cobrança"; `select count(*) from saga where status = 'INTERVENCAO'` com alerta.
+
+## Chamada remota dentro da transação
+
+**Sintoma:** com o parceiro lento, o serviço inteiro para com `Connection is not available` no Hikari; cobrança existe no parceiro e o pagamento não existe no banco.
+
+**Como injetar:** latência no parceiro (`http-latencia.yaml`) com carga maior que o pool; e exceção depois da chamada, antes do commit (Chaos Monkey no `@Repository`).
+```yaml
+faults:
+  - {type: toxic, proxy: pagamento, toxic: latency, attributes: {latency: 3000}}
+```
+
+**O que quebra sem proteção:** a conexão do banco fica presa durante o HTTP (pool de 10 ÷ 3 s = 3 requisições/s); o rollback desfaz o banco e não o parceiro. O scanner aponta como `RES-CONS-03`.
+
+**Padrão correto:** três passos: transação curta grava `PENDENTE` com a chave → chamada fora da transação → transação curta grava o resultado. Um job resolve os `PENDENTE` antigos consultando ou repetindo pela chave. Se quem chama não precisa da resposta, outbox.
+
+**Erro comum ao aplicar:** mover a chamada para um método privado `@Transactional(NOT_SUPPORTED)` da mesma classe (self-invocation: a anotação é ignorada); chamar em `AFTER_COMMIT` sem registro persistido (crash perde a chamada).
+
+**Como verificar:** com o parceiro a 3 s, `hikaricp.connections.pending` = 0 e endpoints que não usam o parceiro mantêm o p99; invariante "nenhuma cobrança no parceiro sem registro local".
+
+## Lote parcial (item 6 de 10 falha)
+
+**Sintoma:** reprocessar o arquivo/lote duplica os primeiros itens; um item ruim impede os seguintes para sempre.
+
+**Como injetar:** WireMock respondendo 422 só para um item (`bodyPatterns`), ou `docker kill` da app no meio do lote.
+```yaml
+faults:
+  - {type: docker, action: kill, container: chaos-app, when: during, delay_s: 2}
+```
+
+**O que quebra sem proteção:** `for` com escrita remota: exceção no item 6 aborta 7–10, e refazer repete 1–5. O scanner aponta como `RES-CONS-04`. Em listener batch, a exceção sem índice reentrega o lote inteiro.
+
+**Padrão correto:** uma linha de progresso por item (`PENDENTE/FEITO/FALHOU`) e chave idempotente por item (`loteId:itemId`); item ruim é isolado e o lote segue. Em listener batch, `BatchListenerFailedException` com o índice que falhou. Se os itens são independentes, publique uma mensagem por item.
+
+**Erro comum ao aplicar:** chave por lote em vez de por item; uma transação para o lote todo; `continue` no catch sem gravar qual item falhou.
+
+**Como verificar:** depois do kill e da retomada, efeitos = itens do lote, sem duplicata; com 1 item ruim, os outros 9 concluídos e 1 `FALHOU`.
+
+## Erro engolido no meio do fluxo
+
+**Sintoma:** pedido `CONFIRMADO` sem cobrança; o log tem o erro, o cliente recebeu 200.
+
+**Como injetar:** parceiro devolvendo erro (WireMock) e checar o estado final, não o status HTTP.
+```yaml
+faults:
+  - {type: wiremock, url: "http://localhost:8089", mapping_file: ../wiremock/mappings/saga-pagamento-recusado.json}
+```
+
+**O que quebra sem proteção:** `catch (Exception e) { log.error(...) }` (`RES-CONS-05`); `@Async` ou `CompletableFuture` sem ninguém lendo o resultado; fallback do circuit breaker que devolve um objeto de sucesso; passos em paralelo com `allOf` em que um falha e os outros já aplicaram.
+
+**Padrão correto:** passo essencial propaga o erro ou grava `PENDENTE`/`FALHOU`. Passo acessório sai do fluxo (outbox). Passos paralelos são passos de saga: todo iniciado é concluído ou compensado.
+
+**Erro comum ao aplicar:** trocar o catch por retry sem idempotência; relançar o erro de um e-mail e derrubar a venda.
+
+**Como verificar:** invariante "nenhum `CONFIRMADO` sem pagamento `APROVADO`".
+
+## Outros cenários de fluxo longo
+
+Percorra esta lista no `audit` e no `fix` de todo fluxo com mais de um efeito externo.
+
+| Cenário | O que quebra | Proteção | No template `saga/` |
+|---|---|---|---|
+| Duas instâncias pegam a mesma saga | passo em dobro | lease + token conferido a cada gravação + destino idempotente | sim |
+| Cliente refaz o POST, ou o evento repete | duas sagas para um pedido | `unique (tipo, chave_negocio)` | sim |
+| Usuário cancela com a saga andando | cancela e cobra ao mesmo tempo | o cancelamento é um pedido que o worker lê entre passos | sim, `solicitarCancelamento` |
+| Parceiro fora por horas | reserva presa segurando estoque | prazo da saga: vencido antes do ponto sem volta, compensa | sim, `prazo` |
+| Passo derruba a JVM (OOM) toda vez | reinício em laço | conta a tentativa antes de executar | sim |
+| Deploy com sagas em andamento | passo renomeado ou removido fica órfão | novo tipo (`pedido-v2`), mantendo o antigo até esvaziar | parcial: tipo desconhecido é ignorado |
+| Listener com 10 chamadas HTTP | estoura `max.poll.interval.ms`, rebalance e execução dupla | listener só grava a saga | sim |
+| Outro fluxo lê o dado no meio | vende o que será devolvido | estado `PROCESSANDO`/`RESERVADO` visível, e quem lê o respeita | parcial: `pedido.status` |
+| Preço ou estoque muda entre os passos | cobra valor diferente do pedido | congele os valores no payload ao iniciar | sim, `payload` |
+| Reprocessar DLT dias depois | repete passos com chaves já expiradas no parceiro | unique de negócio no destino; TTL da chave > janela de reprocesso | não: é do destino |
+| Parceiro responde 200 com erro no corpo, ou 202 | passo dado como concluído sem estar | valide o corpo; 202 = aguardar webhook/consulta | não: é do cliente HTTP |
+| Webhook chega duplicado, fora de ordem ou antes da resposta | estado final sobrescrito | inbox + transição condicional (`where status = ...`) | não: ver `messaging.md` |
 
 ## Retry duplicando efeito entre serviços
 
@@ -119,5 +237,9 @@ faults:
 |---|---|---|---|
 | Dual write | `docker stop` kafka durante; exceção após `send` | transactional outbox + relay + consumer idempotente | marcar publicado antes do ack; relay sem `skip locked` |
 | Fluxo parcial entre serviços | `docker kill` do serviço do passo seguinte | saga com estados explícitos, compensação idempotente, timeout | compensação não idempotente; estado só em memória |
+| Resultado desconhecido | toxic `timeout`/`latency` downstream | mesma chave, consulta, compensar o desconhecido | timeout = "não aconteceu" |
+| Chamada remota na transação | latência + carga > pool | `PENDENTE` → chamada → resultado; outbox | self-invocation; `AFTER_COMMIT` sem registro |
+| Lote parcial | 422 em um item; kill no meio | progresso e chave por item | chave por lote |
+| Erro engolido | 503 no parceiro | propagar ou gravar `PENDENTE`; acessório no outbox | relançar erro de passo acessório |
 | Retry duplicando efeito | latência > read timeout + retry | idempotency key estável + unique de negócio | chave gerada por tentativa |
 | Estado implícito | kill durante o fluxo | máquina de estados + transição condicional | enum sem validação de transição |

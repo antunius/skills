@@ -48,6 +48,16 @@ Legenda: ✅ presente e correto · ⚠️ presente com problema · ❌ ausente e
 | `P6` ciclo de vida | — | — | — | — | — | — | — | — | — | ❌ sem `server.shutdown=graceful` |
 | `P7` POST de efeito | — | — | ❌ sem Idempotency-Key | — | — | — | — | — | ❌ check-then-act | — |
 
+## Fluxos com mais de um efeito externo
+
+Um quadro por endpoint, listener ou job que chama dois ou mais sistemas (`RES-CONS-02`). Passo sem resposta na última coluna é achado.
+
+| Fluxo (arquivo:linha) | Passo | Tipo (compensável / ponto sem volta / repetível / acessório) | Idempotente no destino? | Se falhar ou cair logo depois, quem conclui ou desfaz? |
+|---|---|---|---|---|
+| `CheckoutService.java:27` | 1. reservar estoque | compensável | ❌ | ninguém: reserva presa |
+| | 2. cobrar | ponto sem volta | ✅ Idempotency-Key | ninguém: cobrado sem pedido |
+| | 3. enviar e-mail | acessório | — | erro derruba a venda; mover para o outbox |
+
 ## Achados priorizados
 
 Prioridade = impacto no negócio × probabilidade. Cada achado aponta a reference com o padrão e o erro comum ao aplicar.
