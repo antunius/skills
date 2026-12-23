@@ -1,12 +1,12 @@
-# Falhas de ciclo de vida da instância
+# Instance lifecycle failures
 
-Instâncias morrem o tempo todo por motivos normais: deploy, autoscaling, node drenado, OOM, preempção. Cada uma dessas mortes acontece com requisições em andamento, mensagens a meio caminho e conexões abertas. O serviço resiliente trata "fui desligado" como evento comum: termina o que pode, sai do balanceador antes de parar e deixa o resto seguro para ser refeito. Configuração base em `java-spring.md` §8. Os cenários usam `docker` com `when: during` para atingir a carga no meio.
+Instances die all the time for normal reasons: deploy, autoscaling, drained node, OOM, preemption. Each of these deaths happens with requests in flight, messages halfway through and open connections. A resilient service treats "I was shut down" as a common event: it finishes what it can, leaves the load balancer before stopping and leaves the rest safe to be redone. Base configuration in `java-spring.md` §8. The scenarios use `docker` with `when: during` to hit the load in the middle.
 
-## Pod morto no meio da requisição (SIGKILL / crash)
+## Pod killed in the middle of a request (SIGKILL / crash)
 
-**Sintoma:** rajada de `connection reset`/502 no gateway na hora do crash; operações que o cliente vê como falha mas que foram parcialmente aplicadas; mensagens reprocessadas depois do restart.
+**Symptom:** burst of `connection reset`/502 at the gateway at the time of the crash; operations the client sees as failed but that were partially applied; messages reprocessed after the restart.
 
-**Como injetar:**
+**How to inject:**
 ```yaml
 faults:
   - type: docker
@@ -15,27 +15,27 @@ faults:
     signal: KILL
     when: during
     delay_s: 3
-load: {method: POST, path: /pedidos, body: {clienteId: c-1, carrinhoId: car-5, valor: 100}, requests: 200, concurrency: 20, retries: 2, idempotency_key: same}
+load: {method: POST, path: /orders, body: {customerId: c-1, cartId: car-5, amount: 100}, requests: 200, concurrency: 20, retries: 2, idempotency_key: same}
 invariants:
-  - name: um pedido por carrinho mesmo com o crash e o retry
-    sql: "select count(*) from pedido where carrinho_id = 'car-5'"
+  - name: one order per cart even with the crash and the retry
+    sql: "select count(*) from orders where cart_id = 'car-5'"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 1
 ```
 
-**O que quebra sem proteção:** requisição morta depois do commit e antes da resposta: o cliente refaz e duplica; fluxo em várias etapas parado no meio (estado intermediário sem dono); trabalho em memória (`@Async`, fila interna, buffer) perdido para sempre.
+**What breaks without protection:** a request killed after the commit and before the response: the client redoes and duplicates it; a multi-step flow stopped midway (intermediate state without an owner); in-memory work (`@Async`, internal queue, buffer) lost forever.
 
-**Padrão correto:** SIGKILL não tem tratamento possível, então o desenho precisa tolerar: requisições de efeito idempotentes para o retry (`business-rules.md`); transações curtas e um commit por passo, com estado explícito (`consistency.md`); statelessness: nada que importa só em memória (fila interna → tabela/Kafka, sessão → store externo); consumer Kafka idempotente (o lote não comitado volta).
+**Correct pattern:** SIGKILL cannot be handled, so the design must tolerate it: requests with an effect idempotent for the retry (`business-rules.md`); short transactions and one commit per step, with explicit state (`consistency.md`); statelessness: nothing that matters only in memory (internal queue → table/Kafka, session → external store); idempotent Kafka consumer (the uncommitted batch comes back).
 
-**Erro comum ao aplicar:** `@Async` para "responder rápido" com o trabalho só em memória; cache local como fonte de verdade; idempotência que guarda a chave em memória.
+**Common mistake when applying it:** `@Async` to "respond fast" with the work only in memory; local cache as the source of truth; idempotency that stores the key in memory.
 
-**Como verificar:** invariante de unicidade; nenhum estado intermediário órfão depois de um tempo T (`consistency.md`); após o `start`, lag do consumer volta a 0 e a invariante de efeito único vale.
+**How to verify:** uniqueness invariant; no orphan intermediate state after a time T (`consistency.md`); after the `start`, consumer lag returns to 0 and the single-effect invariant holds.
 
 ## Deploy / rolling restart (SIGTERM)
 
-**Sintoma:** pico de 502/503 a cada deploy; conexões recusadas por 1–2 s; `Connection reset` em requisições longas; "deploy só no fim da tarde porque dá erro".
+**Symptom:** spike of 502/503 on each deploy; connections refused for 1–2 s; `Connection reset` on long requests; "we only deploy in the late afternoon because it causes errors".
 
-**Como injetar:** SIGTERM durante a carga; com o compose rodando duas réplicas atrás de um proxy/LB, simula o rolling.
+**How to inject:** SIGTERM during the load; with compose running two replicas behind a proxy/LB, it simulates the rolling restart.
 ```yaml
 faults:
   - type: docker
@@ -44,37 +44,37 @@ faults:
     container: app-1
     when: during
     delay_s: 3
-load: {method: GET, path: /pedidos/p-1, requests: 1000, concurrency: 30}
+load: {method: GET, path: /orders/p-1, requests: 1000, concurrency: 30}
 assertions: {max_error_rate: 0.0}
 ```
 
-**O que quebra sem proteção:** sem `server.shutdown=graceful`, o Tomcat fecha conexões em andamento imediatamente; mesmo com graceful, o balanceador continua mandando tráfego por alguns segundos depois do SIGTERM (o Kubernetes remove o endpoint em paralelo, não antes).
+**What breaks without protection:** without `server.shutdown=graceful`, Tomcat closes in-flight connections immediately; even with graceful, the load balancer keeps sending traffic for a few seconds after the SIGTERM (Kubernetes removes the endpoint in parallel, not beforehand).
 
-**Padrão correto:** `server.shutdown: graceful` + `spring.lifecycle.timeout-per-shutdown-phase` ≥ p99 da requisição mais longa; no SIGTERM o Spring muda readiness para `REFUSING_TRAFFIC`; `preStop: sleep 5–10` para o endpoint sair do Service antes de o Tomcat parar de aceitar; `terminationGracePeriodSeconds` > `preStop` + `timeout-per-shutdown-phase`; deployment com `maxUnavailable: 0`, `maxSurge: 1`; `PodDisruptionBudget` para drenagem de node não derrubar todas as réplicas.
+**Correct pattern:** `server.shutdown: graceful` + `spring.lifecycle.timeout-per-shutdown-phase` ≥ p99 of the longest request; on SIGTERM Spring changes readiness to `REFUSING_TRAFFIC`; `preStop: sleep 5–10` for the endpoint to leave the Service before Tomcat stops accepting; `terminationGracePeriodSeconds` > `preStop` + `timeout-per-shutdown-phase`; deployment with `maxUnavailable: 0`, `maxSurge: 1`; `PodDisruptionBudget` so that a node drain does not take down all the replicas.
 
-**Erro comum ao aplicar:** `terminationGracePeriodSeconds: 30` (padrão) com `timeout-per-shutdown-phase: 30s` + `preStop` de 10 s (o kubelet manda SIGKILL no meio do drain); consumer Kafka ou `@Scheduled` longo sem respeitar o shutdown; esquecer o `preStop` achando que o graceful resolve sozinho.
+**Common mistake when applying it:** `terminationGracePeriodSeconds: 30` (default) with `timeout-per-shutdown-phase: 30s` + a `preStop` of 10 s (the kubelet sends SIGKILL in the middle of the drain); a Kafka consumer or long `@Scheduled` that does not respect the shutdown; forgetting the `preStop` believing that graceful solves it alone.
 
-**Como verificar:** `assertions.max_error_rate: 0` atravessando o SIGTERM com duas réplicas; logs mostram "Commencing graceful shutdown" e "Graceful shutdown complete" antes do fim do processo.
+**How to verify:** `assertions.max_error_rate: 0` across the SIGTERM with two replicas; logs show "Commencing graceful shutdown" and "Graceful shutdown complete" before the process ends.
 
-## SIGTERM ignorado
+## Ignored SIGTERM
 
-**Sintoma:** todo deploy demora exatamente o grace period (10 s no Docker, 30 s no Kubernetes) e termina com exit code 137; graceful shutdown configurado mas nunca roda (nenhum log de shutdown).
+**Symptom:** every deploy takes exactly the grace period (10 s in Docker, 30 s in Kubernetes) and ends with exit code 137; graceful shutdown configured but never runs (no shutdown log).
 
-**Como injetar:** o mesmo `signal: TERM` acima, observando o tempo até o contêiner parar e o exit code (`docker inspect -f '{{.State.ExitCode}}' app-1`).
+**How to inject:** the same `signal: TERM` as above, watching the time until the container stops and the exit code (`docker inspect -f '{{.State.ExitCode}}' app-1`).
 
-**O que quebra sem proteção:** a JVM não é PID 1. `ENTRYPOINT java -jar app.jar` em **shell form** (ou `sh -c "java …"`, script de entrada sem `exec`) faz o `sh` virar PID 1, e ele não repassa o SIGTERM: o Spring nunca sabe que vai morrer e leva SIGKILL.
+**What breaks without protection:** the JVM is not PID 1. `ENTRYPOINT java -jar app.jar` in **shell form** (or `sh -c "java …"`, an entry script without `exec`) makes `sh` PID 1, and it does not forward the SIGTERM: Spring never knows it is going to die and gets a SIGKILL.
 
-**Padrão correto:** `ENTRYPOINT ["java", "-jar", "/app.jar"]` (exec form) ou `exec java …` no script; com processos filhos, `tini`/`docker run --init`. Imagens geradas pelo `spring-boot:build-image` (Buildpacks) já tratam isso.
+**Correct pattern:** `ENTRYPOINT ["java", "-jar", "/app.jar"]` (exec form) or `exec java …` in the script; with child processes, `tini`/`docker run --init`. Images generated by `spring-boot:build-image` (Buildpacks) already handle this.
 
-**Erro comum ao aplicar:** consertar o Dockerfile e manter um script de entrada que faz `java … &` e `wait`; script de entrada com `exec java … | tee app.log` (o pipe mantém o shell como PID 1 e o sinal não chega à JVM).
+**Common mistake when applying it:** fixing the Dockerfile and keeping an entry script that does `java … &` and `wait`; an entry script with `exec java … | tee app.log` (the pipe keeps the shell as PID 1 and the signal does not reach the JVM).
 
-**Como verificar:** depois do SIGTERM, o contêiner termina em < grace period com exit code 143 (SIGTERM tratado) e o log de graceful shutdown aparece.
+**How to verify:** after the SIGTERM, the container ends in < grace period with exit code 143 (SIGTERM handled) and the graceful shutdown log appears.
 
 ## OOM
 
-**Sintoma:** contêiner reinicia com exit code 137 e `OOMKilled: true` sem `OutOfMemoryError` no log (o kernel matou antes da JVM perceber); ou `OutOfMemoryError: Java heap space` seguido de comportamento errático (threads mortas, consumer parado mas pod "saudável").
+**Symptom:** the container restarts with exit code 137 and `OOMKilled: true` without `OutOfMemoryError` in the log (the kernel killed it before the JVM noticed); or `OutOfMemoryError: Java heap space` followed by erratic behavior (dead threads, consumer stopped but pod "healthy").
 
-**Como injetar:** limite de memória baixo + carga que aloca (relatório, upload, listagem sem paginação), ou Chaos Monkey `memoryActive`.
+**How to inject:** low memory limit + load that allocates (report, upload, listing without pagination), or Chaos Monkey `memoryActive`.
 ```yaml
 faults:
   - type: docker
@@ -82,22 +82,22 @@ faults:
     container: app
     memory: 384m
     restore_memory: 1g
-load: {method: GET, path: /relatorios/vendas?periodo=ano, requests: 20, concurrency: 5, client_timeout_s: 30}
+load: {method: GET, path: /reports/sales?period=year, requests: 20, concurrency: 5, client_timeout_s: 30}
 ```
 
-**O que quebra sem proteção:** `-Xmx` fixo maior que o limite do contêiner, ou heap sem limite explícito somado a metaspace/threads/buffers diretos: o kernel mata o processo; listagem sem paginação carrega a tabela inteira.
+**What breaks without protection:** a fixed `-Xmx` larger than the container's limit, or a heap without an explicit limit added to metaspace/threads/direct buffers: the kernel kills the process; a listing without pagination loads the whole table.
 
-**Padrão correto:** `-XX:MaxRAMPercentage=70–75` (deixa espaço para não-heap) em vez de `-Xmx` fixo; `-XX:+ExitOnOutOfMemoryError` para a JVM sair limpa em vez de continuar meio viva (o orquestrador reinicia); paginação/streaming em consultas grandes; limite de tamanho de upload e de payload; bulkhead nas rotas pesadas.
+**Correct pattern:** `-XX:MaxRAMPercentage=70–75` (leaves room for non-heap) instead of a fixed `-Xmx`; `-XX:+ExitOnOutOfMemoryError` for the JVM to exit cleanly instead of carrying on half alive (the orchestrator restarts it); pagination/streaming on large queries; upload and payload size limits; bulkhead on the heavy routes.
 
-**Erro comum ao aplicar:** aumentar o limite de memória sem achar o vazamento; `-XX:+HeapDumpOnOutOfMemoryError` gravando dump em disco efêmero do tamanho do heap (disco cheio é a próxima falha).
+**Common mistake when applying it:** raising the memory limit without finding the leak; `-XX:+HeapDumpOnOutOfMemoryError` writing a heap-sized dump to ephemeral disk (a full disk is the next failure).
 
-**Como verificar:** com o limite, a rota pesada falha com 503/413 controlado e o resto do serviço segue no baseline; nenhum exit 137.
+**How to verify:** with the limit, the heavy route fails with a controlled 503/413 and the rest of the service stays at the baseline; no exit 137.
 
-## Startup lento
+## Slow startup
 
-**Sintoma:** pod em `CrashLoopBackOff` em ambiente mais lento ou sob carga: liveness mata a app antes de ela terminar de subir; ou tráfego chega antes do warm-up (primeiros segundos com p99 alto).
+**Symptom:** pod in `CrashLoopBackOff` in a slower environment or under load: liveness kills the app before it finishes starting; or traffic arrives before the warm-up (first seconds with a high p99).
 
-**Como injetar:** limitar CPU durante o start (`docker update --cpus 0.3` antes do `restart`).
+**How to inject:** limit CPU during the start (`docker update --cpus 0.3` before the `restart`).
 ```yaml
 faults:
   - type: docker
@@ -110,45 +110,45 @@ faults:
     container: app
 ```
 
-**O que quebra sem proteção:** `livenessProbe` com `initialDelaySeconds` calibrado na máquina do dev; readiness verdadeira antes de caches, pools e consumidores estarem prontos.
+**What breaks without protection:** a `livenessProbe` with `initialDelaySeconds` calibrated on the developer's machine; readiness true before caches, pools and consumers are ready.
 
-**Padrão correto:** `startupProbe` (liveness e readiness só começam depois dela) com `failureThreshold × periodSeconds` ≥ pior start medido; readiness só `UP` depois do `ApplicationReadyEvent` (padrão do Spring com probes habilitados) e de warm-ups necessários; `minReadySeconds` no deployment.
+**Correct pattern:** `startupProbe` (liveness and readiness only begin after it) with `failureThreshold × periodSeconds` ≥ worst measured start; readiness `UP` only after `ApplicationReadyEvent` (Spring default with probes enabled) and the necessary warm-ups; `minReadySeconds` in the deployment.
 
-**Erro comum ao aplicar:** "resolver" aumentando `initialDelaySeconds` da liveness para 5 min (também atrasa detectar travamento real); warm-up pesado na thread principal sem limite de tempo.
+**Common mistake when applying it:** "solving" it by raising the liveness `initialDelaySeconds` to 5 min (it also delays detecting a real hang); heavy warm-up on the main thread without a time limit.
 
-**Como verificar:** com CPU limitada, a app sobe sem reinício; primeira requisição só chega com readiness `UP`.
+**How to verify:** with limited CPU, the app starts without a restart; the first request only arrives with readiness `UP`.
 
 ## Liveness ≠ readiness
 
-**Sintoma:** banco fica fora 1 minuto e **todos** os pods reiniciam em loop; quando o banco volta, nenhum pod está pronto e o serviço demora minutos para voltar.
+**Symptom:** the database is down for 1 minute and **all** the pods restart in a loop; when the database comes back, no pod is ready and the service takes minutes to return.
 
-**Como injetar:** derrubar a dependência e observar `RestartCount` dos contêineres.
+**How to inject:** take down the dependency and watch the containers' `RestartCount`.
 ```yaml
 faults:
   - type: proxy-down
     proxy: postgres
 hold_s: 90
 invariants:
-  - name: app não reiniciou por causa do banco
+  - name: app did not restart because of the database
     command: "docker inspect -f '{{.RestartCount}}' app"
     expect: 0
 ```
 
-**O que quebra sem proteção:** liveness incluindo `db`/`redis`/`kafka` (o padrão antigo `/actuator/health` como liveness inclui tudo).
+**What breaks without protection:** liveness including `db`/`redis`/`kafka` (the old habit of using `/actuator/health` as liveness includes everything).
 
-**Padrão correto:** `management.endpoint.health.group.liveness.include: livenessState` e readiness com as dependências essenciais (`java-spring.md` §8); liveness falha só quando a app está irrecuperável (deadlock interno, `LivenessState.BROKEN` publicado pela própria app).
+**Correct pattern:** `management.endpoint.health.group.liveness.include: livenessState` and readiness with the essential dependencies (`java-spring.md` §8); liveness fails only when the app is unrecoverable (internal deadlock, `LivenessState.BROKEN` published by the app itself).
 
-**Erro comum ao aplicar:** readiness incluindo dependência **opcional** (Redis de cache fora tira todos os pods do balanceador); probe apontando para `/actuator/health` em vez de `/actuator/health/liveness`.
+**Common mistake when applying it:** readiness including an **optional** dependency (a cache Redis outage takes every pod out of the load balancer); probe pointing to `/actuator/health` instead of `/actuator/health/liveness`.
 
-**Como verificar:** invariante de restart = 0; readiness vira `OUT_OF_SERVICE` durante a falha e volta `UP` sozinha após o `finally`.
+**How to verify:** restart invariant = 0; readiness becomes `OUT_OF_SERVICE` during the failure and returns to `UP` on its own after `finally`.
 
-## Resumo
+## Summary
 
-| Falha | Injetor | Padrão | Erro comum |
+| Failure | Injector | Pattern | Common mistake |
 |---|---|---|---|
-| Kill no meio da requisição | `docker kill` durante | idempotência + estado explícito + stateless | trabalho só em memória (`@Async`) |
-| Deploy / rolling | `docker signal TERM` durante | graceful shutdown + `preStop` + grace period coerente + PDB | grace period menor que o drain |
-| SIGTERM ignorado | `signal TERM` + exit code | ENTRYPOINT exec form / `tini` | shell form, script sem `exec` |
-| OOM | `docker limit memory`, Chaos Monkey memória | `MaxRAMPercentage`, `ExitOnOutOfMemoryError`, paginação | `-Xmx` ≥ limite do contêiner |
-| Startup lento | `docker limit cpus` + restart | `startupProbe`, readiness após warm-up | liveness com delay enorme |
-| Liveness com dependência | `proxy-down` + `hold_s` | liveness só estado interno; readiness com essenciais | readiness com dependência opcional |
+| Kill in the middle of a request | `docker kill` with `when: during` | idempotency + explicit state + stateless | in-memory work only (`@Async`) |
+| Deploy / rolling | `docker signal TERM` with `when: during` | graceful shutdown + `preStop` + coherent grace period + PDB | grace period shorter than the drain |
+| Ignored SIGTERM | `signal TERM` + exit code | ENTRYPOINT exec form / `tini` | shell form, script without `exec` |
+| OOM | `docker limit memory`, Chaos Monkey memory | `MaxRAMPercentage`, `ExitOnOutOfMemoryError`, pagination | `-Xmx` ≥ container limit |
+| Slow startup | `docker limit cpus` + restart | `startupProbe`, readiness after warm-up | liveness with a huge delay |
+| Liveness with a dependency | `proxy-down` + `hold_s` | liveness with internal state only; readiness with essentials | readiness with an optional dependency |

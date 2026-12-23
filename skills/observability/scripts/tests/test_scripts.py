@@ -1,4 +1,4 @@
-"""Testes dos scripts da skill observability (somente biblioteca padrão).
+"""Tests for the observability skill's scripts (standard library only).
 
     python3 -m unittest discover -s skills/observability/scripts/tests -v
 """
@@ -55,10 +55,10 @@ class TestMiniYaml(unittest.TestCase):
 
     def test_core_constructs(self):
         text = """
-# comentário
+# comment
 a: 1
-b: "x # não é comentário"
-c: [1, 2.5, "três", [4]]
+b: "x # not a comment"
+c: [1, 2.5, "naïve", [4]]
 d: {k: v, n: null, t: true}
 e:
   - x
@@ -67,28 +67,28 @@ e:
   -
     z: 3
 f: |
-  linha 1
-    linha 2
+  line 1
+    line 2
 g: >-
-  dobrada
-  junto
+  folded
+  together
 h:
-- sem indentação extra
+- no extra indentation
 url: https://x.example.com/a#frag
 """
         self.assertEqual(self.parse(text), {
-            "a": 1, "b": "x # não é comentário", "c": [1, 2.5, "três", [4]],
+            "a": 1, "b": "x # not a comment", "c": [1, 2.5, "naïve", [4]],
             "d": {"k": "v", "n": None, "t": True},
             "e": ["x", {"k": "v", "w": 2}, {"z": 3}],
-            "f": "linha 1\n  linha 2\n", "g": "dobrada junto",
-            "h": ["sem indentação extra"], "url": "https://x.example.com/a#frag",
+            "f": "line 1\n  line 2\n", "g": "folded together",
+            "h": ["no extra indentation"], "url": "https://x.example.com/a#frag",
         })
 
     def test_templates_match_pyyaml(self):
         try:
             import yaml  # type: ignore
         except ImportError:
-            self.skipTest("PyYAML não instalado")
+            self.skipTest("PyYAML not installed")
         for name in sorted(os.listdir(TEMPLATES)):
             if not name.endswith(".yaml"):
                 continue
@@ -118,7 +118,7 @@ class TestLintMetrics(unittest.TestCase):
     def test_template_is_clean(self):
         code, out, _ = run(lint_metrics.main, [os.path.join(self.tmp, "metrics.yaml")])
         self.assertEqual(code, 0, out)
-        self.assertIn("0 erro(s), 0 aviso(s)", out)
+        self.assertIn("0 error(s), 0 warning(s)", out)
 
     def test_detects_problems(self):
         catalog = obs_yaml.load(read(os.path.join(self.tmp, "attributes.yaml")))["attributes"]
@@ -138,7 +138,7 @@ class TestLintMetrics(unittest.TestCase):
             self.assertIn(expected, codes)
 
     def test_series_estimate(self):
-        # 4 × 6 × 20 instâncias × (14 fronteiras + 3) = 8160
+        # 4 × 6 × 20 instances × (14 boundaries + 3) = 8160
         est = lint_metrics.estimate_series("histogram", {"a": 4, "b": 6}, 20, [0.1] * 14)
         self.assertEqual(est, 8160)
         self.assertIsNone(lint_metrics.estimate_series("counter", {"a": "unbounded"}, 1, None))
@@ -198,7 +198,7 @@ var ok = promauto.NewHistogramVec(prometheus.HistogramOpts{Name: "orders_request
     def test_python_prometheus_client(self):
         write(os.path.join(self.tmp, "m.py"), '''from prometheus_client import Counter, Histogram
 from collections import Counter as C
-c = Counter("checkout_orders", "Pedidos", ["payment_method", "user_email"])
+c = Counter("checkout_orders", "Orders", ["payment_method", "user_email"])
 h = Histogram("checkout_latency_seconds", "Lat", labelnames=["route"])
 x = C("abc")
 ''')
@@ -286,7 +286,7 @@ class A {
         self.assertFalse([x for x in self.found() if x[1] == "MET-11"])
 
 
-# --------------------------------------------------------------------------- Grafana falso
+# --------------------------------------------------------------------------- Fake Grafana
 
 
 class FakeGrafana:
@@ -406,11 +406,11 @@ class FakeGrafana:
                 return 200, self.policies
             self.policies = body
             return 202, {}
-        return 404, {"message": f"rota não emulada: {method} {path}"}
+        return 404, {"message": f"route not emulated: {method} {path}"}
 
     def edit_in_ui(self, uid):
         d = self.dashboards[uid]
-        d["dashboard"] = dict(d["dashboard"], title="editado na UI", version=d["dashboard"]["version"] + 1)
+        d["dashboard"] = dict(d["dashboard"], title="edited in the UI", version=d["dashboard"]["version"] + 1)
         d["versions"].append((d["dashboard"]["version"], ""))
         d["updatedBy"] = "alice"
 
@@ -467,7 +467,7 @@ class TestGrafanaApply(unittest.TestCase):
         self.assertIn(("checkout", "checkout-slo"), self.fake.groups)
         self.assertEqual(len(self.fake.groups[("checkout", "checkout-slo")]["rules"]), 3)
         self.assertEqual(self.fake.contact_points["payments-teams-workflow"]["settings"]["url"], "https://teams.example/wf")
-        self.assertEqual(self.fake.policies, {"receiver": "grafana-default-email"})  # sem --include-policies
+        self.assertEqual(self.fake.policies, {"receiver": "grafana-default-email"})  # without --include-policies
         code, out, _ = self.apply()
         self.assertEqual(code, 0)
         self.assertNotIn("CREATE", out)
@@ -479,13 +479,13 @@ class TestGrafanaApply(unittest.TestCase):
         self.apply("--apply")
         path = os.path.join(self.obs, "dashboards", "grafana", "checkout-overview.json")
         d = json.loads(read(path))
-        d["title"] = "Checkout — novo título"
+        d["title"] = "Checkout — new title"
         write(path, json.dumps(d))
         code, out, _ = self.apply()
         self.assertIn("UPDATE    dashboard       checkout-overview", out)
         code, out, err = self.apply("--apply")
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "Checkout — novo título")
+        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "Checkout — new title")
 
     def test_ui_edit_is_conflict(self):
         self.apply("--apply")
@@ -495,10 +495,10 @@ class TestGrafanaApply(unittest.TestCase):
         self.assertIn("alice", out)
         code, out, err = self.apply("--apply")
         self.assertEqual(code, 1)
-        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "editado na UI")
+        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "edited in the UI")
         code, out, err = self.apply("--apply", "--force")
         self.assertEqual(code, 0, out + err)
-        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "Checkout — visão geral")
+        self.assertEqual(self.fake.dashboards["checkout-overview"]["dashboard"]["title"], "Checkout — overview")
 
     def test_rule_change_is_update(self):
         self.apply("--apply")

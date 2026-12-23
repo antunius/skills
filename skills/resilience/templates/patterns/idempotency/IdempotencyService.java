@@ -1,4 +1,4 @@
-package com.exemplo.app.idempotency; // AJUSTE
+package com.example.app.idempotency; // ADJUST
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.MapperFeature;
@@ -24,25 +24,25 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Idempotency key com resposta armazenada.
+ * Idempotency key with stored response.
  *
- * Fluxo:
- *  1. insert IN_PROGRESS — a primary key (scope, idem_key) é a trava; nada de "exists" antes.
- *  2. Chave já existe: hash diferente -> 422; DONE -> devolve a resposta guardada; IN_PROGRESS -> 409.
- *  3. Executa o efeito e grava DONE + resposta NA MESMA TRANSAÇÃO do efeito (ou os dois, ou nenhum).
- *  4. Efeito falhou com exceção -> apaga a reserva para o cliente poder tentar de novo.
- *  5. TTL: chave expirada pode ser reusada; limpeza periódica.
+ * Flow:
+ *  1. insert IN_PROGRESS — the primary key (scope, idem_key) is the lock; no "exists" beforehand.
+ *  2. Key already exists: different hash -> 422; DONE -> returns the stored response; IN_PROGRESS -> 409.
+ *  3. Runs the effect and writes DONE + response IN THE SAME TRANSACTION as the effect (either both, or neither).
+ *  4. Effect failed with an exception -> deletes the reservation so the client can try again.
+ *  5. TTL: an expired key can be reused; periodic cleanup.
  *
- * Efeito externo (chamada a gateway) não volta atrás com rollback: aí repasse a mesma chave para o gateway.
- * Requer @EnableScheduling para a limpeza.
+ * An external effect (gateway call) is not undone by a rollback: in that case pass the same key on to the gateway.
+ * Requires @EnableScheduling for the cleanup.
  */
 @Service
 public class IdempotencyService {
 
     private static final Logger log = LoggerFactory.getLogger(IdempotencyService.class);
 
-    private static final Duration TTL = Duration.ofHours(24);          // AJUSTE: janela em que o cliente pode refazer
-    private static final Duration LEASE = Duration.ofSeconds(30);      // IN_PROGRESS mais velho = crash; > timeout da transação
+    private static final Duration TTL = Duration.ofHours(24);          // ADJUST: window in which the client may redo the request
+    private static final Duration LEASE = Duration.ofSeconds(30);      // older IN_PROGRESS = crash; > transaction timeout
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
@@ -53,7 +53,7 @@ public class IdempotencyService {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(txManager);
         this.json = json;
-        // JSON canônico para o hash: mesma requisição com campos em outra ordem gera o mesmo hash
+        // canonical JSON for the hash: the same request with fields in another order produces the same hash
         this.canonical = JsonMapper.builder()
                 .enable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
                 .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
@@ -61,19 +61,19 @@ public class IdempotencyService {
     }
 
     /**
-     * Executa {@code action} no máximo uma vez por (scope, key). A resposta da primeira execução é
-     * devolvida, idêntica, para as repetições.
+     * Runs {@code action} at most once per (scope, key). The response of the first execution is
+     * returned, identical, for the repetitions.
      */
     public ResponseEntity<String> execute(String scope, String key, Object request,
                                           Supplier<? extends ResponseEntity<?>> action) {
         String hash = sha256(request);
 
-        if (!reservar(scope, key, hash)) {
-            return respostaParaChaveExistente(scope, key, hash);
+        if (!reserve(scope, key, hash)) {
+            return responseForExistingKey(scope, key, hash);
         }
 
         try {
-            // efeito + DONE na mesma transação: crash no meio = rollback dos dois, e a lease permite retomar
+            // effect + DONE in the same transaction: crash in the middle = rollback of both, and the lease allows resuming
             return tx.execute(status -> {
                 ResponseEntity<?> resp = action.get();
                 String body = toJson(resp.getBody());
@@ -87,7 +87,7 @@ public class IdempotencyService {
                         .body(body);
             });
         } catch (RuntimeException e) {
-            // o efeito foi revertido: libera a chave para o retry do cliente
+            // the effect was rolled back: releases the key for the client's retry
             tx.executeWithoutResult(status -> jdbc.update(
                     "delete from idempotency_key where scope = ? and idem_key = ? and status = 'IN_PROGRESS'",
                     scope, key));
@@ -96,11 +96,11 @@ public class IdempotencyService {
     }
 
     /**
-     * Insert como trava. Retorna true se esta requisição ficou com a chave: chave nova, chave expirada
-     * ou IN_PROGRESS abandonado (lease vencida) com o mesmo payload.
+     * Insert as a lock. Returns true if this request got the key: new key, expired key
+     * or abandoned IN_PROGRESS (expired lease) with the same payload.
      */
-    private boolean reservar(String scope, String key, String hash) {
-        Integer linhas = tx.execute(status -> jdbc.update("""
+    private boolean reserve(String scope, String key, String hash) {
+        Integer rows = tx.execute(status -> jdbc.update("""
                 insert into idempotency_key (scope, idem_key, request_hash, status, locked_at, expires_at)
                 values (?, ?, ?, 'IN_PROGRESS', now(), now() + ? * interval '1 second')
                 on conflict (scope, idem_key) do update
@@ -112,18 +112,18 @@ public class IdempotencyService {
                         and idempotency_key.request_hash = excluded.request_hash
                         and idempotency_key.locked_at < now() - ? * interval '1 second')
                 """, scope, key, hash, TTL.toSeconds(), LEASE.toSeconds()));
-        return linhas != null && linhas == 1;
+        return rows != null && rows == 1;
     }
 
-    private ResponseEntity<String> respostaParaChaveExistente(String scope, String key, String hash) {
-        Optional<Registro> existente = buscar(scope, key);
-        if (existente.isEmpty()) {
-            // expirou e foi limpa entre o insert e o select: raro; o cliente tenta de novo
-            return erro(HttpStatus.CONFLICT, "idempotency_key_em_transicao");
+    private ResponseEntity<String> responseForExistingKey(String scope, String key, String hash) {
+        Optional<KeyRecord> existing = find(scope, key);
+        if (existing.isEmpty()) {
+            // expired and was cleaned up between the insert and the select: rare; the client tries again
+            return error(HttpStatus.CONFLICT, "idempotency_key_in_transition");
         }
-        Registro r = existente.get();
+        KeyRecord r = existing.get();
         if (!r.requestHash().equals(hash)) {
-            return erro(HttpStatus.UNPROCESSABLE_ENTITY, "idempotency_key_reutilizada_com_outro_payload");
+            return error(HttpStatus.UNPROCESSABLE_ENTITY, "idempotency_key_reused_with_another_payload");
         }
         if ("DONE".equals(r.status())) {
             log.info("idempotency replay scope={} key={}", scope, key);
@@ -132,33 +132,33 @@ public class IdempotencyService {
                     .header("Idempotent-Replayed", "true")
                     .body(r.responseBody());
         }
-        // IN_PROGRESS: outra requisição com a mesma chave ainda está executando
+        // IN_PROGRESS: another request with the same key is still executing
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .header("Retry-After", "1")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body("{\"erro\":\"idempotency_key_em_processamento\"}");
+                .body("{\"error\":\"idempotency_key_in_progress\"}");
     }
 
-    private Optional<Registro> buscar(String scope, String key) {
+    private Optional<KeyRecord> find(String scope, String key) {
         return jdbc.query("""
                         select request_hash, status, response_status, response_body
                           from idempotency_key where scope = ? and idem_key = ?
                         """,
-                (rs, i) -> new Registro(rs.getString("request_hash"), rs.getString("status"),
+                (rs, i) -> new KeyRecord(rs.getString("request_hash"), rs.getString("status"),
                         rs.getInt("response_status"), rs.getString("response_body")),
                 scope, key).stream().findFirst();
     }
 
-    /** TTL: remove chaves vencidas em lotes para não segurar lock na tabela. */
+    /** TTL: removes expired keys in batches so as not to hold a lock on the table. */
     @Scheduled(fixedDelayString = "${idempotency.cleanup-interval-ms:600000}")
-    public void limparExpiradas() {
-        int removidas;
+    public void cleanUpExpired() {
+        int removed;
         do {
-            removidas = jdbc.update("""
+            removed = jdbc.update("""
                     delete from idempotency_key
                      where ctid in (select ctid from idempotency_key where expires_at < now() limit 1000)
                     """);
-        } while (removidas == 1000);
+        } while (removed == 1000);
     }
 
     private String sha256(Object request) {
@@ -166,7 +166,7 @@ public class IdempotencyService {
             byte[] bytes = canonical.writeValueAsString(request).getBytes(StandardCharsets.UTF_8);
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (JsonProcessingException | NoSuchAlgorithmException e) {
-            throw new IllegalStateException("não foi possível calcular o hash da requisição", e);
+            throw new IllegalStateException("could not compute the request hash", e);
         }
     }
 
@@ -174,15 +174,15 @@ public class IdempotencyService {
         try {
             return body == null ? null : json.writeValueAsString(body);
         } catch (JsonProcessingException e) {
-            throw new IllegalStateException("não foi possível serializar a resposta", e);
+            throw new IllegalStateException("could not serialize the response", e);
         }
     }
 
-    private static ResponseEntity<String> erro(HttpStatus status, String codigo) {
+    private static ResponseEntity<String> error(HttpStatus status, String code) {
         return ResponseEntity.status(status)
                 .contentType(MediaType.APPLICATION_JSON)
-                .body("{\"erro\":\"" + codigo + "\"}");
+                .body("{\"error\":\"" + code + "\"}");
     }
 
-    private record Registro(String requestHash, String status, int responseStatus, String responseBody) {}
+    private record KeyRecord(String requestHash, String status, int responseStatus, String responseBody) {}
 }

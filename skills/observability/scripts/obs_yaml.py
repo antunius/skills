@@ -1,9 +1,9 @@
-"""Leitor de YAML sem dependências externas, para os scripts da skill observability.
+"""YAML reader without external dependencies, for the observability skill's scripts.
 
-Usa PyYAML se estiver instalado. Caso contrário, usa um parser mínimo que cobre o subconjunto de YAML
-usado pelos templates da skill: mapeamentos e listas em bloco, listas e mapas inline ([a, b], {a: b}),
-strings com aspas simples/duplas, block scalars (| e >, com - ou +), comentários, números, booleanos e null.
-Não cobre âncoras, aliases, tags nem chaves complexas — se precisar, instale PyYAML.
+Uses PyYAML if it is installed. Otherwise uses a minimal parser that covers the subset of YAML
+used by the skill's templates: block mappings and lists, inline lists and maps ([a, b], {a: b}),
+single/double quoted strings, block scalars (| and >, with - or +), comments, numbers, booleans and null.
+Does not cover anchors, aliases, tags or complex keys — if you need them, install PyYAML.
 """
 from __future__ import annotations
 
@@ -34,14 +34,14 @@ def load_all(text: str) -> List[Any]:
         return [d for d in (_MiniParser(chunk).parse() for chunk in docs) if d is not None]
 
 
-# --------------------------------------------------------------------------- parser mínimo
+# --------------------------------------------------------------------------- minimal parser
 
 _INT = re.compile(r"^[-+]?(0|[1-9][0-9_]*)$")
 _FLOAT = re.compile(r"^[-+]?([0-9][0-9_]*)?\.[0-9]+([eE][-+]?[0-9]+)?$|^[-+]?[0-9]+[eE][-+]?[0-9]+$")
 
 
 def _strip_comment(line: str) -> str:
-    """Remove comentário que começa com '#' fora de aspas (precedido de espaço ou no início)."""
+    """Removes a comment starting with '#' outside quotes (preceded by a space or at the start)."""
     out = []
     quote: Optional[str] = None
     i = 0
@@ -93,7 +93,7 @@ def _scalar(token: str) -> Any:
 
 
 def _split_flow(body: str) -> List[str]:
-    """Divide o conteúdo de [..] ou {..} por vírgulas de nível superior."""
+    """Splits the content of [..] or {..} at top-level commas."""
     parts, depth, quote, cur = [], 0, None, []
     i = 0
     while i < len(body):
@@ -123,7 +123,7 @@ def _split_flow(body: str) -> List[str]:
 
 
 def _split_key(text: str) -> Optional[Tuple[str, str]]:
-    """Separa 'chave: valor' respeitando aspas. Retorna None se não for par chave/valor."""
+    """Splits 'key: value' respecting quotes. Returns None if it is not a key/value pair."""
     quote = None
     depth = 0
     for i, ch in enumerate(text):
@@ -153,7 +153,7 @@ def _flow(token: str) -> Any:
         for p in _split_flow(t[1:-1]):
             kv = _split_key(p)
             if kv is None:
-                raise YamlError(f"mapa inline inválido: {p!r}")
+                raise YamlError(f"invalid inline map: {p!r}")
             out[kv[0]] = _flow(kv[1]) if kv[1] else None
         return out
     return _scalar(t)
@@ -177,10 +177,10 @@ class _MiniParser:
             return None
         value, i = self._block(0, self.lines[0][0])
         if i != len(self.lines):
-            raise YamlError(f"conteúdo inesperado na linha {self.lines[i][2] + 1}: {self.lines[i][1]!r}")
+            raise YamlError(f"unexpected content on line {self.lines[i][2] + 1}: {self.lines[i][1]!r}")
         return value
 
-    # -- blocos
+    # -- blocks
     def _block(self, i: int, indent: int) -> Tuple[Any, int]:
         content = self.lines[i][1]
         if content == "-" or content.startswith("- "):
@@ -206,7 +206,7 @@ class _MiniParser:
                 i += 1
                 continue
             if _split_key(rest) is not None:
-                # item é um mapa que começa na mesma linha: reindenta virtualmente
+                # the item is a map that starts on the same line: reindent it virtually
                 child_indent = indent + (len(content) - len(rest))
                 self.lines[i] = (child_indent, rest, raw_idx)
                 val, i = self._map(i, child_indent)
@@ -223,12 +223,12 @@ class _MiniParser:
             if ind < indent:
                 break
             if ind > indent:
-                raise YamlError(f"indentação inesperada na linha {raw_idx + 1}: {content!r}")
+                raise YamlError(f"unexpected indentation on line {raw_idx + 1}: {content!r}")
             if content.startswith("- "):
                 break
             kv = _split_key(content)
             if kv is None:
-                raise YamlError(f"esperado 'chave: valor' na linha {raw_idx + 1}: {content!r}")
+                raise YamlError(f"expected 'key: value' on line {raw_idx + 1}: {content!r}")
             key, rest = kv
             if rest == "":
                 nxt = self.lines[i + 1] if i + 1 < len(self.lines) else None
@@ -247,7 +247,7 @@ class _MiniParser:
 
     def _block_scalar(self, i: int, indent: int, header: str) -> Tuple[str, int]:
         raw_start = self.lines[i][2] + 1
-        # block scalars precisam das linhas cruas (comentários e linhas vazias fazem parte do texto)
+        # block scalars need the raw lines (comments and empty lines are part of the text)
         body: List[str] = []
         j = raw_start
         block_indent = None
@@ -272,7 +272,7 @@ class _MiniParser:
             text = "\n".join(body)
         if "-" not in header:
             text += "\n"
-        # avança i até a primeira linha estruturada depois do bloco
+        # advance i to the first structured line after the block
         k = i + 1
         while k < len(self.lines) and self.lines[k][2] < j:
             k += 1

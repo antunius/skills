@@ -1,7 +1,7 @@
-# Testes unitários das regras de alert-rules.yaml.
-# Rodar: promtool test rules alert-rules.test.yaml
-#   (sem promtool local: docker run --rm -v "$PWD":/w -w /w --entrypoint promtool prom/prometheus test rules alert-rules.test.yaml)
-# Cada teste cobre "dispara" e "não dispara". Ao adaptar as regras, adapte as séries e os valores esperados.
+# Unit tests for the rules in alert-rules.yaml.
+# Run: promtool test rules alert-rules.test.yaml
+#   (without a local promtool: docker run --rm -v "$PWD":/w -w /w --entrypoint promtool prom/prometheus test rules alert-rules.test.yaml)
+# Each test covers "fires" and "does not fire". When you adapt the rules, adapt the series and expected values.
 
 rule_files:
   - alert-rules.yaml
@@ -9,7 +9,7 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
-  # 1. Erro de 10% com tráfego normal → burn rate rápido dispara (limite: 14,4 × 0,5% = 7,2%).
+  # 1. 10% errors with normal traffic → fast burn rate fires (threshold: 14.4 × 0.5% = 7.2%).
   - interval: 1m
     input_series:
       - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}'
@@ -27,15 +27,15 @@ tests:
               team: payments
               service: checkout
             exp_annotations:
-              summary: Checkout consumindo o error budget 14x mais rápido que o normal
-              description: "Taxa de erro de 10% na última hora (SLO 99,5%)."
+              summary: Checkout consuming the error budget 14x faster than normal
+              description: "Error rate of 10% over the last hour (SLO 99.5%)."
               runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
               dashboard_url: https://grafana.example.com/d/checkout-overview
       - eval_time: 70m
         alertname: CheckoutTelemetryAbsent
         exp_alerts: []
 
-  # 2. Erro de 2% (abaixo de 7,2%) → burn rate rápido NÃO dispara.
+  # 2. 2% errors (below 7.2%) → fast burn rate does NOT fire.
   - interval: 1m
     input_series:
       - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}'
@@ -47,7 +47,7 @@ tests:
         alertname: CheckoutErrorBudgetBurnFast
         exp_alerts: []
 
-  # 3. Pouco tráfego (60 req/h, 100% de erro) → volume mínimo impede o page.
+  # 3. Low traffic (60 req/h, 100% errors) → minimum volume prevents the page.
   - interval: 1m
     input_series:
       - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type="500"}'
@@ -57,7 +57,7 @@ tests:
         alertname: CheckoutErrorBudgetBurnFast
         exp_alerts: []
 
-  # 4. Watchdog sempre disparado; telemetria ausente dispara.
+  # 4. Watchdog always firing; absent telemetry fires.
   - interval: 1m
     input_series: []
     alert_rule_test:
@@ -68,7 +68,7 @@ tests:
               severity: none
               team: platform
             exp_annotations:
-              summary: Watchdog do pipeline de alertas (deve estar sempre disparado)
+              summary: Watchdog for the alerting pipeline (should always be firing)
       - eval_time: 20m
         alertname: CheckoutTelemetryAbsent
         exp_alerts:
@@ -78,13 +78,13 @@ tests:
               service: checkout
               job: checkout
             exp_annotations:
-              summary: Checkout parou de enviar telemetria
+              summary: Checkout stopped sending telemetry
               runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/telemetry-absent.md
 
-  # 5. Job noturno: último sucesso há 30h → dispara; há 2h → não dispara.
+  # 5. Nightly job: last success 30h ago → fires; 2h ago → does not fire.
   - interval: 1h
     input_series:
-      # valor = unix time do último sucesso; o teste começa em t=0, então "time()" = segundos desde 0.
+      # value = unix time of the last success; the test starts at t=0, so "time()" = seconds since 0.
       - series: 'reports_nightly_last_success_timestamp_seconds{job="reports"}'
         values: '0x40'
     alert_rule_test:
@@ -99,5 +99,5 @@ tests:
               team: data
               service: reports
             exp_annotations:
-              summary: Relatório noturno sem execução bem-sucedida há mais de 26 horas
+              summary: Nightly report without a successful run for more than 26 hours
               runbook_url: https://git.example.com/org/reports/blob/main/observability/runbooks/nightly-report.md

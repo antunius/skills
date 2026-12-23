@@ -1,0 +1,37 @@
+# Duplicate request (double click, client/gateway retry). Domain: references/faults/business-rules.md
+# 20 simultaneous POSTs with the SAME Idempotency-Key.
+# Without protection: 2+ charges for the same order (check-then-act loses the race).
+# With protection: idempotency key with a unique constraint as the lock + stored response (templates/patterns/idempotency)
+# and unique(order_id) on charge.
+name: duplicate-request
+description: "20 concurrent POST /payments with the same Idempotency-Key; exactly one charge"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With 20 simultaneous POST /payments and the same Idempotency-Key, there is exactly 1 charge for the order and 100% of the responses are 200/201 (same response) or 409 (in progress)"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults: []                                         # the load itself is the injector
+load:
+  method: POST
+  path: /payments                                  # ADJUST
+  headers: {Content-Type: application/json}
+  body: {orderId: p-dup-1, amount: 100}            # ADJUST: the same order in every request
+  requests: 20
+  concurrency: 20
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: same
+  idempotency_header: Idempotency-Key              # ADJUST if the project uses another header
+assertions:
+  max_error_rate: 0
+  expect_status: [200, 201, 409]
+invariants:
+  - name: at most 1 charge per order (exactly 1)
+    sql: "select count(*) from charge where order_id = 'p-dup-1'"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 1

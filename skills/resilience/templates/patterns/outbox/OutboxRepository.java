@@ -1,7 +1,7 @@
-package com.exemplo.app.outbox; // AJUSTE
+package com.example.app.outbox; // ADJUST
 
 import org.springframework.data.jpa.repository.JpaRepository;
 
-/** Só para gravar no outbox junto com o agregado. A leitura para publicar fica no OutboxRelay (SQL com skip locked). */
+/** Only for writing to the outbox together with the aggregate. Reading in order to publish lives in OutboxRelay (SQL with skip locked). */
 public interface OutboxRepository extends JpaRepository<OutboxEvent, Long> {
 }

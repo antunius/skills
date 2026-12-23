@@ -1,52 +1,52 @@
-# Profile "chaos": aponta as dependências para o Toxiproxy e deixa o Chaos Monkey pronto (DESLIGADO).
-# Copie para src/main/resources/application-chaos.yaml (ou src/test/resources) e rode com
-#   --spring.profiles.active=chaos   ou   SPRING_PROFILES_ACTIVE=chaos
-# NUNCA ative em produção.
+# Profile "chaos": points the dependencies to Toxiproxy and leaves Chaos Monkey ready (TURNED OFF).
+# Copy to src/main/resources/application-chaos.yaml (or src/test/resources) and run with
+#   --spring.profiles.active=chaos   or   SPRING_PROFILES_ACTIVE=chaos
+# NEVER activate it in production.
 #
-# Chaos Monkey for Spring Boot só carrega com o profile "chaos-monkey" ativo. Para que "chaos" já o traga,
-# declare um grupo no application.yaml PRINCIPAL (não aqui: arquivo de profile não pode incluir profiles):
+# Chaos Monkey for Spring Boot only loads with the "chaos-monkey" profile active. For "chaos" to bring it along,
+# declare a group in the MAIN application.yaml (not here: a profile file cannot include profiles):
 #   spring.profiles.group.chaos: chaos-monkey
-# A dependência de.codecentric:chaos-monkey-spring-boot precisa estar no classpath (confira a versão
-# compatível com o seu Spring Boot). Sem ela, o bloco "chaos:" abaixo é só ignorado.
+# The dependency de.codecentric:chaos-monkey-spring-boot must be on the classpath (check the version
+# compatible with your Spring Boot). Without it, the "chaos:" block below is simply ignored.
 #
-# Endereços abaixo = app rodando NA MÁQUINA. App no compose: o serviço "app" do docker-compose.chaos.yaml
-# sobrescreve com toxiproxy:15432 etc. via variáveis de ambiente.
+# Addresses below = app running ON THE HOST. App in compose: the "app" service in docker-compose.chaos.yaml
+# overrides them with toxiproxy:15432 etc. through environment variables.
 
 spring:
   lifecycle:
-    timeout-per-shutdown-phase: 20s # tempo máximo de drenagem; menor que o stop_grace_period/terminationGracePeriod
+    timeout-per-shutdown-phase: 20s # maximum drain time; shorter than stop_grace_period/terminationGracePeriod
   datasource:
-    url: jdbc:postgresql://localhost:15432/app?options=-c%20statement_timeout=5000   # AJUSTE: banco; porta = proxy "postgres"
-    username: app                                       # AJUSTE
-    password: app                                       # AJUSTE
+    url: jdbc:postgresql://localhost:15432/app?options=-c%20statement_timeout=5000   # ADJUST: database; port = "postgres" proxy
+    username: app                                       # ADJUST
+    password: app                                       # ADJUST
     hikari:
-      connection-timeout: 2000      # ms para obter conexão do pool; com o banco fora, falha em 2 s em vez de 30 s
+      connection-timeout: 2000      # ms to get a connection from the pool; with the database down, fails in 2 s instead of 30 s
       maximum-pool-size: 10
       validation-timeout: 1000
   data:
     redis:
       host: localhost
       port: 16379                   # proxy "redis"
-      timeout: 200ms                # comando; cache lento deve cair para a origem rápido
+      timeout: 200ms                # command; a slow cache must fall back to the origin quickly
       connect-timeout: 500ms
   kafka:
-    bootstrap-servers: localhost:9092   # Kafka direto (ver ressalva do advertised listener no compose)
+    bootstrap-servers: localhost:9092   # Kafka directly (see the advertised listener caveat in the compose)
     producer:
       properties:
-        max.block.ms: 2000          # send() não bloqueia 60 s com o broker fora
+        max.block.ms: 2000          # send() does not block for 60 s with the broker down
         delivery.timeout.ms: 10000
         request.timeout.ms: 3000
 
-# AJUSTE: use os nomes de propriedade do projeto para as URLs dos clientes HTTP.
-frete:
-  url: http://localhost:8666        # proxy "frete" -> WireMock
-pagamento:
-  url: http://localhost:8089        # WireMock direto (sem proxy); crie um proxy no toxiproxy.json se for injetar rede aqui
+# ADJUST: use the project's property names for the HTTP clients' URLs.
+shipping:
+  url: http://localhost:8666        # proxy "shipping" -> WireMock
+payment:
+  url: http://localhost:8089        # WireMock directly (no proxy); create a proxy in toxiproxy.json if you will inject network faults here
 
 chaos:
   monkey:
-    enabled: false                  # liga em tempo de execução: POST /actuator/chaosmonkey/enable (o chaos.py faz isso)
-    watcher:                        # onde os assaults podem acontecer
+    enabled: false                  # turned on at runtime: POST /actuator/chaosmonkey/enable (chaos.py does it)
+    watcher:                        # where the assaults can happen
       controller: false
       rest-controller: false
       service: true
@@ -54,8 +54,8 @@ chaos:
       component: false
       rest-template: false
       web-client: false
-    assaults:                       # tudo desligado; o cenário liga o que precisa via /actuator/chaosmonkey/assaults
-      level: 5                      # 1 a cada 5 chamadas observadas
+    assaults:                       # everything off; the scenario turns on what it needs through /actuator/chaosmonkey/assaults
+      level: 5                      # 1 in every 5 observed calls
       latency-active: false
       latency-range-start: 1000
       latency-range-end: 3000
@@ -71,25 +71,25 @@ management:
         include: health,info,metrics,prometheus,chaosmonkey,circuitbreakers,circuitbreakerevents,retries,bulkheads,ratelimiters
   endpoint:
     chaosmonkey:
-      enabled: true                 # Spring Boot 3.4+: troque por "access: unrestricted"
+      enabled: true                 # Spring Boot 3.4+: replace with "access: unrestricted"
     health:
-      show-details: always          # só no profile chaos: ajuda a ver qual dependência caiu
+      show-details: always          # chaos profile only: helps to see which dependency went down
       probes:
-        enabled: true               # /actuator/health/liveness e /readiness também fora do Kubernetes
+        enabled: true               # /actuator/health/liveness and /readiness outside Kubernetes too
       group:
         liveness:
-          include: livenessState    # NUNCA db/redis/kafka: dependência fora não pode reiniciar o pod
+          include: livenessState    # NEVER db/redis/kafka: a dependency that is down must not restart the pod
         readiness:
           include: readinessState,db
   health:
     circuitbreakers:
-      enabled: true                 # aparece no /health, mas mantenha fora da liveness (ver resilience4j.application.yaml)
+      enabled: true                 # shows up in /health, but keep it out of liveness (see resilience4j.application.yaml)
   metrics:
     tags:
       application: ${spring.application.name:app}
 
 server:
-  shutdown: graceful                # termina as requisições em andamento no SIGTERM (ver spring.lifecycle acima)
+  shutdown: graceful                # finishes in-flight requests on SIGTERM (see spring.lifecycle above)
 
 logging:
   level:

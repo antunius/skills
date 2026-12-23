@@ -1,7 +1,7 @@
-"""Testes de scripts/gen_dashboard.py.
+"""Tests for scripts/gen_dashboard.py.
 
-Validação do YAML, PromQL e lint rodam em qualquer Python 3.9+. A geração do JSON precisa de Python >= 3.11
-e de grafana-foundation-sdk~=0.0.22; sem eles, esses testes são pulados.
+YAML validation, PromQL and linting run on any Python 3.9+. Generating the JSON needs Python >= 3.11
+and grafana-foundation-sdk~=0.0.22; without them, those tests are skipped.
 
     python3 -m unittest discover -s skills/observability/scripts/tests -v
 """
@@ -28,7 +28,7 @@ try:
 except gen_dashboard.ConfigError:
     HAS_SDK = False
 
-needs_sdk = unittest.skipUnless(HAS_SDK, "requer Python >= 3.11 e grafana-foundation-sdk~=0.0.22")
+needs_sdk = unittest.skipUnless(HAS_SDK, "requires Python >= 3.11 and grafana-foundation-sdk~=0.0.22")
 
 
 def template_config():
@@ -58,7 +58,7 @@ class TestConfig(unittest.TestCase):
 
     def test_inbound_metric_must_be_base(self):
         cfg = dict(template_config(), inbound={"metric": "http_server_request_duration_seconds_bucket"})
-        self.assertTrue(any("base do histograma" in e for e in gen_dashboard.validate(cfg)))
+        self.assertTrue(any("histogram base name" in e for e in gen_dashboard.validate(cfg)))
 
     def test_bad_dependency_kind(self):
         cfg = dict(template_config(), dependencies=[{"name": "Redis", "kind": "cache"}])
@@ -67,22 +67,22 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(gen_dashboard.validate(cfg), [])
 
     def test_panel_requires_unit_and_description(self):
-        cfg = dict(template_config(), panels=[{"title": "Fila", "expr": "x", "viz": "pie"}])
+        cfg = dict(template_config(), panels=[{"title": "Queue", "expr": "x", "viz": "pie"}])
         errors = " ".join(gen_dashboard.validate(cfg))
         self.assertIn("DSH-03", errors)
-        self.assertIn("o que observar", errors)
+        self.assertIn("what to look for", errors)
         self.assertIn("viz", errors)
 
 
 class TestBusinessSeparation(unittest.TestCase):
-    """DSH-06: dashboard de serviço não leva métrica de negócio."""
+    """DSH-06: the service dashboard carries no business metric."""
 
     def test_template_has_no_business_panels(self):
         self.assertEqual(gen_dashboard.business_warnings(template_config()), [])
 
     def test_business_panel_warns(self):
         cfg = dict(template_config(), panels=[{
-            "title": "Pedidos por minuto", "unit": "short", "description": "x",
+            "title": "Orders per minute", "unit": "short", "description": "x",
             "expr": "sum(rate(checkout_orders_created_total{ {{selector}} }[5m]))"}])
         warnings = gen_dashboard.business_warnings(cfg)
         self.assertEqual(len(warnings), 1)
@@ -101,9 +101,9 @@ class TestBusinessSeparation(unittest.TestCase):
 
     def test_technical_panels_do_not_warn(self):
         cfg = dict(template_config(), panels=[
-            {"title": "Latência do pagamento", "unit": "s", "description": "x",
+            {"title": "Payment latency", "unit": "s", "description": "x",
              "expr": "histogram_quantile(0.95, sum by (le) (rate(checkout_payment_duration_seconds_bucket[5m])))"},
-            {"title": "Alvos", "unit": "short", "description": "x", "expr": "sum(up{job=\"checkout\"})"},
+            {"title": "Targets", "unit": "short", "description": "x", "expr": "sum(up{job=\"checkout\"})"},
             {"title": "Lag", "unit": "short", "description": "x",
              "expr": "sum by (topic) (kafka_consumergroup_lag{group=\"x\"}) offset 1h"}])
         self.assertEqual(gen_dashboard.business_warnings(cfg), [])
@@ -158,7 +158,7 @@ class TestQueries(unittest.TestCase):
         avg = ("sum(rate(http_server_request_duration_seconds_sum[5m])) / "
                "sum(rate(http_server_request_duration_seconds_count[5m]))")
         self.assertTrue(any("MET-03" in p for p in gen_dashboard.lint_expr(avg)))
-        # UpDownCounter semconv terminado em _count é valor instantâneo: não é DSH-04
+        # semconv UpDownCounter ending in _count is an instantaneous value: not DSH-04
         self.assertEqual(gen_dashboard.lint_expr('sum(db_client_connection_count{state="used"})'), [])
 
     def test_unsupported_slo_is_warning(self):
@@ -183,17 +183,17 @@ class TestBuild(unittest.TestCase):
     def test_identity(self):
         self.assertEqual(self.dash["uid"], "checkout-overview")
         self.assertIn("managed-by-code", self.dash["tags"])
-        self.assertIn("Dono: team-payments", self.dash["description"])
+        self.assertIn("Owner: team-payments", self.dash["description"])
         self.assertEqual(self.dash["graphTooltip"], 1)
         self.assertEqual([v["name"] for v in self.dash["templating"]["list"]], ["env", "version"])
         self.assertEqual(self.dash["templating"]["list"][0]["current"]["value"], "production")
 
     def test_sections_and_types(self):
         rows = [p["title"] for p in self.dash["panels"] if p["type"] == "row"]
-        self.assertEqual(rows, ["SLOs", "Entrada (RED)", "Dependências de saída", "Saturação"])
+        self.assertEqual(rows, ["SLOs", "Inbound (RED)", "Outbound dependencies", "Saturation"])
         types = {p["type"] for p in self.dash["panels"]}
         self.assertTrue({"stat", "gauge", "timeseries", "heatmap", "table"} <= types, types)
-        # nada de painéis legados (Angular)
+        # no legacy panels (Angular)
         self.assertFalse(types & {"graph", "singlestat"})
 
     def test_every_panel_has_unit_description_and_unique_id(self):
@@ -224,7 +224,7 @@ class TestBuild(unittest.TestCase):
         cfg = template_config()
         cfg["dependencies"].insert(0, {"name": "OpenAI", "kind": "http", "match": 'server_address="api.openai.com"'})
         dash = gen_dashboard.build(cfg, template_slos()).dashboard
-        titles = [p["title"] for p in dash["panels"] if "taxa de erro" in p["title"]]
+        titles = [p["title"] for p in dash["panels"] if "error rate" in p["title"]]
         self.assertTrue(titles[-1].startswith("OpenAI"), titles)
 
     def test_annotation_and_links_visible(self):
@@ -236,10 +236,10 @@ class TestBuild(unittest.TestCase):
 
     def test_heatmap_and_burn_rate(self):
         by_title = {p["title"]: p for p in self.dash["panels"]}
-        hm = by_title["Distribuição de latência"]
+        hm = by_title["Latency distribution"]
         self.assertFalse(hm["options"]["calculate"])
         self.assertEqual(hm["targets"][0]["format"], "heatmap")
-        burn = by_title["Checkout — disponibilidade — burn rate"]
+        burn = by_title["Checkout — availability — burn rate"]
         steps = [s["value"] for s in burn["fieldConfig"]["defaults"]["thresholds"]["steps"]]
         self.assertEqual(steps, [None, 6.0, 14.4])
         self.assertEqual(burn["fieldConfig"]["defaults"]["custom"]["thresholdsStyle"]["mode"], "line")
@@ -285,7 +285,7 @@ class TestCli(unittest.TestCase):
         write(self.cfg, read(self.cfg).replace("latency_threshold: 1", "latency_threshold: 0.5"))
         code, _, err = run(gen_dashboard.main, [self.cfg, "--check"])
         self.assertEqual(code, 1)
-        self.assertIn("desatualizado", err)
+        self.assertIn("out of date", err)
 
     def test_invalid_config_exit_2(self):
         write(self.cfg, "service: checkout\n")
@@ -297,7 +297,7 @@ class TestCli(unittest.TestCase):
         os.remove(os.path.join(self.obs, "slo", "checkout.yaml"))
         code, _, err = run(gen_dashboard.main, [self.cfg])
         self.assertEqual(code, 2)
-        self.assertIn("SLO não encontrado", err)
+        self.assertIn("SLO not found", err)
 
     def test_grafana_apply_accepts_output(self):
         run(gen_dashboard.main, [self.cfg])

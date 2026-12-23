@@ -1,0 +1,20 @@
+{
+  "id": "7f3c2a10-0005-4c3e-9a51-000000000001",
+  "name": "shipping-truncated-json",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/quotes"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": "{\"amount\": 25.90, \"deliveryDays\": 3, \"service"
+  },
+  "metadata": {
+    "description": "200 with the JSON body cut in the middle. The client must treat the deserialization error as a dependency failure (fallback/CB), not as a generic 500.",
+    "alternative": "To cut at the protocol level, replace body with \"fault\": \"MALFORMED_RESPONSE_CHUNK\" (or RANDOM_DATA_THEN_CLOSE)."
+  }
+}

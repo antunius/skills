@@ -1,61 +1,61 @@
 # OpenTelemetry Collector
 
-Leia nos modos `instrument`, `plan` e `audit`, e ao gerar `otel-collector.yaml`/`otel-collector-gateway.yaml`. O Collector é o ponto central entre aplicações e backends: enriquece, protege, filtra, amostra e roteia.
+Read in the `instrument`, `plan` and `audit` modes, and when generating `otel-collector.yaml`/`otel-collector-gateway.yaml`. The Collector is the central point between applications and backends: it enriches, protects, filters, samples and routes.
 
-## Sumário
-1. Por que usar (e quando não)
-2. Topologias
-3. Distribuição e versão
-4. Anatomia da configuração
-5. Processors obrigatórios e ordem
-6. Receivers comuns
-7. Proteção de dados
-8. Controle de custo
-9. Exporters e durabilidade
-10. Monitorar o próprio Collector
-11. Segurança
-12. Escala e recursos
-13. Validar e testar
+## Contents
+1. Why use it (and when not to)
+2. Topologies
+3. Distribution and version
+4. Anatomy of the configuration
+5. Mandatory processors and order
+6. Common receivers
+7. Data protection
+8. Cost control
+9. Exporters and durability
+10. Monitoring the Collector itself
+11. Security
+12. Scale and resources
+13. Validating and testing
 14. Anti-patterns
 
-## 1. Por que usar (e quando não)
+## 1. Why use it (and when not to)
 
-- **Separa aplicação de backend:** trocar ou somar fornecedor muda o Collector, não o código.
-- **Concentra** retries, filas, redação, enriquecimento (k8s, cloud) e controle de custo num lugar só.
-- **Envia para vários backends** ao mesmo tempo (migração, times diferentes).
-- Permite **tail sampling** e **métricas derivadas de spans**.
+- **Decouples application from backend:** switching or adding a vendor changes the Collector, not the code.
+- **Concentrates** retries, queues, redaction, enrichment (k8s, cloud) and cost control in a single place.
+- **Sends to several backends** at the same time (migration, different teams).
+- Enables **tail sampling** and **metrics derived from spans**.
 
-**Quando não usar:** projeto pequeno com um backend que aceita OTLP direto; serverless em que o fornecedor oferece extensão/layer (ex.: Lambda layer). Mesmo nesses casos, mantenha o SDK falando OTLP para poder introduzir o Collector depois.
+**When not to use it:** a small project with a backend that accepts OTLP directly; serverless where the vendor offers an extension/layer (e.g. a Lambda layer). Even in those cases, keep the SDK speaking OTLP so you can introduce the Collector later.
 
-## 2. Topologias
+## 2. Topologies
 
-| Topologia | Como | Bom para |
+| Topology | How | Good for |
 |---|---|---|
-| **Agente** | um Collector por host/pod (DaemonSet ou sidecar) | coletar logs de arquivo, métricas do host, enriquecer com k8s, absorver picos perto da app |
-| **Gateway** | Collectors centrais atrás de um balanceador | tail sampling, credenciais do backend num só lugar, roteamento, redação central |
-| **Agente + gateway** | agentes enviam ao gateway | ambientes maiores |
+| **Agent** | one Collector per host/pod (DaemonSet or sidecar) | collecting logs from files, host metrics, enriching with k8s, absorbing spikes close to the app |
+| **Gateway** | central Collectors behind a load balancer | tail sampling, backend credentials in a single place, routing, central redaction |
+| **Agent + gateway** | agents send to the gateway | larger environments |
 
-**Tail sampling exige gateway** com duas camadas: a primeira usa o exporter `loadbalancing` com `routing_key: traceID` para mandar todos os spans de um trace para a **mesma** instância da segunda camada, que roda o `tail_sampling`.
+**Tail sampling requires a gateway** with two tiers: the first uses the `loadbalancing` exporter with `routing_key: traceID` to send all spans of a trace to the **same** instance of the second tier, which runs `tail_sampling`.
 
-**Padrão em projeto novo:**
-- **Kubernetes:** agente em DaemonSet; acrescente gateway quando houver tail sampling.
-- **Docker/VM:** um Collector por host.
-- **Serverless:** sem Collector, ou a extensão/layer do fornecedor.
+**Default for a new project:**
+- **Kubernetes:** agent as a DaemonSet; add a gateway when there is tail sampling.
+- **Docker/VM:** one Collector per host.
+- **Serverless:** no Collector, or the vendor's extension/layer.
 
-## 3. Distribuição e versão
+## 3. Distribution and version
 
-- **core:** componentes básicos; **contrib:** quase tudo (receivers de terceiros, processors como `tail_sampling`, `k8sattributes`); **build próprio com OCB** (OpenTelemetry Collector Builder): só os componentes escolhidos — imagem menor, superfície de ataque menor.
-- Comece com **contrib com versão fixada** (nunca `latest`); recomende OCB quando segurança ou tamanho da imagem importarem.
-- Cada componente tem nível de estabilidade (development/alpha/beta/stable). Evite alpha em produção; confira no README do componente para a versão usada.
+- **core:** basic components; **contrib:** almost everything (third-party receivers, processors such as `tail_sampling`, `k8sattributes`); **custom build with OCB** (OpenTelemetry Collector Builder): only the chosen components — smaller image, smaller attack surface.
+- Start with **contrib at a pinned version** (never `latest`); recommend OCB when security or image size matter.
+- Each component has a stability level (development/alpha/beta/stable). Avoid alpha in production; check the component's README for the version used.
 
-## 4. Anatomia da configuração
+## 4. Anatomy of the configuration
 
 ```yaml
-receivers:    # como os dados entram (otlp, filelog, prometheus, hostmetrics…)
-processors:   # o que acontece no meio (memory_limiter, batch, filter, transform…)
-connectors:   # ligam pipelines (spanmetrics: traces → métricas)
-exporters:    # para onde vão (otlp, otlphttp, prometheusremotewrite, debug…)
-extensions:   # serviços auxiliares (health_check, file_storage, autenticação)
+receivers:    # how data comes in (otlp, filelog, prometheus, hostmetrics…)
+processors:   # what happens in the middle (memory_limiter, batch, filter, transform…)
+connectors:   # connect pipelines (spanmetrics: traces → metrics)
+exporters:    # where data goes (otlp, otlphttp, prometheusremotewrite, debug…)
+extensions:   # auxiliary services (health_check, file_storage, authentication)
 
 service:
   extensions: [health_check, file_storage]
@@ -65,16 +65,16 @@ service:
     logs:    { receivers: [otlp, filelog], processors: [...], exporters: [...] }
 ```
 
-Um pipeline por sinal. Componente declarado mas fora de `service.pipelines` não roda. Templates comentados linha a linha: `templates/otel-collector.yaml` (agente) e `templates/otel-collector-gateway.yaml`.
+One pipeline per signal. A component that is declared but not in `service.pipelines` does not run. Templates commented line by line: `templates/otel-collector.yaml` (agent) and `templates/otel-collector-gateway.yaml`.
 
-## 5. Processors obrigatórios e ordem
+## 5. Mandatory processors and order
 
-A ordem na lista é a ordem de execução, e importa:
+The order in the list is the execution order, and it matters:
 
-1. **`memory_limiter` primeiro** — recusa dados quando a memória chega no limite, antes de qualquer trabalho. Sem ele, um pico derruba o Collector por OOM e **tudo** se perde.
-2. **Enriquecimento** — `resourcedetection` (cloud, host), `k8sattributes` (pod, namespace, deployment). Antes do filtro, para poder filtrar por esses atributos.
-3. **Filtro, redação, transformação** — `filter`, `redaction`, `transform`, `attributes`. Antes do batch, para não gastar recursos com o que vai ser descartado.
-4. **`batch` por último** antes de exportar — agrupa para eficiência de rede.
+1. **`memory_limiter` first** — refuses data when memory reaches the limit, before any work. Without it, a spike takes the Collector down by OOM and **everything** is lost.
+2. **Enrichment** — `resourcedetection` (cloud, host), `k8sattributes` (pod, namespace, deployment). Before filtering, so you can filter by those attributes.
+3. **Filter, redaction, transformation** — `filter`, `redaction`, `transform`, `attributes`. Before the batch, so no resources are spent on what will be discarded.
+4. **`batch` last** before exporting — groups data for network efficiency.
 
 ```yaml
 processors:
@@ -83,23 +83,23 @@ processors:
     limit_percentage: 80
     spike_limit_percentage: 20
   resourcedetection:
-    detectors: [env, system]          # + eks, gcp, azure… conforme o ambiente
+    detectors: [env, system]          # + eks, gcp, azure… depending on the environment
   batch: {}
 ```
 
-## 6. Receivers comuns
+## 6. Common receivers
 
-| Receiver | Uso |
+| Receiver | Use |
 |---|---|
-| `otlp` | gRPC 4317, HTTP 4318 — dados das aplicações com SDK OTel |
-| `filelog` | logs do stdout dos containers (padrão de `logs.md`); com `json_parser` e mapeamento de severidade/timestamp |
-| `prometheus` | scrape de endpoints `/metrics` existentes |
-| `hostmetrics` | CPU, memória, disco, rede do host |
-| `kubeletstats`, `k8s_cluster` | métricas de pods, containers, reinícios, estado do cluster |
+| `otlp` | gRPC 4317, HTTP 4318 — data from applications with the OTel SDK |
+| `filelog` | logs from container stdout (the standard in `logs.md`); with `json_parser` and severity/timestamp mapping |
+| `prometheus` | scraping existing `/metrics` endpoints |
+| `hostmetrics` | host CPU, memory, disk, network |
+| `kubeletstats`, `k8s_cluster` | metrics for pods, containers, restarts, cluster state |
 
-## 7. Proteção de dados
+## 7. Data protection
 
-Segunda barreira — a primeira é a redação na origem (`logs.md`, `coverage.md`).
+Second barrier — the first is redaction at the source (`logs.md`, `coverage.md`).
 
 ```yaml
 processors:
@@ -112,14 +112,14 @@ processors:
           - delete_key(attributes, "http.request.header.authorization")
   redaction:
     allow_all_keys: true
-    blocked_values:                      # regex de valores a mascarar
-      - "\\b(?:\\d[ -]*?){13,16}\\b"     # cartão
+    blocked_values:                      # regex of values to mask
+      - "\\b(?:\\d[ -]*?){13,16}\\b"     # card
       - "\\b\\d{3}\\.?\\d{3}\\.?\\d{3}-?\\d{2}\\b"   # CPF
 ```
 
-`$` precisa ser escrito `$$` na config do Collector. OTTL (a linguagem de `transform`/`filter`) permite apagar, renomear, fazer hash (`SHA256`) e truncar campos.
+`$` has to be written `$$` in the Collector config. OTTL (the language of `transform`/`filter`) lets you delete, rename, hash (`SHA256`) and truncate fields.
 
-## 8. Controle de custo
+## 8. Cost control
 
 ```yaml
 processors:
@@ -136,7 +136,7 @@ processors:
           - delete_key(attributes, "user.id")
 
 connectors:
-  spanmetrics:                     # RED a partir de spans — ANTES da amostragem
+  spanmetrics:                     # RED from spans — BEFORE sampling
     histogram:
       explicit:
         buckets: [5ms, 10ms, 25ms, 50ms, 75ms, 100ms, 250ms, 500ms, 750ms, 1s, 2.5s, 5s, 7.5s, 10s]
@@ -146,7 +146,7 @@ connectors:
       - name: error.type
 ```
 
-**Tail sampling** (no gateway), com os padrões de `tracing.md`:
+**Tail sampling** (at the gateway), with the defaults from `tracing.md`:
 
 ```yaml
 processors:
@@ -158,24 +158,24 @@ processors:
         status_code: { status_codes: [ERROR] }
       - name: slow
         type: latency
-        latency: { threshold_ms: 800 }     # alinhe ao limite do SLO
+        latency: { threshold_ms: 800 }     # align with the SLO threshold
       - name: rest
         type: probabilistic
         probabilistic: { sampling_percentage: 10 }
 ```
 
-`spanmetrics` precisa receber os spans **antes** do `tail_sampling` (pipeline de traces exportando para o connector antes do pipeline amostrado), senão as taxas saem erradas.
+`spanmetrics` has to receive the spans **before** `tail_sampling` (traces pipeline exporting to the connector before the sampled pipeline), otherwise the rates come out wrong.
 
-## 9. Exporters e durabilidade
+## 9. Exporters and durability
 
-| Exporter | Uso |
+| Exporter | Use |
 |---|---|
-| `otlp` / `otlphttp` | backends e gateways que aceitam OTLP |
+| `otlp` / `otlphttp` | backends and gateways that accept OTLP |
 | `prometheusremotewrite` | Prometheus/Mimir/Cortex/Thanos |
-| `loadbalancing` | primeira camada do tail sampling |
-| `debug` | desenvolvimento: imprime no log do Collector |
+| `loadbalancing` | first tier of tail sampling |
+| `debug` | development: prints to the Collector log |
 
-Durabilidade:
+Durability:
 
 ```yaml
 extensions:
@@ -187,47 +187,47 @@ exporters:
     endpoint: ${env:OTLP_BACKEND_ENDPOINT}
     sending_queue:
       enabled: true
-      storage: file_storage          # fila persistente: sobrevive a restart
+      storage: file_storage          # persistent queue: survives a restart
     retry_on_failure:
       enabled: true
 ```
 
-Sem fila persistente, um restart do Collector durante uma falha do backend perde o que estava em memória.
+Without a persistent queue, a Collector restart during a backend failure loses what was in memory.
 
-## 10. Monitorar o próprio Collector
+## 10. Monitoring the Collector itself
 
-O Collector expõe métricas próprias (por padrão em `:8888`, formato Prometheus; nomes com prefixo `otelcol_`, que variam entre versões):
+The Collector exposes its own metrics (by default on `:8888`, Prometheus format; names prefixed with `otelcol_`, which vary across versions):
 
-- dados aceitos e **recusados** por receiver (recusa = `memory_limiter` atuando);
-- **falhas de envio** por exporter;
-- **tamanho e capacidade da fila** de envio;
-- dados descartados por processors.
+- data accepted and **refused** per receiver (refused = `memory_limiter` in action);
+- **send failures** per exporter;
+- **size and capacity of the sending queue**;
+- data dropped by processors.
 
-Extensão `health_check` para liveness/readiness. **Alerte quando o Collector estiver descartando dados** ou com a fila perto da capacidade (ticket; page se for o caminho único dos dados de SLO).
+`health_check` extension for liveness/readiness. **Alert when the Collector is dropping data** or its queue is close to capacity (ticket; page if it is the only path for SLO data).
 
-## 11. Segurança
+## 11. Security
 
-- **TLS** entre agente e gateway e até o backend.
-- **Autenticação** nos receivers expostos (`bearertokenauth`, mTLS, `oidc`).
-- **Nunca exponha 4317/4318 à internet.** Para RUM, use endpoint próprio com CORS, limite de taxa e chave só de escrita (`frontend-mobile.md`).
-- Em dev, escute em `localhost`/`127.0.0.1`, não `0.0.0.0` — versões recentes já usam `localhost` por padrão; confira.
-- Credenciais do backend por variável de ambiente (`${env:VAR}`), nunca no YAML versionado.
+- **TLS** between agent and gateway and up to the backend.
+- **Authentication** on exposed receivers (`bearertokenauth`, mTLS, `oidc`).
+- **Never expose 4317/4318 to the internet.** For RUM, use a dedicated endpoint with CORS, a rate limit and a write-only key (`frontend-mobile.md`).
+- In dev, listen on `localhost`/`127.0.0.1`, not `0.0.0.0` — recent versions already default to `localhost`; check.
+- Backend credentials through an environment variable (`${env:VAR}`), never in the versioned YAML.
 
-## 12. Escala e recursos
+## 12. Scale and resources
 
-- Dimensione a memória do container e ajuste `memory_limiter` em percentual dela (ex.: limite 80%, spike 20%); com Go, defina também `GOMEMLIMIT` um pouco abaixo do limite.
-- Agentes escalam com os hosts; **gateway escala na horizontal** atrás de balanceador. Com tail sampling, use o `loadbalancing` com resolver de DNS/k8s para que o roteamento por `traceID` acompanhe o escalonamento.
-- Observe CPU e fila do gateway; fila crescendo = backend lento ou gateway subdimensionado.
+- Size the container memory and set `memory_limiter` as a percentage of it (e.g. limit 80%, spike 20%); with Go, also set `GOMEMLIMIT` slightly below the limit.
+- Agents scale with the hosts; the **gateway scales horizontally** behind a load balancer. With tail sampling, use `loadbalancing` with a DNS/k8s resolver so routing by `traceID` follows the scaling.
+- Watch the gateway's CPU and queue; a growing queue = slow backend or undersized gateway.
 
-## 13. Validar e testar
+## 13. Validating and testing
 
-- `otelcol-contrib validate --config=…` antes de aplicar.
-- Exporter `debug` (com `verbosity: detailed`) para ver o que está passando.
-- Stack local com `templates/docker-compose.observability.yaml`.
-- Config versionada em `observability/collector/`.
+- `otelcol-contrib validate --config=…` before applying.
+- `debug` exporter (with `verbosity: detailed`) to see what is passing through.
+- Local stack with `templates/docker-compose.observability.yaml`.
+- Config versioned in `observability/collector/`.
 
 ## 14. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `COL-01` (sem `memory_limiter` ou fora da ordem), `COL-02` (portas 4317/4318 expostas), `COL-03` (sem fila persistente), `COL-04` (componente alpha em produção), `COL-05` (tail sampling sem `loadbalancing`), `TRC-05` (`spanmetrics` depois da amostragem).
+Details in `anti-patterns.md`: `COL-01` (no `memory_limiter` or out of order), `COL-02` (ports 4317/4318 exposed), `COL-03` (no persistent queue), `COL-04` (alpha component in production), `COL-05` (tail sampling without `loadbalancing`), `TRC-05` (`spanmetrics` after sampling).
 
-Agentes de fornecedor (Datadog Agent etc.) e **Grafana Alloy** (alternativa compatível com OTel quando o projeto usa a stack Grafana): `backends/`. OpenTelemetry Operator (k8s): gerencia Collectors e injeta auto-instrumentação via CRDs — útil em clusters grandes; consulte a documentação oficial.
+Vendor agents (Datadog Agent etc.) and **Grafana Alloy** (an OTel-compatible alternative when the project uses the Grafana stack): `backends/`. OpenTelemetry Operator (k8s): manages Collectors and injects auto-instrumentation through CRDs — useful in large clusters; see the official documentation.

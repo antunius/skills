@@ -1,7 +1,7 @@
 {
   "uid": "checkout-overview",
-  "title": "Checkout — visão geral",
-  "description": "Dashboard padrão de serviço (references/dashboards.md). Gerado a partir de dashboard-spec.md.",
+  "title": "Checkout — overview",
+  "description": "Default service dashboard (references/dashboards.md). Generated from dashboard-spec.md.",
   "tags": [
     "checkout",
     "service-overview",
@@ -18,7 +18,7 @@
     "list": [
       {
         "name": "env",
-        "label": "Ambiente",
+        "label": "Environment",
         "type": "custom",
         "query": "production,staging",
         "current": {
@@ -67,8 +67,8 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Disponibilidade (28d)",
-      "description": "Abaixo da meta (linha) = budget estourado.",
+      "title": "Availability (28d)",
+      "description": "Below the target (line) = budget exhausted.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -97,7 +97,7 @@
       "id": 3,
       "type": "timeseries",
       "title": "Burn rate (1h)",
-      "description": "Acima de 14,4 = alerta de page (CheckoutErrorBudgetBurnFast).",
+      "description": "Above 14.4 = page alert (CheckoutErrorBudgetBurnFast).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -138,7 +138,7 @@
     {
       "id": 101,
       "type": "row",
-      "title": "RED de entrada",
+      "title": "Inbound RED",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -151,8 +151,8 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Requisições por rota (top 10)",
-      "description": "Queda brusca = problema antes do serviço (LB, DNS).",
+      "title": "Requests by route (top 10)",
+      "description": "Sudden drop = problem before the service (LB, DNS).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -180,8 +180,8 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "Taxa de erro por error.type",
-      "description": "Um error.type novo depois de um deploy = regressão provável.",
+      "title": "Error rate by error.type",
+      "description": "A new error.type after a deploy = probable regression.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -222,8 +222,8 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Latência p50 / p95 / p99",
-      "description": "p99 acima da linha = fora do limite do SLO de latência.",
+      "title": "Latency p50 / p95 / p99",
+      "description": "p99 above the line = beyond the latency SLO threshold.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -274,8 +274,8 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Erro por dependência",
-      "description": "Dependência crítica com erro = causa provável.",
+      "title": "Errors by dependency",
+      "description": "Critical dependency with errors = probable cause.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

@@ -1,9 +1,0 @@
-schema_version: "1.1"
-name: java-consumer-kafka-saldo-duplicado
-expected_outcome: |
-  Identifica que o consumer é at-least-once (o ack manual vem antes do efeito e o commit só acontece no próximo poll; em rebalance
-  a mensagem é reentregue) e que `conta.setSaldo(conta.getSaldo().add(valor))` não tem dedupe; cria inbox/processed_messages com
-  unique no eventId gravada na mesma transação do crédito, move o ack para depois do efeito, configura DefaultErrorHandler com
-  DeadLetterPublishingRecoverer (e ErrorHandlingDeserializer) para mensagem envenenada e checa a invariante saldo = soma dos lançamentos.
-context:
-  scaffold_script: place-files.sh

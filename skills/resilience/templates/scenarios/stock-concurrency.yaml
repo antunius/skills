@@ -1,0 +1,46 @@
+# Concurrent update (oversell / lost update). Domain: references/faults/business-rules.md and database.md
+# Initial stock 10; 100 reservations of 1 unit with 50 concurrent.
+# Without protection: findById -> decrement -> save without @Version: negative stock or more than 10 reservations.
+# With protection: conditional update (where quantity >= :qty) or @Version + retry on conflict.
+name: stock-concurrency
+description: "100 concurrent reservations of 1 unit with stock 10; stock never negative and at most 10 reservations"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With 100 concurrent reservations (50 in parallel) for a stock of 10, the stock ends at 0 (never negative), there are exactly 10 reservations and the refusals are 409/422, with no 500"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 500                                  # ADJUST
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: command                                  # prepares the initial state (not a failure); undo cleans up the test's reservations
+    run: "psql postgresql://app:app@localhost:5432/app -c \"delete from reservation where product_id = 42; update stock set quantity = 10 where product_id = 42\""   # ADJUST
+    undo: "true"
+load:
+  method: POST
+  path: /stock/42/reservations                     # ADJUST
+  headers: {Content-Type: application/json}
+  body: {quantity: 1}
+  requests: 100
+  concurrency: 50
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique                          # each reservation is a different intent
+assertions:
+  max_error_rate: 0
+  expect_status: [200, 201, 409, 422]              # 409/422 = insufficient stock; 500 = unhandled conflict
+invariants:
+  - name: stock never negative
+    sql: "select quantity from stock where product_id = 42"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect_min: 0
+  - name: stock never negative (through the API)
+    http: "GET http://localhost:8080/stock/42"   # ADJUST
+    json_path: quantity
+    expect_min: 0
+  - name: reservations do not exceed the initial stock
+    sql: "select count(*) from reservation where product_id = 42"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 10

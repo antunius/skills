@@ -1,0 +1,29 @@
+# Out-of-order events. Domain: references/faults/messaging.md and business-rules.md
+# Without protection: the "last one to arrive" wins; the order goes back from DELIVERED to PAID.
+# With protection: partition key = aggregate id + version/sequence in the event; an event with a version
+# lower than or equal to the current one is discarded (update ... where version < :new).
+name: kafka-out-of-order
+description: "Three status changes of the same order published in reverse order; the final state must be that of the highest version"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With v1, v2 and v3 of the order published in reverse order, within 15 s the order ends as DELIVERED with version 3 in 100% of the runs"
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+faults:
+  - type: kafka-publish
+    broker: localhost:9092
+    topic: orders.status                           # ADJUST
+    via: kcat
+    messages:                                      # in the CORRECT order; order: reverse inverts it when publishing
+      - {key: p-ord-1, value: '{"eventId":"ord-e-1","orderId":"p-ord-1","status":"PAID","version":1}'}
+      - {key: p-ord-1, value: '{"eventId":"ord-e-2","orderId":"p-ord-1","status":"SHIPPED","version":2}'}
+      - {key: p-ord-1, value: '{"eventId":"ord-e-3","orderId":"p-ord-1","status":"DELIVERED","version":3}'}
+    repeat: 1
+    order: reverse
+hold_s: 15
+invariants:
+  - name: final state is that of the highest version
+    sql: "select count(*) from orders where id = 'p-ord-1' and status = 'DELIVERED' and version = 3"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 1

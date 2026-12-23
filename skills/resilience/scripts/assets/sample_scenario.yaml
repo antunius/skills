@@ -1,9 +1,9 @@
-# Cenário válido (chaos.py scenario validate → exit 0): frete a 3 s e cobrança duplicada.
-name: frete-lento
-description: "Frete responde em 3 s; o checkout precisa degradar para frete estimado sem duplicar cobrança"
+# Valid scenario (chaos.py scenario validate → exit 0): shipping at 3 s and duplicate charge.
+name: shipping-slow
+description: "Shipping responds in 3 s; checkout must degrade to estimated shipping without duplicating the charge"
 maturity: L2
 target: http://localhost:8080
-hypothesis: "Com o frete a 3s, POST /checkout responde < 1500 ms com frete estimado e erro < 1%"
+hypothesis: "With shipping at 3s, POST /checkout responds < 1500 ms with estimated shipping and error < 1%"
 toxiproxy: http://localhost:8474
 steady_state:
   max_error_rate: 0.01
@@ -14,13 +14,13 @@ abort:
   min_requests: 20
 faults:
   - type: toxic
-    proxy: frete
+    proxy: shipping
     toxic: latency
     stream: downstream
     attributes: {latency: 3000, jitter: 200}
   - type: wiremock
     url: http://localhost:8089
-    mapping: {request: {method: POST, urlPath: /cotacoes}, response: {status: 503}}
+    mapping: {request: {method: POST, urlPath: /quotes}, response: {status: 503}}
   - type: docker
     action: pause
     container: app-worker
@@ -28,16 +28,16 @@ faults:
     delay_s: 2
   - type: kafka-publish
     broker: localhost:9092
-    topic: pagamentos
+    topic: payments
     via: kcat
     messages:
-      - {key: conta-1, value: '{"eventId":"e-1","contaId":"conta-1","valor":100}'}
+      - {key: account-1, value: '{"eventId":"e-1","accountId":"account-1","amount":100}'}
     repeat: 2
 load:
   method: POST
   path: /checkout
   headers: {Content-Type: application/json}
-  body: {pedidoId: p-1, valor: 100}
+  body: {orderId: p-1, amount: 100}
   requests: 200
   concurrency: 20
   client_timeout_s: 10
@@ -48,11 +48,11 @@ assertions:
   max_p99_ms: 1500
   expect_status: [200, 201]
 invariants:
-  - name: no máximo 1 cobrança por pedido
-    sql: "select count(*) from cobranca where pedido_id = 'p-1'"
+  - name: at most 1 charge per order
+    sql: "select count(*) from charge where order_id = 'p-1'"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 1
-  - name: estoque nunca negativo
-    http: GET http://localhost:8080/estoque/42
-    json_path: quantidade
+  - name: stock never negative
+    http: GET http://localhost:8080/stock/42
+    json_path: quantity
     expect_min: 0

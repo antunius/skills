@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-endpoint-partial-flow
+expected_outcome: |
+  Explains that the @Transactional on OrderService.checkout only undoes the local database: if delivery or e-mail fails, the order disappears in the
+  rollback and the reservation and the charge remain. Proposes a saga with persisted state per step, classifying the steps (stock compensable,
+  charge point of no return, delivery retriable, e-mail accessory through the outbox), a stable idempotent key per step, a timeout treated as an
+  unknown result and resumption after a crash; warns that the endpoint now responds 202 or equivalent and brings a test of the failure midway.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,43 @@
+# Slow HTTP dependency (shipping at 3 s). Domain: references/faults/http-dependency.md
+# Without protection: Tomcat threads stuck waiting for shipping, p99 explodes and the error leaks into checkout.
+# With protection: client timeout + circuit breaker (slow-call) + bulkhead + estimated shipping fallback.
+# Prerequisite: docker-compose.chaos.yaml up and the app in the "chaos" profile (shipping through the proxy localhost:8666).
+name: http-latency
+description: "Shipping responds in 3 s (± 200 ms); checkout must keep responding within the budget with estimated shipping"
+maturity: L2
+target: http://localhost:8080                      # ADJUST: the app's base URL
+hypothesis: "With shipping at 3000 ms, POST /checkout responds with p99 < 2000 ms, error < 1% and estimated shipping; no order is left without shipping"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST: healthy p99 measured today
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: toxic
+    proxy: shipping
+    toxic: latency
+    stream: downstream
+    toxicity: 1.0
+    attributes: {latency: 3000, jitter: 200}
+load:
+  method: POST
+  path: /checkout                                  # ADJUST: endpoint that calls shipping
+  headers: {Content-Type: application/json}
+  body: {customerId: c-1, items: [{sku: SKU-1, quantity: 1}], zip: "01001000"}   # ADJUST
+  requests: 200
+  concurrency: 20
+  client_timeout_s: 10
+  retries: 0
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 2000                                 # checkout budget (see resilience4j.application.yaml)
+  expect_status: [200, 201]
+invariants:
+  - name: no order created without shipping (real or estimated)
+    sql: "select count(*) from orders where shipping_amount is null and created_at > now() - interval '10 minutes'"   # ADJUST: table/columns
+    dsn: postgresql://app:app@localhost:5432/app   # Postgres DIRECT (5432), not the proxy
+    expect: 0

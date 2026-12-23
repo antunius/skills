@@ -1,65 +1,65 @@
-# Falhas de dependência HTTP
+# HTTP dependency failures
 
-API externa ou outro microserviço chamado por HTTP. É a falha mais comum e a que mais derruba em cascata: uma dependência lenta prende threads do Tomcat (padrão 200) até o serviço inteiro parar de responder, inclusive nas rotas que nem usam a dependência. Todos os cenários assumem o profile `chaos` apontando a URL da dependência para o Toxiproxy (rede) ou WireMock (semântica HTTP), ver `injectors.md` §1–2.
+An external API or another microservice called over HTTP. It is the most common failure and the one that most often takes things down in a cascade: a slow dependency holds Tomcat threads (default 200) until the whole service stops responding, including on routes that do not even use the dependency. All scenarios assume the `chaos` profile pointing the dependency's URL to Toxiproxy (network) or WireMock (HTTP semantics), see `injectors.md` §1–2.
 
-## Latência alta
+## High latency
 
-**Sintoma:** p99 de todas as rotas sobe junto, não só da que chama a dependência; `tomcat_threads_busy_threads` encosta em `server.tomcat.threads.max`; health do Actuator demora ou dá timeout; CPU baixa (threads esperando I/O).
+**Symptom:** p99 of all routes rises together, not only that of the one calling the dependency; `tomcat_threads_busy_threads` reaches `server.tomcat.threads.max`; the Actuator health is slow or times out; low CPU (threads waiting for I/O).
 
-**Como injetar:** Toxiproxy `latency` na resposta.
+**How to inject:** Toxiproxy `latency` on the response.
 ```yaml
 faults:
   - type: toxic
-    proxy: frete
+    proxy: shipping
     toxic: latency
     attributes: {latency: 3000, jitter: 500}
-load: {method: POST, path: /checkout, body: {pedidoId: p-1}, requests: 300, concurrency: 50, client_timeout_s: 10}
+load: {method: POST, path: /checkout, body: {orderId: p-1}, requests: 300, concurrency: 50, client_timeout_s: 10}
 ```
 
-**O que quebra sem proteção:** sem read timeout, cada requisição segura uma thread por 3 s; com 50 concorrentes e 200 threads o pool satura em segundos e o resto enfileira em `accept-count`. Rotas sem relação com o frete ficam lentas também.
+**What breaks without protection:** without a read timeout, each request holds a thread for 3 s; with 50 concurrent and 200 threads the pool saturates in seconds and the rest queues in `accept-count`. Routes unrelated to shipping become slow too.
 
-**Padrão correto:** read timeout pelo p99 saudável × 2–3 no cliente (`java-spring.md` §2) + bulkhead por dependência menor que o pool de threads (§3) + circuit breaker com `slow-call-duration-threshold` abaixo do timeout, para abrir por lentidão antes de abrir por erro. Fallback só se houver degradação aceitável (frete estimado, ver `patterns.md` Fallback).
+**Correct pattern:** read timeout from the healthy p99 × 2–3 on the client (`java-spring.md` §2) + a bulkhead per dependency smaller than the thread pool (§3) + circuit breaker with `slow-call-duration-threshold` below the timeout, to open on slowness before opening on errors. Fallback only if there is an acceptable degradation (estimated shipping, see `patterns.md` Fallback).
 ```yaml
-resilience4j.circuitbreaker.instances.frete:
+resilience4j.circuitbreaker.instances.shipping:
   sliding-window-size: 50
   minimum-number-of-calls: 20
   failure-rate-threshold: 50
-  slow-call-duration-threshold: 600ms   # < read timeout de 800 ms
+  slow-call-duration-threshold: 600ms   # < read timeout of 800 ms
   slow-call-rate-threshold: 50
   wait-duration-in-open-state: 10s
-resilience4j.bulkhead.instances.frete: {max-concurrent-calls: 20, max-wait-duration: 0}
+resilience4j.bulkhead.instances.shipping: {max-concurrent-calls: 20, max-wait-duration: 0}
 ```
 
-**Erro comum ao aplicar:** usar `@TimeLimiter` em método bloqueante achando que limita o tempo (só vale para `CompletableFuture`; o I/O continua); timeout só de connect; `slow-call-duration-threshold` maior que o read timeout (a chamada vira erro antes de contar como lenta, e o CB por lentidão nunca dispara).
+**Common mistake when applying it:** using `@TimeLimiter` on a blocking method believing it limits the time (it only applies to `CompletableFuture`; the I/O goes on); connect timeout only; `slow-call-duration-threshold` greater than the read timeout (the call becomes an error before counting as slow, and the slowness CB never triggers).
 
-**Como verificar:** `assertions.max_p99_ms` ≤ timeout × tentativas + folga; rota de controle (ex.: `GET /produtos`) com p99 igual ao baseline durante a falha; métrica `resilience4j_circuitbreaker_state{name="frete"}` vai para `open`.
+**How to verify:** `assertions.max_p99_ms` ≤ timeout × attempts + slack; control route (e.g. `GET /products`) with p99 equal to the baseline during the failure; metric `resilience4j_circuitbreaker_state{name="shipping"}` goes to `open`.
 
 ## Timeout / blackhole
 
-**Sintoma:** como latência, mas pior: requisições nunca terminam, conexões ficam `ESTABLISHED` sem tráfego; com cliente sem timeout, threads presas indefinidamente (thread dump cheio de `SocketInputStream.read`).
+**Symptom:** like latency, but worse: requests never finish, connections stay `ESTABLISHED` without traffic; with a client without a timeout, threads stuck indefinitely (thread dump full of `SocketInputStream.read`).
 
-**Como injetar:** toxic `timeout` com `timeout: 0` (aceita a conexão e nunca responde). Para conexão recusada, `proxy-down`.
+**How to inject:** `timeout` toxic with `timeout: 0` (accepts the connection and never responds). For connection refused, `proxy-down`.
 ```yaml
 faults:
   - type: toxic
-    proxy: frete
+    proxy: shipping
     toxic: timeout
     attributes: {timeout: 0}
 ```
 
-**O que quebra sem proteção:** `SimpleClientHttpRequestFactory` e `RestTemplate` padrão não têm read timeout: o serviço trava até reiniciar. Feign sem config usa 60 s de read.
+**What breaks without protection:** the default `SimpleClientHttpRequestFactory` and `RestTemplate` have no read timeout: the service hangs until restarted. Feign without configuration uses a 60 s read timeout.
 
-**Padrão correto:** connect timeout 0,5–2 s e read timeout explícitos em **todo** cliente (`java-spring.md` §2); CB abre por `ResourceAccessException` (timeout de socket) gravada como falha.
+**Correct pattern:** explicit connect timeout of 0.5–2 s and read timeout on **every** client (`java-spring.md` §2); the CB opens on `ResourceAccessException` (socket timeout) recorded as a failure.
 
-**Erro comum ao aplicar:** configurar o timeout num bean e o código usar outro (`new RestTemplate()` solto, `WebClient.create()`); timeout no `RestTemplateBuilder` mas o cliente é Feign; confiar no timeout do gateway/ingress (ele corta a resposta, mas a thread do serviço continua presa).
+**Common mistake when applying it:** configuring the timeout on one bean while the code uses another (a stray `new RestTemplate()`, `WebClient.create()`); timeout on the `RestTemplateBuilder` but the client is Feign; trusting the gateway/ingress timeout (it cuts the response, but the service's thread stays stuck).
 
-**Como verificar:** nenhuma requisição acima de `read timeout × maxAttempts + backoff`; `assertions.max_p99_ms` com esse orçamento; depois do `finally`, o p99 volta ao baseline em ≤ `wait-duration-in-open-state` + 1 janela.
+**How to verify:** no request above `read timeout × maxAttempts + backoff`; `assertions.max_p99_ms` with that budget; after `finally`, p99 returns to the baseline in ≤ `wait-duration-in-open-state` + 1 window.
 
-## 5xx intermitente
+## Intermittent 5xx
 
-**Sintoma:** taxa de erro proporcional à da dependência (ou maior, se a falha é amplificada); picos de `HttpServerErrorException` no log.
+**Symptom:** error rate proportional to the dependency's (or higher, if the failure is amplified); spikes of `HttpServerErrorException` in the log.
 
-**Como injetar:** WireMock com cenário alternando 503 e 200 (dois stubs), ou toxic `reset_peer` com `toxicity` < 1 para falha de conexão intermitente.
+**How to inject:** WireMock with a scenario alternating 503 and 200 (two stubs), or the `reset_peer` toxic with `toxicity` < 1 for intermittent connection failure.
 ```yaml
 faults:
   - type: wiremock
@@ -67,25 +67,25 @@ faults:
     mapping:
       scenarioName: flaky
       requiredScenarioState: Started
-      newScenarioState: falhou
-      request: {method: POST, urlPath: /cotacoes}
+      newScenarioState: failed
+      request: {method: POST, urlPath: /quotes}
       response: {status: 503}
   - type: wiremock
     url: http://localhost:8089
     mapping:
       scenarioName: flaky
-      requiredScenarioState: falhou
+      requiredScenarioState: failed
       newScenarioState: Started
-      request: {method: POST, urlPath: /cotacoes}
-      response: {status: 200, jsonBody: {valor: 19.9}}
+      request: {method: POST, urlPath: /quotes}
+      response: {status: 200, jsonBody: {amount: 19.9}}
 ```
 
-**O que quebra sem proteção:** sem retry, 50% de erro para o usuário numa falha que um segundo pedido resolveria.
+**What breaks without protection:** without retry, 50% of errors for the user in a failure that a second request would solve.
 
-**Padrão correto:** retry com backoff exponencial + jitter, 2–3 tentativas, só em `HttpServerErrorException`/`ResourceAccessException`, e **só** se a operação for idempotente (GET, PUT idempotente, POST com idempotency key, ver `business-rules.md`). Resilience4j 2.x: `enable-exponential-backoff: true` + `enable-randomized-wait: true` juntos dão backoff exponencial aleatório.
+**Correct pattern:** retry with exponential backoff + jitter, 2–3 attempts, only on `HttpServerErrorException`/`ResourceAccessException`, and **only** if the operation is idempotent (GET, idempotent PUT, POST with an idempotency key, see `business-rules.md`). Resilience4j 2.x: `enable-exponential-backoff: true` + `enable-randomized-wait: true` together give randomized exponential backoff.
 ```yaml
-resilience4j.retry.instances.frete:
-  max-attempts: 3                      # inclui a primeira chamada
+resilience4j.retry.instances.shipping:
+  max-attempts: 3                      # includes the first call
   wait-duration: 200ms
   enable-exponential-backoff: true
   exponential-backoff-multiplier: 2
@@ -94,80 +94,80 @@ resilience4j.retry.instances.frete:
   ignore-exceptions: [org.springframework.web.client.HttpClientErrorException, io.github.resilience4j.circuitbreaker.CallNotPermittedException]
 ```
 
-**Erro comum ao aplicar:** retry em POST de efeito sem idempotency key (cobrança duplicada); retry também no gateway e no cliente (multiplicação, ver `overload.md`); `retry-exceptions` vazio (tenta em NPE e em 400).
+**Common mistake when applying it:** retry on a POST with an effect and no idempotency key (duplicate charge); retry also on the gateway and on the client (multiplication, see `overload.md`); empty `retry-exceptions` (retries on NPE and on 400).
 
-**Como verificar:** `max_error_rate` ≈ 0 com 50% de falha alternada; contagem de requisições no WireMock (`POST /__admin/requests/count`) ≤ requisições × `max-attempts`; invariante de negócio se a operação tem efeito.
+**How to verify:** `max_error_rate` ≈ 0 with 50% alternating failure; request count in WireMock (`POST /__admin/requests/count`) ≤ requests × `max-attempts`; business invariant if the operation has an effect.
 
 ## 429 Too Many Requests
 
-**Sintoma:** erro em rajadas quando o volume passa da cota do fornecedor; piora se os retries batem imediatamente.
+**Symptom:** errors in bursts when the volume exceeds the provider's quota; gets worse if the retries hit immediately.
 
-**Como injetar:** stub WireMock com `Retry-After`.
+**How to inject:** WireMock stub with `Retry-After`.
 ```yaml
 faults:
   - type: wiremock
     url: http://localhost:8089
-    mapping: {request: {method: GET, urlPathPattern: /precos/.*}, response: {status: 429, headers: {Retry-After: "2"}}}
+    mapping: {request: {method: GET, urlPathPattern: /prices/.*}, response: {status: 429, headers: {Retry-After: "2"}}}
 ```
 
-**O que quebra sem proteção:** retry sem espera amplia o 429 e pode levar a bloqueio da conta; CB conta 429 como falha e abre para todos.
+**What breaks without protection:** a retry without waiting widens the 429 and may lead to the account being blocked; the CB counts 429 as a failure and opens for everyone.
 
-**Padrão correto:** rate limiter **no cliente** abaixo da cota (`@RateLimiter`, `limit-for-period`/`limit-refresh-period`); retry em 429 respeitando `Retry-After` (Resilience4j não lê o header sozinho: use um `RetryConfigCustomizer` com `intervalBiFunction` que extrai o valor da exceção); 429 fora do `record-exceptions` do CB, ou contado separadamente.
+**Correct pattern:** rate limiter **on the client** below the quota (`@RateLimiter`, `limit-for-period`/`limit-refresh-period`); retry on 429 respecting `Retry-After` (Resilience4j does not read the header by itself: use a `RetryConfigCustomizer` with an `intervalBiFunction` that extracts the value from the exception); 429 out of the CB's `record-exceptions`, or counted separately.
 
-**Erro comum ao aplicar:** rate limiter por instância calculado com a cota global (3 réplicas × cota = 3× a cota); `timeout-duration` do rate limiter longo, transformando cota em fila de threads.
+**Common mistake when applying it:** a per-instance rate limiter computed with the global quota (3 replicas × quota = 3× the quota); a long rate limiter `timeout-duration`, turning the quota into a thread queue.
 
-**Como verificar:** requisições recebidas pelo WireMock por segundo ≤ cota; nenhum retry antes de `Retry-After`; CB permanece `closed`.
+**How to verify:** requests received by WireMock per second ≤ quota; no retry before `Retry-After`; the CB stays `closed`.
 
-## Resposta malformada / truncada
+## Malformed / truncated response
 
-**Sintoma:** `HttpMessageNotReadableException`/`RestClientException` com `JsonEOFException` ou "Premature EOF"; 500 para o usuário com stack trace de Jackson.
+**Symptom:** `HttpMessageNotReadableException`/`RestClientException` with `JsonEOFException` or "Premature EOF"; 500 for the user with a Jackson stack trace.
 
-**Como injetar:** `limit_data` corta a resposta no meio; WireMock `fault: MALFORMED_RESPONSE_CHUNK` ou corpo inválido.
+**How to inject:** `limit_data` cuts the response in the middle; WireMock `fault: MALFORMED_RESPONSE_CHUNK` or an invalid body.
 ```yaml
 faults:
   - type: toxic
-    proxy: frete
+    proxy: shipping
     toxic: limit_data
     attributes: {bytes: 120}
 ```
 
-**O que quebra sem proteção:** a exceção vaza como 500; retry em erro de parse repete algo que vai falhar de novo; um fallback genérico em `Exception` esconde que o fornecedor está mandando lixo.
+**What breaks without protection:** the exception leaks as a 500; a retry on a parse error repeats something that will fail again; a generic fallback on `Exception` hides that the provider is sending garbage.
 
-**Padrão correto:** resposta truncada por rede (I/O) é transitória → retry; corpo bem entregue mas inválido é permanente → sem retry, conta como falha do CB, vira erro tratado (502 para o cliente) com log do corpo (sanitizado). Valide o DTO na fronteira (`@Valid`/checagem explícita de campos obrigatórios).
+**Correct pattern:** a response truncated by the network (I/O) is transient → retry; a body delivered whole but invalid is permanent → no retry, counts as a CB failure, becomes a handled error (502 to the client) with a log of the body (sanitized). Validate the DTO at the boundary (`@Valid`/explicit check of required fields).
 
-**Erro comum ao aplicar:** `retry-exceptions: [RestClientException]` (é superclasse de quase tudo, inclusive parse); fallback em `Throwable`.
+**Common mistake when applying it:** `retry-exceptions: [RestClientException]` (it is a superclass of almost everything, parse included); fallback on `Throwable`.
 
-**Como verificar:** status 502/degradado em vez de 500; `assertions.expect_status` com os códigos aceitos; nenhuma tentativa extra no WireMock para corpo inválido.
+**How to verify:** status 502/degraded instead of 500; `assertions.expect_status` with the accepted codes; no extra attempt in WireMock for an invalid body.
 
-## Contrato mudou
+## Contract changed
 
-**Sintoma:** depois de deploy do fornecedor: campo `null` onde nunca foi, `InvalidFormatException` em enum, valores zerados silenciosamente (campo renomeado).
+**Symptom:** after a provider deploy: a `null` field where it never was, `InvalidFormatException` on an enum, values silently zeroed (renamed field).
 
-**Como injetar:** stub WireMock com campo renomeado, campo extra e enum novo (`mapping_file` com a versão nova da resposta).
+**How to inject:** WireMock stub with a renamed field, an extra field and a new enum (`mapping_file` with the new version of the response).
 ```yaml
 faults:
   - type: wiremock
     url: http://localhost:8089
     mapping:
-      request: {method: POST, urlPath: /cotacoes}
-      response: {status: 200, jsonBody: {valorTotal: 19.9, modalidade: DRONE, prazoDias: 2, novoCampo: x}}
+      request: {method: POST, urlPath: /quotes}
+      response: {status: 200, jsonBody: {totalAmount: 19.9, serviceLevel: DRONE, deliveryDays: 2, newField: x}}
 ```
 
-**O que quebra sem proteção:** enum desconhecido quebra a desserialização (500); campo renomeado vira `null`/0 e o pedido sai com frete grátis — o pior caso, porque não dá erro.
+**What breaks without protection:** an unknown enum breaks deserialization (500); a renamed field becomes `null`/0 and the order goes out with free shipping — the worst case, because it raises no error.
 
-**Padrão correto:** tolerant reader: campo desconhecido ignorado (padrão do Boot), `spring.jackson.deserialization.read-unknown-enum-values-using-default-value: true` + `@JsonEnumDefaultValue DESCONHECIDO`; campos obrigatórios validados explicitamente (falhar alto quando falta, não seguir com zero); contract test (Spring Cloud Contract, Pact) no CI dos dois lados.
+**Correct pattern:** tolerant reader: unknown field ignored (Boot default), `spring.jackson.deserialization.read-unknown-enum-values-using-default-value: true` + `@JsonEnumDefaultValue UNKNOWN`; required fields validated explicitly (fail loudly when missing, do not carry on with zero); contract test (Spring Cloud Contract, Pact) in CI on both sides.
 
-**Erro comum ao aplicar:** `FAIL_ON_UNKNOWN_PROPERTIES=true` "por segurança"; tolerar ausência de campo obrigatório com default 0; contract test só do lado do consumidor, sem o provedor verificar.
+**Common mistake when applying it:** `FAIL_ON_UNKNOWN_PROPERTIES=true` "for safety"; tolerating the absence of a required field with a default of 0; a contract test only on the consumer side, without the provider verifying it.
 
-**Como verificar:** invariante de negócio sobre o valor (`select count(*) from pedido where frete is null or frete = 0` = 0); campo obrigatório ausente gera erro explícito, não pedido gravado.
+**How to verify:** business invariant on the amount (`select count(*) from orders where shipping is null or shipping = 0` = 0); a missing required field produces an explicit error, not a saved order.
 
-## Resumo
+## Summary
 
-| Falha | Injetor | Padrão | Erro comum |
+| Failure | Injector | Pattern | Common mistake |
 |---|---|---|---|
-| Latência | toxic `latency` | timeout + bulkhead + CB por chamada lenta | `@TimeLimiter` em código bloqueante |
-| Blackhole | toxic `timeout` 0 | connect + read timeout em todo cliente | cliente sem o bean configurado |
-| 5xx intermitente | WireMock cenário / `reset_peer` parcial | retry + backoff + jitter (idempotente) | retry em POST sem idempotency key |
-| 429 | WireMock 429 + `Retry-After` | rate limiter no cliente + retry respeitando `Retry-After` | cota global aplicada por instância |
-| Malformada/truncada | toxic `limit_data`, WireMock fault | retry só no I/O; parse = 502 tratado | retry em `RestClientException` |
-| Contrato mudou | WireMock resposta nova | tolerant reader + validação + contract test | default silencioso em campo obrigatório |
+| Latency | toxic `latency` | timeout + bulkhead + CB on slow calls | `@TimeLimiter` in blocking code |
+| Blackhole | toxic `timeout` 0 | connect + read timeout on every client | client without the configured bean |
+| Intermittent 5xx | WireMock scenario / partial `reset_peer` | retry + backoff + jitter (idempotent) | retry on POST without an idempotency key |
+| 429 | WireMock 429 + `Retry-After` | rate limiter on the client + retry respecting `Retry-After` | global quota applied per instance |
+| Malformed/truncated | toxic `limit_data`, WireMock fault | retry only on I/O; parse = handled 502 | retry on `RestClientException` |
+| Contract changed | WireMock with the new response | tolerant reader + validation + contract test | silent default on a required field |

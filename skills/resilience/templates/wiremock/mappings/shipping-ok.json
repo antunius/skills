@@ -1,0 +1,30 @@
+{
+  "id": "7f3c2a10-0001-4c3e-9a51-000000000001",
+  "name": "shipping-ok",
+  "priority": 10,
+  "request": {
+    "method": "POST",
+    "urlPath": "/quotes"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "amount": 25.90,
+      "deliveryDays": 3,
+      "serviceLevel": "STANDARD",
+      "carrier": "Example Carrier"
+    },
+    "delayDistribution": {
+      "type": "lognormal",
+      "median": 80,
+      "sigma": 0.3
+    }
+  },
+  "metadata": {
+    "description": "Healthy response from the shipping API (default). Priority 10: any failure stub with a lower priority number (1) wins while it exists.",
+    "adjust": "Replace urlPath, method and body with the dependency's real contract."
+  }
+}

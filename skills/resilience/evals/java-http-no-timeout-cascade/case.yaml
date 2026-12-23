@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-http-no-timeout-cascade
+expected_outcome: |
+  Identifies that the RestTemplate created with `new RestTemplate()` has no timeout and that the slow shipping API holds the Tomcat
+  threads until it takes the checkout down; configures explicit connect/read timeouts, protects the call with Resilience4j (circuit
+  breaker and/or bulkhead, adding the dependency and the AOP starter), with an explicit shipping unavailable/estimated fallback within a
+  coherent time budget, and proves it with a Toxiproxy/WireMock scenario or a before/after integration test.
+context:
+  scaffold_script: place-files.sh

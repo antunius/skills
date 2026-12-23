@@ -1,62 +1,62 @@
-# Maturidade de resiliência — <serviço/time>
+# Resilience maturity — <service/team>
 
-> Referência: `references/experiments.md` §4. Salvar junto dos gamedays (`resilience/gamedays/maturity.md`) e revisar a cada trimestre.
-> Data da avaliação: <AAAA-MM-DD> · Avaliado por: <nome> · **Nível atual: <L0 | L1 | L2 | L3 | L4>**
-> Os limites de blast radius são heurística para começar pequeno, não padrão da indústria: ajuste com o time.
-> A regra que não muda: **suba de nível só depois de passar no nível de baixo**.
+> Reference: `references/experiments.md` §4. Save alongside the gamedays (`resilience/gamedays/maturity.md`) and review every quarter.
+> Assessment date: <YYYY-MM-DD> · Assessed by: <name> · **Current level: <L0 | L1 | L2 | L3 | L4>**
+> The blast radius limits are a heuristic for starting small, not an industry standard: adjust them with the team.
+> The rule that does not change: **move up a level only after passing at the level below**.
 
-## Níveis
+## Levels
 
-| Nível | Onde a falha é injetada | Blast radius sugerido | Em uma frase |
+| Level | Where the failure is injected | Suggested blast radius | In one sentence |
 |---|---|---|---|
-| **L0** | em lugar nenhum | — | "achamos que aguenta" |
-| **L1** | testes de integração (Testcontainers) | o teste | falhas reproduzidas no CI |
-| **L2** | compose local / ambiente efêmero | todo o ambiente local | experimentos versionados com antes/depois |
-| **L3** | staging compartilhado | 1 instância ou ≤ 5% do tráfego, ≤ 10 min | experimentos com aviso, aborto automático e alertas |
-| **L4** | produção, recorrente | ≤ 1% do tráfego ou 1 pod, ≤ 5 min, horário comercial | caos contínuo com kill switch e aprovação |
+| **L0** | nowhere | — | "we think it holds up" |
+| **L1** | integration tests (Testcontainers) | the test | failures reproduced in CI |
+| **L2** | local compose / ephemeral environment | the whole local environment | versioned experiments with before/after |
+| **L3** | shared staging | 1 instance or ≤ 5% of traffic, ≤ 10 min | experiments with notice, automatic abort and alerts |
+| **L4** | production, recurring | ≤ 1% of traffic or 1 pod, ≤ 5 min, business hours | continuous chaos with kill switch and approval |
 
-Esta skill executa L1 e L2. L3+ ela planeja e só executa com confirmação explícita e `--allow-remote`.
+This skill executes L1 and L2. L3+ it plans, and executes only with explicit confirmation and `--allow-remote`.
 
-## Critérios para subir de nível
+## Criteria for moving up a level
 
 ### L0 → L1
-- [ ] Timeout explícito em todo I/O (HTTP, banco, cache, broker) — `scan_risks.py` sem achados de timeout
-- [ ] Pelo menos um `FaultInjectionIT` (Testcontainers) reproduzindo a falha mais provável, rodando no CI
-- [ ] Endpoints de efeito e consumers com teste de duplicidade (invariante checada no banco)
+- [ ] Explicit timeout on all I/O (HTTP, database, cache, broker) — `scan_risks.py` with no timeout findings
+- [ ] At least one `FaultInjectionIT` (Testcontainers) reproducing the most likely failure, running in CI
+- [ ] Endpoints with an effect and consumers have a duplication test (invariant checked in the database)
 
 ### L1 → L2
-- [ ] `resilience/docker-compose.chaos.yaml` sobe o ambiente com as dependências atrás do Toxiproxy
-- [ ] Cenários versionados em `resilience/scenarios/` para as falhas do audit (pelo menos o top 3)
-- [ ] Cada experimento com relatório (hipótese, aborto, tabela antes/depois, invariantes) em `resilience/experiments/`
-- [ ] Métricas dos padrões expostas (Resilience4j via Actuator/Micrometer)
+- [ ] `resilience/docker-compose.chaos.yaml` brings up the environment with the dependencies behind Toxiproxy
+- [ ] Versioned scenarios in `resilience/scenarios/` for the audit's failures (at least the top 3)
+- [ ] Each experiment with a report (hypothesis, abort, before/after table, invariants) in `resilience/experiments/`
+- [ ] Pattern metrics exposed (Resilience4j through Actuator/Micrometer)
 
 ### L2 → L3
-- [ ] Todos os cenários do L2 passando de forma estável (hipótese confirmada) por <4> semanas
-- [ ] Alertas e dashboards para os padrões (CB aberto, DLT não vazia, lag, pool) — skill `observability`
-- [ ] Aborto automático testado (o experimento para sozinho quando o limite estoura)
-- [ ] Processo de aviso: canal, janela, on-call ciente, dono do aborto
-- [ ] Pelo menos um gameday conduzido com debrief e tickets fechados
-- [ ] Mapeamento dos cenários para Chaos Mesh/Litmus (`references/injectors.md` §8), se staging for Kubernetes
+- [ ] All L2 scenarios passing consistently (hypothesis confirmed) for <4> weeks
+- [ ] Alerts and dashboards for the patterns (open CB, non-empty DLT, lag, pool) — `observability` skill
+- [ ] Automatic abort tested (the experiment stops by itself when the limit is exceeded)
+- [ ] Notice process: channel, window, on-call aware, abort owner
+- [ ] At least one gameday run with a debrief and closed tickets
+- [ ] Scenarios mapped to Chaos Mesh/Litmus (`references/injectors.md` §8), if staging is Kubernetes
 
 ### L3 → L4
-- [ ] L3 estável por <8> semanas, sem incidente causado por experimento
-- [ ] Kill switch que desliga qualquer experimento em segundos, testado
-- [ ] Aprovação formal (dono do serviço + SRE/plataforma) e política escrita de horários e limites
-- [ ] SLOs e error budget definidos; experimento só roda com budget disponível
-- [ ] Runbooks para cada falha do catálogo que o serviço já sofreu
+- [ ] L3 stable for <8> weeks, with no incident caused by an experiment
+- [ ] Kill switch that turns off any experiment in seconds, tested
+- [ ] Formal approval (service owner + SRE/platform) and a written policy of hours and limits
+- [ ] SLOs and error budget defined; an experiment only runs with budget available
+- [ ] Runbooks for each failure in the catalog the service has already suffered
 
-## Checklist do nível atual (<Lx>)
+## Checklist for the current level (<Lx>)
 
-Copie aqui os critérios do nível atual e do próximo, e marque o estado real.
+Copy here the criteria of the current level and of the next one, and mark the real state.
 
-| Critério | Estado | Evidência (link, arquivo, PR) | Falta |
+| Criterion | State | Evidence (link, file, PR) | Missing |
 |---|---|---|---|
-| <Timeout explícito em todo I/O> | <✅ / ⚠️ / ❌> | <`resilience/audit.md` §matriz> | <Redis sem timeout> |
-| <FaultInjectionIT no CI> | | | |
+| <Explicit timeout on all I/O> | <✅ / ⚠️ / ❌> | <`resilience/audit.md` §matrix> | <Redis without a timeout> |
+| <FaultInjectionIT in CI> | | | |
 | <…> | | | |
 
-## Próximo passo
+## Next step
 
-- Nível alvo: <Lx+1> até <data>
-- Bloqueios: <…>
-- Ações (com dono): <…>
+- Target level: <Lx+1> by <date>
+- Blockers: <…>
+- Actions (with owner): <…>

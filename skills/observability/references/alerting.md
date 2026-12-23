@@ -1,86 +1,86 @@
-# Alertas e runbooks
+# Alerts and runbooks
 
-Leia nos modos `alerts`, `slo` e `audit`. Objetivo: alertas que acordam alguém só quando o usuário está sendo afetado e há uma ação a tomar — cada alerta com dono e runbook.
+Read in the `alerts`, `slo` and `audit` modes. Goal: alerts that wake someone up only when users are being affected and there is an action to take — every alert with an owner and a runbook.
 
-## Sumário
-1. Princípios
-2. Severidades
-3. Burn rate com duas janelas
-4. Alertas por causa que continuam válidos
-5. Alertas de ausência
-6. Anatomia da regra
+## Contents
+1. Principles
+2. Severities
+3. Burn rate with two windows
+4. Cause-based alerts that are still valid
+5. Absence alerts
+6. Anatomy of a rule
 7. Runbook
-8. Redução de ruído
-9. Roteamento e dono
-10. Higiene
+8. Noise reduction
+9. Routing and ownership
+10. Hygiene
 11. Deploy
-12. Health checks e synthetic
-13. Testar
-14. Como aplicar
-15. Idioma
-16. Incidentes
+12. Health checks and synthetic
+13. Testing
+14. How to apply
+15. Language
+16. Incidents
 17. Anti-patterns
 
-## 1. Princípios
+## 1. Principles
 
-- **Sintoma, não causa.** Alerte no que o usuário sente (erro, lentidão, dado velho). CPU a 90% pode ser saudável; checkout falhando nunca é.
-- Todo **page** (alerta que acorda alguém) precisa ser:
-  - **acionável** — existe algo a fazer agora;
-  - **urgente** — não pode esperar o dia útil;
-  - **real** — afeta usuários ou vai afetar em breve.
-- Nada de alerta "só para saber" indo para o plantão. Informação vai para dashboard; o resto vira ticket.
+- **Symptom, not cause.** Alert on what users feel (errors, slowness, stale data). CPU at 90% can be healthy; a failing checkout never is.
+- Every **page** (an alert that wakes someone up) must be:
+  - **actionable** — there is something to do now;
+  - **urgent** — it cannot wait for the next business day;
+  - **real** — it affects users or will soon.
+- No "just so you know" alerts going to on-call. Information goes to a dashboard; the rest becomes a ticket.
 
-## 2. Severidades
+## 2. Severities
 
-| Nível | Significado | Exemplos |
+| Level | Meaning | Examples |
 |---|---|---|
-| **page** | acorda alguém agora | burn rate rápido, serviço fora do ar, disco enchendo em horas |
-| **ticket** | resolver no próximo dia útil | budget sendo consumido devagar, certificado vencendo em 14 dias, DLQ com mensagens |
-| **info** | só no dashboard, sem notificar | tendências, capacidade |
+| **page** | wakes someone up now | fast burn rate, service down, disk filling up within hours |
+| **ticket** | resolve on the next business day | budget being consumed slowly, certificate expiring in 14 days, DLQ with messages |
+| **info** | dashboard only, no notification | trends, capacity |
 
-## 3. Burn rate com duas janelas
+## 3. Burn rate with two windows
 
-A forma recomendada de alertar sobre SLO. Cada alerta exige que **as duas janelas** estejam acima do limite:
+The recommended way to alert on an SLO. Each alert requires **both windows** to be above the threshold:
 
-| Burn rate | Janela longa | Janela curta | Budget consumido (janela de 30 dias) | Ação |
+| Burn rate | Long window | Short window | Budget consumed (30-day window) | Action |
 |---|---|---|---|---|
-| 14,4× | 1h | 5m | 2% | page |
+| 14.4× | 1h | 5m | 2% | page |
 | 6× | 6h | 30m | 5% | page |
 | 1× | 3d | 6h | 10% | ticket |
 
-- **Por que duas janelas:** a longa garante que o problema é significativo (um pico de 1 minuto não acorda ninguém); a curta faz o alerta **desligar logo** depois que o problema é resolvido, em vez de ficar disparado por uma hora.
-- **Fórmula:** dispara quando `taxa_de_erro(janela_longa) > B × (1 − SLO)` **e** `taxa_de_erro(janela_curta) > B × (1 − SLO)`, onde B é o burn rate da linha. Com SLO 99,9% e B = 14,4: taxa de erro > 1,44% nas duas janelas.
-- Budget consumido = `B × janela_longa ÷ período do SLO` (14,4 × 1h ÷ 720h = 2%). Com janela de 28 dias os números mudam pouco.
-- Gere as regras **a partir do `slo.yaml`** (Sloth/Pyrra ou função de SLO do fornecedor — `slo.md`). SLO provisório → todas como ticket.
-- O mesmo vale para SLIs de latência: "taxa de erro" vira "proporção de requisições acima do limite".
+- **Why two windows:** the long one ensures the problem is significant (a 1-minute spike wakes nobody up); the short one makes the alert **turn off soon** after the problem is fixed, instead of staying on for an hour.
+- **Formula:** fires when `error_rate(long_window) > B × (1 − SLO)` **and** `error_rate(short_window) > B × (1 − SLO)`, where B is the burn rate of the row. With a 99.9% SLO and B = 14.4: error rate > 1.44% in both windows.
+- Budget consumed = `B × long_window ÷ SLO period` (14.4 × 1h ÷ 720h = 2%). With a 28-day window the numbers change little.
+- Generate the rules **from `slo.yaml`** (Sloth/Pyrra or the vendor's SLO feature — `slo.md`). Provisional SLO → all of them as tickets.
+- The same applies to latency SLIs: "error rate" becomes "proportion of requests above the threshold".
 
-## 4. Alertas por causa que continuam válidos
+## 4. Cause-based alerts that are still valid
 
-Só quando a falha é **iminente e previsível** e ainda não aparece no sintoma:
+Only when the failure is **imminent and predictable** and does not show in the symptom yet:
 
-| Alerta | Condição | Severidade típica |
+| Alert | Condition | Typical severity |
 |---|---|---|
-| Disco/volume enchendo | **previsão** de encher em N horas (regressão linear), não limite fixo de 80% | page se < 4h; ticket se < 3 dias |
-| Certificado TLS vencendo | expira em < 14 dias / < 3 dias | ticket / page |
-| Cota ou limite de API perto do fim | > 80% da cota | ticket |
-| Atraso de consumo crescendo | idade da mensagem mais antiga acima do limite e subindo | page se jornada crítica |
-| DLQ com mensagens | taxa de entrada > 0 | ticket (page se volume alto) |
-| Backup falhou | último backup bem-sucedido > 26h | ticket |
-| Pool de conexões saturado | espera por conexão > 0 sustentada | ticket (vira sintoma rápido) |
+| Disk/volume filling up | **forecast** to fill within N hours (linear regression), not a fixed 80% threshold | page if < 4h; ticket if < 3 days |
+| TLS certificate expiring | expires in < 14 days / < 3 days | ticket / page |
+| Quota or API limit close to exhausted | > 80% of the quota | ticket |
+| Consumer lag growing | age of the oldest message above the threshold and rising | page if critical journey |
+| DLQ with messages | inflow rate > 0 | ticket (page if high volume) |
+| Backup failed | last successful backup > 26h | ticket |
+| Connection pool saturated | sustained wait for a connection > 0 | ticket (quickly becomes a symptom) |
 
-## 5. Alertas de ausência
+## 5. Absence alerts
 
-O silêncio é o modo de falha mais difícil de perceber.
+Silence is the hardest failure mode to notice.
 
-- **Telemetria parou de chegar** (`ALR-09`) de um serviço que deveria estar emitindo (`absent()` ou equivalente) → ticket/page conforme criticidade.
-- **Job agendado que não rodou:** `agora − último sucesso > intervalo × N` (`async-and-batch.md`).
-- **Watchdog:** um alerta **sempre disparado** de propósito, roteado para um serviço de "dead man's switch"; se ele **parar** de chegar, o pipeline de alertas está quebrado.
+- **Telemetry stopped arriving** (`ALR-09`) from a service that should be emitting (`absent()` or equivalent) → ticket/page depending on criticality.
+- **Scheduled job that did not run:** `now − last success > interval × N` (`async-and-batch.md`).
+- **Watchdog:** an alert that is **always firing** on purpose, routed to a dead man's switch service; if it **stops** arriving, the alerting pipeline is broken.
 
-## 6. Anatomia da regra
+## 6. Anatomy of a rule
 
 ```yaml
 - alert: CheckoutErrorBudgetBurnFast
-  expr: <burn rate 1h E burn rate 5m acima de 14.4 × (1 − SLO) E volume mínimo>
+  expr: <burn rate 1h AND burn rate 5m above 14.4 × (1 − SLO) AND minimum volume>
   for: 2m
   labels:
     severity: page
@@ -88,91 +88,91 @@ O silêncio é o modo de falha mais difícil de perceber.
     service: checkout
     env: production
   annotations:
-    summary: "Checkout consumindo o error budget 14x mais rápido que o normal"
-    description: "Taxa de erro de {{ $value | humanizePercentage }} na última hora (SLO 99,5%)."
+    summary: "Checkout consuming the error budget 14x faster than normal"
+    description: "Error rate of {{ $value | humanizePercentage }} over the last hour (SLO 99.5%)."
     runbook_url: "https://…/observability/runbooks/checkout-availability.md"
     dashboard_url: "https://…/d/checkout-overview"
 ```
 
-- `for`: tempo mínimo com a condição verdadeira antes de disparar — evita flapping. Curto (1–5 min) para page de burn rate; mais longo para ticket.
-- `description` com os **valores atuais**, não só "está alto".
-- Template completo: `templates/alert-rules.yaml`.
+- `for`: minimum time with the condition true before firing — avoids flapping. Short (1–5 min) for a burn rate page; longer for a ticket.
+- `description` with the **current values**, not just "it is high".
+- Full template: `templates/alert-rules.yaml`.
 
 ## 7. Runbook
 
-Um por alerta, em `observability/runbooks/`, linkado na regra. Template: `templates/runbook.md`.
+One per alert, in `observability/runbooks/`, linked from the rule. Template: `templates/runbook.md`.
 
-1. **O que significa** — em uma frase, para quem nunca viu o alerta.
-2. **Impacto no usuário** — quem é afetado e como.
-3. **Primeiras checagens** — links para o dashboard, a query, o trace de exemplo; o que olhar em cada um.
-4. **Hipóteses comuns → ação** — "se o erro é `503` da dependência X → …".
-5. **Mitigação** — rollback, desligar feature flag, escalar, failover.
-6. **Escalonamento** — para quem, quando.
-7. **Histórico** — data, causa, ação de cada ocorrência.
-8. **Última revisão** — data.
+1. **What it means** — in one sentence, for someone who has never seen the alert.
+2. **User impact** — who is affected and how.
+3. **First checks** — links to the dashboard, the query, the example trace; what to look at in each one.
+4. **Common hypotheses → action** — "if the error is `503` from dependency X → …".
+5. **Mitigation** — rollback, turn off a feature flag, scale, failover.
+6. **Escalation** — to whom, when.
+7. **History** — date, cause and action of each occurrence.
+8. **Last review** — date.
 
-## 8. Redução de ruído
+## 8. Noise reduction
 
-- **Agrupamento:** alertas do mesmo serviço/incidente numa notificação só.
-- **Inibição:** dependência fora suprime os alertas dos serviços que dependem dela (banco caiu → não mande 15 alertas de serviços).
-- **Deduplicação** entre réplicas/regiões.
-- **Silêncio programado** durante manutenção.
-- **`for` e histerese** contra flapping (liga-desliga).
-- **Taxa, não contagem.**
-- **Volume mínimo de tráfego — obrigatório** nos alertas de taxa de erro e burn rate: acrescente à condição "e o número de eventos na janela > N" (configurável por serviço). Uma falha em uma requisição às 3h não é "100% de erro".
+- **Grouping:** alerts from the same service/incident in a single notification.
+- **Inhibition:** a dependency being down suppresses the alerts of the services that depend on it (the database went down → do not send 15 service alerts).
+- **Deduplication** across replicas/regions.
+- **Scheduled silence** during maintenance.
+- **`for` and hysteresis** against flapping (on-off).
+- **Rate, not count.**
+- **Minimum traffic volume — mandatory** in error rate and burn rate alerts: add "and the number of events in the window > N" to the condition (configurable per service). One failed request at 3 a.m. is not "100% errors".
 
-## 9. Roteamento e dono
+## 9. Routing and ownership
 
-- O label `team` decide o destino (escala de plantão, canal).
-- Todo alerta tem um time dono; **nunca** mande para um canal genérico sem dono.
-- Escalonamento definido (primário → secundário → gestor).
-- **Chat (Teams, Slack, Google Chat)** serve para ticket e info, ou como cópia de um page — **não** como único destino de page, porque não acorda ninguém. Microsoft Teams: use webhooks de **Workflows** (os Office 365 Connectors foram aposentados); passo a passo no Grafana em `backends/prometheus-grafana.md`, passo 4b. Outros backends têm integração própria com Teams (ver `backends/`).
-- A skill **gera regras e labels de roteamento**; só configura rotas e escalas (Alertmanager, PagerDuty, Opsgenie, ferramenta do fornecedor) se o projeto **já tiver** essa ferramenta configurada.
+- The `team` label decides the destination (on-call schedule, channel).
+- Every alert has an owning team; **never** send to a generic channel with no owner.
+- Escalation defined (primary → secondary → manager).
+- **Chat (Teams, Slack, Google Chat)** is for tickets and info, or for a copy of a page — **not** the only destination of a page, because it does not wake anyone up. Microsoft Teams: use **Workflows** webhooks (the Office 365 Connectors were retired); step by step for Grafana in `backends/prometheus-grafana.md`, step 4b. Other backends have their own Teams integration (see `backends/`).
+- The skill **generates rules and routing labels**; it only configures routes and schedules (Alertmanager, PagerDuty, Opsgenie, vendor tool) if the project **already has** that tool configured.
 
-## 10. Higiene
+## 10. Hygiene
 
-Acompanhe:
-- alertas por semana de plantão (mais de ~2 pages por turno é sinal de excesso);
-- % de alertas que geraram ação (os que nunca geram ação: apague ou rebaixe);
-- tempo até alguém reconhecer o alerta.
+Track:
+- alerts per on-call week (more than ~2 pages per shift is a sign of excess);
+- % of alerts that led to an action (those that never do: delete or downgrade);
+- time until someone acknowledges the alert.
 
-Revise a cada trimestre e depois de cada incidente: **os alertas detectaram antes do usuário?** Se não, ajuste; se dispararam 20 alertas, agrupe.
+Review every quarter and after every incident: **did the alerts detect it before users did?** If not, adjust; if 20 alerts fired, group them.
 
 ## 11. Deploy
 
-- Alerta (ticket ou page conforme volume) quando aparece um **`error.type` novo** depois de um deploy.
-- Em canary, compare a versão nova com a estável (taxa de erro e latência por `service.version`) e interrompa automaticamente se piorar.
-- Marque deploys nos dashboards (`dashboards.md`).
+- Alert (ticket or page depending on volume) when a **new `error.type`** appears after a deploy.
+- In a canary, compare the new version with the stable one (error rate and latency by `service.version`) and stop automatically if it gets worse.
+- Annotate deploys on dashboards (`dashboards.md`).
 
-## 12. Health checks e synthetic
+## 12. Health checks and synthetic
 
-- **Liveness:** o processo está vivo e não travado. **Nunca checa dependências** — senão o orquestrador reinicia todos os pods quando o banco cai, piorando tudo.
-- **Readiness:** pode receber tráfego agora (aqueceu, conectou). Pode checar dependências essenciais.
-- **Checagem de dependências:** endpoint separado para diagnóstico, não para o orquestrador.
-- Health checks **não são alerta de page** por si só; o sintoma (SLO) é.
-- **Synthetic monitoring:** requisições roteirizadas de fora (várias regiões) para jornadas críticas — detecta indisponibilidade mesmo sem tráfego real e cobre serviços de pouco tráfego (`frontend-mobile.md`). Exclua do SLI de usuários reais.
+- **Liveness:** the process is alive and not stuck. **Never checks dependencies** — otherwise the orchestrator restarts every pod when the database goes down, making everything worse.
+- **Readiness:** can receive traffic now (warmed up, connected). May check essential dependencies.
+- **Dependency check:** a separate endpoint for diagnosis, not for the orchestrator.
+- Health checks **are not a page alert** by themselves; the symptom (SLO) is.
+- **Synthetic monitoring:** scripted requests from outside (several regions) for critical journeys — detects unavailability even without real traffic and covers low-traffic services (`frontend-mobile.md`). Exclude it from the real-user SLI.
 
-## 13. Testar
+## 13. Testing
 
-- **Testes unitários das regras:** `promtool test rules` (ou equivalente do fornecedor) com casos "dispara" e "não dispara", incluindo pouco tráfego. Template: `templates/alert-rules.test.yaml`.
-- **Simulação em staging:** injete o erro e confira que o alerta dispara e desliga.
-- **Confirme que a notificação chega** no destino certo.
+- **Rule unit tests:** `promtool test rules` (or the vendor equivalent) with "fires" and "does not fire" cases, including low traffic. Template: `templates/alert-rules.test.yaml`.
+- **Staging simulation:** inject the error and confirm the alert fires and turns off.
+- **Confirm that the notification arrives** at the right destination.
 
-## 14. Como aplicar
+## 14. How to apply
 
-1. **Como código (padrão):** os arquivos em `observability/alerts/` aplicados pelo pipeline do projeto — provisioning de alerting do Grafana, Terraform (`grafana_rule_group`, `datadog_monitor`, …) ou arquivos de regras do Prometheus/Mimir/Loki.
-2. **API direta, com confirmação:** `scripts/grafana_apply.py` (ou MCP do Grafana, se configurado). **Dry-run sempre primeiro**, mostre o diff, peça confirmação explícita, token só por variável de ambiente, UID estável. Os demais fornecedores usam Terraform na v1.
+1. **As code (default):** the files in `observability/alerts/` applied by the project's pipeline — Grafana alerting provisioning, Terraform (`grafana_rule_group`, `datadog_monitor`, …) or Prometheus/Mimir/Loki rule files.
+2. **Direct API, with confirmation:** `scripts/grafana_apply.py` (or the Grafana MCP, if configured). **Always dry-run first**, show the diff, ask for explicit confirmation, token only through an environment variable, stable UID. Other vendors use Terraform in v1.
 
-Detalhes por backend, incluindo as três formas de alerta no Grafana: `backends/<fornecedor>.md`. **Grafana:** o passo a passo completo (regra, contact point, notification policy, provisioning por arquivo, Terraform, API e verificação) está em `backends/prometheus-grafana.md`, seção 5.1.
+Details per backend, including the three forms of alerting in Grafana: `backends/<vendor>.md`. **Grafana:** the complete step by step (rule, contact point, notification policy, file provisioning, Terraform, API and verification) is in `backends/prometheus-grafana.md`, section 5.1.
 
-## 15. Idioma
+## 15. Language
 
-Alertas e runbooks seguem o idioma do projeto; na dúvida, inglês (idioma das ferramentas de plantão).
+Alerts and runbooks follow the project's language; when in doubt, English (the language of on-call tools).
 
-## 16. Incidentes
+## 16. Incidents
 
-Processo de incidente e postmortem estão fora do escopo; o essencial para esta skill: depois de cada incidente, registre no histórico do runbook e revise se os alertas e o SLI capturaram o problema.
+Incident process and postmortems are out of scope; what matters for this skill: after each incident, record it in the runbook history and review whether the alerts and the SLI captured the problem.
 
 ## 17. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `ALR-01` (page por causa, ex.: CPU > 80%), `ALR-02` (sem runbook ou sem dono), `ALR-03` (flapping), `ALR-04` (sem volume mínimo de tráfego), `ALR-05` (um incidente gerando dezenas de alertas), `ALR-06` (job que não rodou sem alerta de ausência), `ALR-07` (webhook legado do Teams), `ALR-08` (page só para chat), `ALR-09` (serviço sem alerta de ausência), `ASY-03` (DLQ sem alerta).
+Details in `anti-patterns.md`: `ALR-01` (page on a cause, e.g. CPU > 80%), `ALR-02` (no runbook or no owner), `ALR-03` (flapping), `ALR-04` (no minimum traffic volume), `ALR-05` (one incident generating dozens of alerts), `ALR-06` (job that did not run without an absence alert), `ALR-07` (legacy Teams webhook), `ALR-08` (page to chat only), `ALR-09` (service without an absence alert), `ASY-03` (DLQ without an alert).

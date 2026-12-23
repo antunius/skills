@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-liveness-checks-db-shutdown
+expected_outcome: |
+  Identifies that the liveness group includes `db` (a database blip makes the kubelet restart every pod) and that there is no graceful
+  shutdown nor preStop (SIGTERM cuts in-flight requests and the pod leaves the Service late); leaves liveness without dependencies and
+  readiness with db, configures server.shutdown=graceful + spring.lifecycle.timeout-per-shutdown-phase, adds coherent preStop and
+  terminationGracePeriodSeconds to the deployment and proposes a scenario of SIGTERM under load and of the database down.
+context:
+  scaffold_script: place-files.sh

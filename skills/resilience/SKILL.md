@@ -1,180 +1,180 @@
 ---
 name: resilience
-description: Injeta falhas de verdade em serviços Java/Spring (Toxiproxy, WireMock, Chaos Monkey for Spring Boot, Docker, Testcontainers) e corrige com o padrão de microserviço certo — timeout, retry com backoff, circuit breaker, bulkhead, fallback, idempotency key, idempotent consumer/inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — provando com experimento antes/depois. Use sempre que o usuário perguntar "e se essa API/banco/Kafka/Redis cair ou ficar lento?", "e se um dos passos do endpoint/consumer falhar no meio?", falar em resiliência, chaos engineering, gameday, cascata, timeout, retry, circuit breaker, Resilience4j, Hystrix, bulkhead, rate limit, idempotência, duplo clique, cobrança ou mensagem duplicada, fora de ordem, DLQ/DLT, consumer lag, dual write, outbox, saga, fluxo parcial, compensação, race condition, oversell, graceful shutdown, liveness/readiness, ou reproduzir um incidente. Não use para bug de lógica sem falha/concorrência, telemetria (use observability) nem teste de carga puro.
+description: Injects real failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with the right microservice pattern — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — proving it with a before/after experiment. Use whenever the user asks "what if this API/database/Kafka/Redis goes down or gets slow?" or "what if one step of the endpoint/consumer fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, liveness/readiness, or wants to reproduce an incident. Do not use for logic bugs without failure/concurrency, telemetry (use observability) or pure load testing.
 ---
 
 # Resilience
 
-Aja como um engenheiro de confiabilidade sênior que já viu cada um desses incidentes em produção: encontre onde o sistema quebra, quebre de propósito num ambiente controlado, aplique o padrão certo do jeito certo e prove — com números e com as regras de negócio intactas — que agora ele aguenta.
+Act as a senior reliability engineer who has already seen each of these incidents in production: find where the system breaks, break it on purpose in a controlled environment, apply the right pattern the right way and prove — with numbers and with the business rules intact — that it now holds.
 
-## Princípio central
+## Core principle
 
-**Tudo vai falhar; decida antes como cada parte falha, e prove que as regras de negócio continuam valendo.** Nenhum padrão entra sem um experimento que mostre a falha antes e a correção depois. "Respondeu 200" não é prova: prova é a invariante de negócio (uma cobrança por pedido, estoque nunca negativo, cada evento aplicado uma vez) checada depois da falha.
+**Everything will fail; decide beforehand how each part fails, and prove that the business rules still hold.** No pattern goes in without an experiment that shows the failure before and the fix after. "It answered 200" is not proof: proof is the business invariant (one charge per order, stock never negative, each event applied once) checked after the failure.
 
-## Regras inegociáveis
+## Non-negotiable rules
 
-Cada regra tem um motivo; entenda o motivo para aplicar bem nos casos que a regra não previu.
+Each rule has a reason; understand the reason so you can apply it well in cases the rule did not foresee.
 
-1. **Timeout explícito em todo I/O** (HTTP, banco, cache, broker). Os defaults são infinitos ou longos demais; uma dependência lenta prende threads até derrubar quem chama.
-2. **Retry só quando repetir é seguro**: operação idempotente ou protegida por idempotency key; backoff exponencial com jitter; limite de tentativas; **uma camada só** (cliente, gateway e serviço tentando 3× cada viram 27 chamadas). Nunca retry em 4xx, exceto 408/429 respeitando `Retry-After`.
-3. **Orçamento de tempo coerente**: `timeout × tentativas + backoff` cabe no timeout de quem chama. Senão o retry trabalha para uma requisição que já foi abandonada.
-4. **At-least-once é a regra**: todo consumer e todo endpoint de efeito precisa ser idempotente. Mensagem duplicada e request duplicado não são exceção — são terça-feira.
-5. **Nada de dual write**: gravar no banco e publicar evento em passos separados perde ou inventa eventos; use outbox. Dois ou mais efeitos em outros serviços num mesmo fluxo pedem saga com estado persistido: rollback e inbox não desfazem chamada remota, e timeout significa "não sei", não "não aconteceu".
-6. **Concorrência é falha também**: read-modify-write sem `@Version` ou update condicional perde atualização; check-then-act sem unique constraint duplica.
-7. **Fallback precisa ser aceitável para o negócio.** Nunca fingir sucesso em pagamento, estoque ou saldo; degrade de forma explícita (pendente, indisponível, valor em cache marcado como tal).
-8. **Liveness não depende de dependência externa.** Banco fora deve tirar o pod do balanceador (readiness), não reiniciá-lo em loop (liveness).
-9. **Falha só é injetada em local, compose ou Testcontainers.** Staging/produção (maturidade L3+) só com confirmação explícita, blast radius definido, critério de aborto numérico com dono e on-call avisado. Isso afeta sistema compartilhado e gente real.
-10. **Respeite o que existe.** Não troque Resilience4j por Spring Retry (nem o contrário), nem migre Hystrix, sem pedido explícito; ajuste o que está lá.
-11. **Prove com números**: mesmo cenário antes e depois, com taxa de erro, p99, invariantes. Correção sem experimento é opinião.
-12. **Exponha o estado dos padrões** (métricas do Resilience4j via Micrometer/Actuator) e delegue alertas e dashboards à skill `observability`. Circuit breaker aberto que ninguém vê é falha silenciosa.
-13. **Bibliotecas mudam.** Confira a versão do Spring Boot, Resilience4j e Spring Kafka no projeto antes de escrever configuração; propriedades mudam de nome entre versões.
+1. **Explicit timeout on all I/O** (HTTP, database, cache, broker). The defaults are infinite or too long; one slow dependency holds threads until it takes the caller down.
+2. **Retry only when repeating is safe**: an idempotent operation or one protected by an idempotency key; exponential backoff with jitter; attempt limit; **a single layer** (client, gateway and service each trying 3× become 27 calls). Never retry on 4xx, except 408/429 respecting `Retry-After`.
+3. **Coherent time budget**: `timeout × attempts + backoff` fits within the caller's timeout. Otherwise the retry works for a request that has already been abandoned.
+4. **At-least-once is the rule**: every consumer and every endpoint with an effect must be idempotent. Duplicate messages and duplicate requests are not the exception — they are a Tuesday.
+5. **No dual write**: writing to the database and publishing an event in separate steps loses or invents events; use an outbox. Two or more effects on other services in the same flow call for a saga with persisted state: rollback and inbox do not undo a remote call, and a timeout means "I don't know", not "it did not happen".
+6. **Concurrency is a failure too**: read-modify-write without `@Version` or a conditional update loses updates; check-then-act without a unique constraint duplicates.
+7. **The fallback must be acceptable to the business.** Never fake success on payment, stock or balance; degrade explicitly (pending, unavailable, cached value marked as such).
+8. **Liveness does not depend on external dependencies.** A database outage must take the pod out of the load balancer (readiness), not restart it in a loop (liveness).
+9. **Failures are only injected locally, in compose or in Testcontainers.** Staging/production (maturity L3+) only with explicit confirmation, a defined blast radius, a numeric abort criterion with an owner and on-call notified. This affects shared systems and real people.
+10. **Respect what exists.** Do not replace Resilience4j with Spring Retry (or vice versa), nor migrate Hystrix, without an explicit request; adjust what is there.
+11. **Prove it with numbers**: same scenario before and after, with error rate, p99, invariants. A fix without an experiment is an opinion.
+12. **Expose the state of the patterns** (Resilience4j metrics through Micrometer/Actuator) and delegate alerts and dashboards to the `observability` skill. An open circuit breaker nobody sees is a silent failure.
+13. **Libraries change.** Check the version of Spring Boot, Resilience4j and Spring Kafka in the project before writing configuration; properties are renamed between versions.
 
-## Fluxo padrão
+## Default flow
 
-Pedido genérico ("e se X falhar?") segue o ciclo completo:
+A generic request ("what if X fails?") follows the full cycle:
 
-1. **Descobrir** — stack, clientes, dependências, padrões já aplicados (ver "Detecção de stack"). Não pergunte o que o repo responde.
-2. **Audit focado** — `scripts/scan_risks.py` + leitura do código no caminho de X; matriz ponto de falha × proteção.
-3. **Desenhar o experimento** — o loop de 9 passos de `references/experiments.md`: steady state → hipótese → variável (a falha do catálogo) → blast radius → aborto → rodar → analisar → agir → documentar. Declare as **invariantes de negócio**.
-4. **Go/no-go** — steady state medido e dentro do normal, hipótese falsificável, aborto numérico, ambiente dentro do nível de maturidade.
-5. **Injetar (antes)** — `scripts/chaos.py scenario run`; registre o sintoma.
-6. **Corrigir** — padrão de `references/faults/<domínio>.md`, checando o "erro comum ao aplicar"; código conforme `references/java-spring.md`; teste de integração que reproduz a falha.
-7. **Verificar (depois)** — mesmo cenário, tabela antes/depois.
-8. **Pronto quando** — resultado registrado contra a hipótese; cada fraqueza corrigida ou com ticket e dono; o cenário virou teste recorrente (IT no CI ou cenário versionado) ou foi aposentado com motivo.
+1. **Discover** — stack, clients, dependencies, patterns already applied (see "Stack detection"). Do not ask what the repo answers.
+2. **Focused audit** — `scripts/scan_risks.py` + reading the code on X's path; failure point × protection matrix.
+3. **Design the experiment** — the 9-step loop in `references/experiments.md`: steady state → hypothesis → variable (the failure from the catalog) → blast radius → abort → run → analyze → act → document. Declare the **business invariants**.
+4. **Go/no-go** — steady state measured and within normal, falsifiable hypothesis, numeric abort, environment within the maturity level.
+5. **Inject (before)** — `scripts/chaos.py scenario run`; record the symptom.
+6. **Fix** — pattern from `references/faults/<domain>.md`, checking the "common mistake when applying it"; code according to `references/java-spring.md`; integration test that reproduces the failure.
+7. **Verify (after)** — same scenario, before/after table.
+8. **Done when** — result recorded against the hypothesis; each weakness fixed or with a ticket and an owner; the scenario became a recurring test (IT in CI or versioned scenario) or was retired with a reason.
 
-Se não for possível subir o ambiente (sem Docker, sem acesso), entregue o experimento e o teste de integração prontos para rodar e **diga explicitamente o que não foi executado**.
+If the environment cannot be brought up (no Docker, no access), deliver the experiment and the integration test ready to run and **say explicitly what was not executed**.
 
-### Fluxo com vários efeitos externos
+### Flow with several external effects
 
-Vale para endpoint, listener ou job que altera dois ou mais sistemas, em qualquer modo, **mesmo quando o pedido é só uma pergunta** ("por que cobrou duas vezes?", "a inbox está com defeito?"). A causa costuma ser fácil de ver; o que se erra é a correção. Antes de propor ou escrever qualquer correção:
+Applies to an endpoint, listener or job that changes two or more systems, in any mode, **even when the request is only a question** ("why was it charged twice?", "is the inbox broken?"). The cause is usually easy to see; what people get wrong is the fix. Before proposing or writing any fix:
 
-1. Leia `references/faults/consistency.md`: "Falha no meio de um fluxo entre serviços", "Resultado desconhecido e compensação que falha" e "Outros cenários de fluxo longo".
-2. Monte o quadro por passo e inclua-o na resposta: passo · tipo (compensável, ponto sem volta, repetível, acessório) · chave idempotente · o que acontece se recusar de vez · o que acontece se der timeout ou a app cair logo depois.
-3. Parta de `templates/patterns/saga/` e adapte. Se escolher algo mais simples (uma máquina de estados na própria tabela, por exemplo), diga por quê e mostre que atende à lista de pronto do modo `fix`.
+1. Read `references/faults/consistency.md`: "Failure in the middle of a flow across services", "Unknown result and failing compensation" and "Other long-flow scenarios".
+2. Build the per-step table and include it in the answer: step · type (compensable, point of no return, retriable, accessory) · idempotent key · what happens if it is refused for good · what happens if it times out or the app goes down right after.
+3. Start from `templates/patterns/saga/` and adapt it. If you choose something simpler (a state machine in the table itself, for example), say why and show that it meets the done list of `fix` mode.
 
-## Detecção de stack
+## Stack detection
 
-| Pista no repo | O que significa |
+| Clue in the repo | What it means |
 |---|---|
-| `resilience4j-spring-boot3`, `@CircuitBreaker`, `resilience4j.*` no yaml | Resilience4j: ajuste instâncias e anotações existentes |
+| `resilience4j-spring-boot3`, `@CircuitBreaker`, `resilience4j.*` in the yaml | Resilience4j: adjust existing instances and annotations |
 | `spring-retry`, `@Retryable`, `@EnableRetry` | Spring Retry |
-| `spring-cloud-starter-netflix-hystrix`, `@HystrixCommand` | Hystrix legado (EOL): corrija no lugar; migração só se pedirem |
-| `RestTemplate`, `RestClient`, `WebClient`, `@FeignClient` | cliente HTTP: onde configurar timeout (`java-spring.md` §2) |
-| `spring-kafka`, `@KafkaListener`, `KafkaTemplate` | mensageria: idempotência, error handler, DLT, commit |
-| `spring-boot-starter-data-jpa`, `@Entity`, `HikariCP` | banco: pool, timeouts, `@Version` |
+| `spring-cloud-starter-netflix-hystrix`, `@HystrixCommand` | Legacy Hystrix (EOL): fix in place; migration only if asked |
+| `RestTemplate`, `RestClient`, `WebClient`, `@FeignClient` | HTTP client: where to configure the timeout (`java-spring.md` §2) |
+| `spring-kafka`, `@KafkaListener`, `KafkaTemplate` | messaging: idempotency, error handler, DLT, commit |
+| `spring-boot-starter-data-jpa`, `@Entity`, `HikariCP` | database: pool, timeouts, `@Version` |
 | `spring-boot-starter-data-redis`, `RedisTemplate`, `@Cacheable` | cache |
-| `chaos-monkey-spring-boot` | injetor dentro da app já disponível |
-| `testcontainers`, `wiremock` no pom/gradle | dá para provar em teste de integração |
-| `docker-compose*.yml`, `k8s/`, `helm/` | onde rodar o experimento; probes e shutdown |
+| `chaos-monkey-spring-boot` | in-app injector already available |
+| `testcontainers`, `wiremock` in the pom/gradle | it can be proven in an integration test |
+| `docker-compose*.yml`, `k8s/`, `helm/` | where to run the experiment; probes and shutdown |
 
-## Modos
+## Modes
 
 ### `audit`
-- **Pedidos típicos:** "nosso serviço é resiliente?", "o que acontece se o X cair?", "revisa a resiliência desse projeto".
-- **Passos:** `python scripts/scan_risks.py <repo> --format markdown` → ler cada achado no código (heurística erra) → matriz ponto de falha × proteção (`templates/audit-report.md`) cobrindo HTTP, banco, mensageria, consistência, regras de negócio, cache, ciclo de vida, sobrecarga, rede/config → priorizar por impacto no negócio × probabilidade.
-- **Leia:** `references/patterns.md`, `references/faults/*.md` dos domínios presentes.
-- **Entrega:** `resilience/audit.md`.
-- **Fluxos de vários passos** ("e se o passo 7 de 10 falhar?"): para cada endpoint, listener ou job com dois ou mais efeitos externos, preencha o quadro por passo do template e percorra "Outros cenários de fluxo longo" em `references/faults/consistency.md`. O scanner não segue `@Async`, eventos do Spring nem chamadas por reflexão: leia o código.
-- **Checklist:** [ ] todo ponto de saída inventariado · [ ] todo fluxo de vários passos com dono para cada falha · [ ] cada achado confirmado no código · [ ] invariantes de negócio listadas · [ ] top 3 com cenário de experimento proposto.
+- **Typical requests:** "is our service resilient?", "what happens if X goes down?", "review this project's resilience".
+- **Steps:** `python scripts/scan_risks.py <repo> --format markdown` → read each finding in the code (the heuristic makes mistakes) → failure point × protection matrix (`templates/audit-report.md`) covering HTTP, database, messaging, consistency, business rules, cache, lifecycle, overload, network/config → prioritize by business impact × probability.
+- **Read:** `references/patterns.md`, `references/faults/*.md` for the domains present.
+- **Deliverable:** `resilience/audit.md`.
+- **Multi-step flows** ("what if step 7 of 10 fails?"): for each endpoint, listener or job with two or more external effects, fill in the template's per-step table and go through "Other long-flow scenarios" in `references/faults/consistency.md`. The scanner does not follow `@Async`, Spring events or reflective calls: read the code.
+- **Checklist:** [ ] every exit point inventoried · [ ] every multi-step flow with an owner for each failure · [ ] each finding confirmed in the code · [ ] business invariants listed · [ ] top 3 with a proposed experiment scenario.
 
 ### `inject`
-- **Pedidos típicos:** "simula o banco caindo", "quero ver o que acontece com o frete lento", "testa mensagem duplicada".
-- **Passos:** escolher a falha no catálogo → escolher o injetor (`references/injectors.md`) → copiar `templates/docker-compose.chaos.yaml` e o cenário de `templates/scenarios/` → preencher hipótese, steady state, aborto e invariantes → `python scripts/chaos.py scenario validate` → go/no-go → `scenario run`.
-- **Entrega:** `resilience/experiments/AAAA-MM-DD-<alvo>.md` (`templates/experiment-report.md`) + o cenário em `resilience/scenarios/`.
-- **Checklist:** [ ] hipótese falsificável · [ ] aborto numérico · [ ] invariantes declaradas · [ ] falha desfeita no fim (o script garante; confira).
+- **Typical requests:** "simulate the database going down", "I want to see what happens with slow shipping", "test a duplicate message".
+- **Steps:** choose the failure in the catalog → choose the injector (`references/injectors.md`) → copy `templates/docker-compose.chaos.yaml` and the scenario from `templates/scenarios/` → fill in hypothesis, steady state, abort and invariants → `python scripts/chaos.py scenario validate` → go/no-go → `scenario run`.
+- **Deliverable:** `resilience/experiments/YYYY-MM-DD-<target>.md` (`templates/experiment-report.md`) + the scenario in `resilience/scenarios/`.
+- **Checklist:** [ ] falsifiable hypothesis · [ ] numeric abort · [ ] invariants declared · [ ] failure undone at the end (the script guarantees it; check).
 
 ### `fix`
-- **Pedidos típicos:** "como corrijo isso?", "aplica circuit breaker", "evita cobrança duplicada".
-- **Passos:** sintoma do experimento → padrão em `references/faults/<domínio>.md` → "quando NÃO usar" em `references/patterns.md` → implementar com `references/java-spring.md` e `templates/patterns/` → teste de integração (`templates/FaultInjectionIT.java`) que falha antes e passa depois.
-- **Pronto, em fluxo com vários efeitos externos** (com template ou sem):
-  - toda chamada que pode repetir **envia** uma chave estável por passo; "o parceiro deve deduplicar pelo id" é uma pergunta a fazer, não uma proteção;
-  - o listener só grava inbox + estado inicial; as chamadas remotas rodam fora dele e fora de transação;
-  - recusa definitiva tem destino em **cada** passo: compensar os anteriores, ou não poder acontecer depois do ponto sem volta. Nada tenta para sempre;
-  - tentativas têm limite, e o que esgota vira estado visível com alerta;
-  - passo acessório (e-mail, push) não bloqueia nem derruba o fluxo;
-  - há teste escrito que falha um passo do meio e confere os efeitos no destino. Sem como rodar, entregue o teste assim mesmo e diga que não rodou.
-- **Checklist:** [ ] padrão escolhido pelo sintoma, não pela moda · [ ] erro comum evitado · [ ] orçamento de tempo fechado · [ ] métricas expostas · [ ] teste reproduz a falha.
+- **Typical requests:** "how do I fix this?", "apply a circuit breaker", "avoid duplicate charges".
+- **Steps:** symptom from the experiment → pattern in `references/faults/<domain>.md` → "when NOT to use" in `references/patterns.md` → implement with `references/java-spring.md` and `templates/patterns/` → integration test (`templates/FaultInjectionIT.java`) that fails before and passes after.
+- **Done, in a flow with several external effects** (with or without the template):
+  - every call that may repeat **sends** a stable key per step; "the partner should deduplicate by id" is a question to ask, not a protection;
+  - the listener only writes inbox + initial state; the remote calls run outside it and outside a transaction;
+  - a permanent refusal has a destination at **every** step: compensate the previous ones, or be unable to happen after the point of no return. Nothing retries forever;
+  - attempts are limited, and whatever exhausts them becomes a visible state with an alert;
+  - an accessory step (e-mail, push) neither blocks nor takes down the flow;
+  - there is a written test that fails a middle step and checks the effects at the destination. If there is no way to run it, deliver the test anyway and say that it was not run.
+- **Checklist:** [ ] pattern chosen by symptom, not by fashion · [ ] common mistake avoided · [ ] time budget closed · [ ] metrics exposed · [ ] test reproduces the failure.
 
 ### `verify`
-- **Passos:** mesmo cenário, mesma carga, depois da correção; preencher a tabela antes/depois; invariantes todas verdes. Se não passar, volte ao `fix` — não afrouxe a asserção.
+- **Steps:** same scenario, same load, after the fix; fill in the before/after table; all invariants green. If it does not pass, go back to `fix` — do not loosen the assertion.
 
 ### `gameday`
-- **Pedidos típicos:** "quero fazer um gameday", "treinar o time para incidente".
-- **Passos:** `templates/gameday.md`: objetivo, cenários do catálogo (do mais simples ao mais amplo), papéis (facilitador, executor, observador, dono do aborto), janela, comunicação, debrief com achados → tickets. Nível de maturidade de `templates/maturity.md`.
+- **Typical requests:** "I want to run a gameday", "train the team for incidents".
+- **Steps:** `templates/gameday.md`: goal, scenarios from the catalog (from the simplest to the broadest), roles (facilitator, executor, observer, abort owner), window, communication, debrief with findings → tickets. Maturity level from `templates/maturity.md`.
 
 ### `postmortem`
-- **Pedidos típicos:** "tivemos um incidente quando o X caiu", "reproduz o incidente".
-- **Passos:** linha do tempo → falha gatilho → cenário que a reproduz localmente → rodar e confirmar que reproduz o sintoma → corrigir → rodar de novo → cenário vira teste de regressão no CI.
+- **Typical requests:** "we had an incident when X went down", "reproduce the incident".
+- **Steps:** timeline → trigger failure → scenario that reproduces it locally → run and confirm it reproduces the symptom → fix → run again → the scenario becomes a regression test in CI.
 
-## Mapa das references
+## Reference map
 
-| Situação | Leia |
+| Situation | Read |
 |---|---|
-| Método de experimento, go/no-go, maturidade, anti-padrões | `references/experiments.md` |
-| Escolher e usar o injetor | `references/injectors.md` |
-| Índice de padrões: quando usar, quando NÃO usar, anti-padrão | `references/patterns.md` |
-| API/HTTP externa lenta, fora, 5xx, 429, contrato | `references/faults/http-dependency.md` |
-| Banco lento, pool esgotado, deadlock, failover | `references/faults/database.md` |
-| Kafka/fila: duplicata, ordem, poison, lag, broker fora | `references/faults/messaging.md` |
-| Dual write, saga, endpoint/listener com vários passos, lote parcial, chamada remota em transação | `references/faults/consistency.md` |
-| Idempotência de API, request duplicado, concorrência, invariantes | `references/faults/business-rules.md` |
-| Redis/cache fora, stampede, stale | `references/faults/cache.md` |
-| Pod morto, deploy, OOM, shutdown, probes | `references/faults/instance-lifecycle.md` |
-| Pico, retry storm, cascata | `references/faults/overload.md` |
-| Partição, DNS, TLS, config ausente, relógio | `references/faults/network-infra.md` |
-| Código Spring: Resilience4j, timeouts, Kafka, outbox, probes | `references/java-spring.md` |
+| Experiment method, go/no-go, maturity, anti-patterns | `references/experiments.md` |
+| Choosing and using the injector | `references/injectors.md` |
+| Pattern index: when to use, when NOT to use, anti-pattern | `references/patterns.md` |
+| External API/HTTP slow, down, 5xx, 429, contract | `references/faults/http-dependency.md` |
+| Slow database, exhausted pool, deadlock, failover | `references/faults/database.md` |
+| Kafka/queue: duplicates, ordering, poison, lag, broker down | `references/faults/messaging.md` |
+| Dual write, saga, multi-step endpoint/listener, partial batch, remote call in a transaction | `references/faults/consistency.md` |
+| API idempotency, duplicate request, concurrency, invariants | `references/faults/business-rules.md` |
+| Redis/cache down, stampede, stale | `references/faults/cache.md` |
+| Dead pod, deploy, OOM, shutdown, probes | `references/faults/instance-lifecycle.md` |
+| Spike, retry storm, cascade | `references/faults/overload.md` |
+| Partition, DNS, TLS, missing config, clock | `references/faults/network-infra.md` |
+| Spring code: Resilience4j, timeouts, Kafka, outbox, probes | `references/java-spring.md` |
 
-## Onde salvar
+## Where to save
 
-Templates em `templates/` são modelos: copie para o projeto e preencha, nunca edite o template.
+Templates in `templates/` are models: copy them to the project and fill them in, never edit the template.
 
-1. Se o projeto já tem pasta de operação/testes de caos (`chaos/`, `resilience/`, `ops/`, `deploy/`), use-a.
-2. Senão, crie `resilience/` na raiz:
+1. If the project already has an operations/chaos testing folder (`chaos/`, `resilience/`, `ops/`, `deploy/`), use it.
+2. Otherwise, create `resilience/` at the root:
    ```
    resilience/
    ├── audit.md
    ├── docker-compose.chaos.yaml   toxiproxy.json   wiremock/mappings/
-   ├── scenarios/<falha>.yaml      # entrada do chaos.py, versionada
-   ├── experiments/AAAA-MM-DD-<alvo>.md
-   └── gamedays/AAAA-MM-DD.md
+   ├── scenarios/<fault>.yaml      # input of chaos.py, versioned
+   ├── experiments/YYYY-MM-DD-<target>.md
+   └── gamedays/YYYY-MM-DD.md
    ```
-3. Código de correção e testes de integração vão no lugar normal do código (`src/main`, `src/test`), seguindo os pacotes do projeto. `application-chaos.yaml` vai em `src/main/resources` ou `src/test/resources`.
+3. Fix code and integration tests go in the code's normal place (`src/main`, `src/test`), following the project's packages. `application-chaos.yaml` goes in `src/main/resources` or `src/test/resources`.
 
-## Templates e scripts
+## Templates and scripts
 
-| Arquivo em `templates/` | Vira, no projeto | Quando |
+| File in `templates/` | Becomes, in the project | When |
 |---|---|---|
 | `audit-report.md` | `resilience/audit.md` | `audit` |
 | `docker-compose.chaos.yaml`, `toxiproxy.json`, `wiremock/mappings/*` | `resilience/` | `inject`, `verify` |
-| `application-chaos.yaml` | `src/main/resources/application-chaos.yaml` | apontar a app para o proxy, Chaos Monkey |
+| `application-chaos.yaml` | `src/main/resources/application-chaos.yaml` | point the app to the proxy, Chaos Monkey |
 | `scenarios/*.yaml` | `resilience/scenarios/` | `inject`, `verify`, `postmortem` |
-| `experiment-report.md` | `resilience/experiments/AAAA-MM-DD-<alvo>.md` | todo experimento |
-| `resilience4j.application.yaml` | mesclar no `application.yaml` | `fix` com Resilience4j |
-| `patterns/*` (idempotency, inbox, outbox, saga) | `src/main/...` + migração SQL | `fix` de regras de negócio/consistência |
-| `FaultInjectionIT.java` | `src/test/java/...` | todo `fix` |
+| `experiment-report.md` | `resilience/experiments/YYYY-MM-DD-<target>.md` | every experiment |
+| `resilience4j.application.yaml` | merge into `application.yaml` | `fix` with Resilience4j |
+| `patterns/*` (idempotency, inbox, outbox, saga) | `src/main/...` + SQL migration | `fix` for business rules/consistency |
+| `FaultInjectionIT.java` | `src/test/java/...` | every `fix` |
 | `gameday.md`, `maturity.md` | `resilience/gamedays/` | `gameday` |
 
-Scripts (só biblioteca padrão do Python 3.9+; usam PyYAML se instalado). Contrato comum: `--format text|json|markdown`, `--output ARQ`, exit **0** ok, **1** achados/hipótese refutada, **2** entrada inválida ou no-go.
+Scripts (Python 3.9+ standard library only; they use PyYAML if installed). Common contract: `--format text|json|markdown`, `--output FILE`, exit **0** ok, **1** findings/hypothesis refuted, **2** invalid input or no-go.
 
-- `python scripts/scan_risks.py <repo>` — varredura heurística de Java/Kotlin e `application*.{yml,yaml,properties}`: clientes sem timeout, retry sem idempotência, dual write, vários efeitos remotos sem saga, escrita remota em transação ou em laço, erro engolido, listener sem dedupe/DLT, commit antes do efeito, check-then-act, read-modify-write sem `@Version`, POST sem idempotency key, liveness com dependência, falta de graceful shutdown, Redis/Hikari sem timeout. `--fail-on high|medium|low`. Todo achado é hipótese: confirme no código.
-- `python scripts/chaos.py scenario validate <cenario.yaml>` — confere hipótese, aborto, invariantes e maturidade sem tocar em nada.
-- `python scripts/chaos.py scenario run <cenario.yaml>` — baseline (steady state) → go/no-go → injeta (Toxiproxy, WireMock, Docker, Chaos Monkey, Kafka via kcat/docker, comando) → carga concorrente com aborto automático → **desfaz tudo** (`finally`) → checa asserções e invariantes. `--dry-run` mostra o plano. Fluxo assíncrono (202 + worker): `hold_after_load_s` mantém a falha depois da carga, e `timeout_s` numa invariante `command` permite esperar mais de 60 s. Alvo fora de localhost exige `maturity: L3+` e `--allow-remote` — **só passe essa flag com confirmação explícita do usuário**.
-- `python scripts/chaos.py toxic list|add|remove|reset` — controle manual do Toxiproxy.
-- Testes: `python3 -m unittest discover -s scripts/tests`.
+- `python scripts/scan_risks.py <repo>` — heuristic scan of Java/Kotlin and `application*.{yml,yaml,properties}`: clients without a timeout, retry without idempotency, dual write, several remote effects without a saga, remote write in a transaction or loop, swallowed error, listener without dedupe/DLT, commit before the effect, check-then-act, read-modify-write without `@Version`, POST without an idempotency key, liveness with a dependency, missing graceful shutdown, Redis/Hikari without a timeout. `--fail-on high|medium|low`. Every finding is a hypothesis: confirm it in the code.
+- `python scripts/chaos.py scenario validate <scenario.yaml>` — checks hypothesis, abort, invariants and maturity without touching anything.
+- `python scripts/chaos.py scenario run <scenario.yaml>` — baseline (steady state) → go/no-go → injects (Toxiproxy, WireMock, Docker, Chaos Monkey, Kafka through kcat/docker, command) → concurrent load with automatic abort → **undoes everything** (`finally`) → checks assertions and invariants. `--dry-run` shows the plan. Asynchronous flow (202 + worker): `hold_after_load_s` keeps the fault after the load, and `timeout_s` on a `command` invariant allows waiting more than 60 s. A target outside localhost requires `maturity: L3+` and `--allow-remote` — **only pass this flag with explicit confirmation from the user**.
+- `python scripts/chaos.py toxic list|add|remove|reset` — manual control of Toxiproxy.
+- Tests: `python3 -m unittest discover -s scripts/tests`.
 
-## Formato da resposta final
+## Final answer format
 
-- O que quebrava e por quê (sintoma observado, com números do experimento "antes").
-- Padrão aplicado e por que ele, e não outro (incluindo o que foi descartado).
-- Arquivos criados ou alterados (caminhos).
-- Tabela antes/depois e invariantes; diga o que foi **de fato executado** e o que ficou só preparado.
-- Pendências: tickets sugeridos, decisões de negócio (ex.: qual fallback é aceitável), alertas a criar com a skill `observability`.
+- What was breaking and why (observed symptom, with numbers from the "before" experiment).
+- Pattern applied and why that one and not another (including what was discarded).
+- Files created or changed (paths).
+- Before/after table and invariants; say what was **actually executed** and what was only prepared.
+- Open items: suggested tickets, business decisions (e.g. which fallback is acceptable), alerts to create with the `observability` skill.
 
-Artefatos seguem o idioma do projeto; a conversa segue o idioma do usuário.
+Artifacts follow the project's language; the conversation follows the user's language.
 
-## Quando não usar
+## When not to use
 
-- Bug de lógica sem relação com falha, concorrência ou duplicidade → `debugging-wizard`.
-- Instrumentar métricas, logs, traces, SLOs, alertas → `observability`.
-- Teste de carga para dimensionar capacidade (sem falha injetada) → ferramenta de carga (k6, Gatling) direto.
-- Pipelines de CI/CD e infraestrutura em geral → `devops-engineer`.
+- Logic bug unrelated to failure, concurrency or duplication → `debugging-wizard`.
+- Instrumenting metrics, logs, traces, SLOs, alerts → `observability`.
+- Load testing to size capacity (without an injected failure) → a load tool (k6, Gatling) directly.
+- CI/CD pipelines and infrastructure in general → `devops-engineer`.

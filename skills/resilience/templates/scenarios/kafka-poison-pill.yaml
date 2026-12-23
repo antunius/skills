@@ -1,32 +1,32 @@
-# Mensagem envenenada (não desserializa). Domínio: references/faults/messaging.md
-# Sem proteção: o consumer entra em loop na mesma mensagem, a partição para e o lag cresce sem fim.
-# Com proteção: ErrorHandlingDeserializer + DefaultErrorHandler com DeadLetterPublishingRecoverer;
-# exceções não recuperáveis vão direto para o DLT e a partição segue.
+# Poisoned message (does not deserialize). Domain: references/faults/messaging.md
+# Without protection: the consumer loops on the same message, the partition stops and the lag grows without end.
+# With protection: ErrorHandlingDeserializer + DefaultErrorHandler with DeadLetterPublishingRecoverer;
+# non-recoverable exceptions go straight to the DLT and the partition moves on.
 name: kafka-poison-pill
-description: "Uma mensagem inválida entre duas válidas; a inválida vai para o DLT e a seguinte é processada"
+description: "One invalid message between two valid ones; the invalid one goes to the DLT and the next one is processed"
 maturity: L2
-target: http://localhost:8080                      # AJUSTE
-hypothesis: "Com 1 mensagem inválida no meio, em até 20 s a mensagem seguinte é aplicada (1 lançamento) e pelo menos 1 mensagem chega a pagamentos-dlt"
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With 1 invalid message in the middle, within 20 s the next message is applied (1 ledger entry) and at least 1 message reaches payments-dlt"
 abort:
   max_error_rate: 0.5
   max_p99_ms: 10000
 faults:
   - type: kafka-publish
     broker: localhost:9092
-    topic: pagamentos                              # AJUSTE
+    topic: payments                                # ADJUST
     via: kcat
     messages:
-      - {key: conta-2, value: '{"eventId":"pp-e-1","contaId":"conta-2","valor":10}'}
-      - {key: conta-2, value: 'isto-nao-e-json'}
-      - {key: conta-2, value: '{"eventId":"pp-e-2","contaId":"conta-2","valor":20}'}
+      - {key: account-2, value: '{"eventId":"pp-e-1","accountId":"account-2","amount":10}'}
+      - {key: account-2, value: 'this-is-not-json'}
+      - {key: account-2, value: '{"eventId":"pp-e-2","accountId":"account-2","amount":20}'}
     repeat: 1
     order: as-is
 hold_s: 20
 invariants:
-  - name: mensagem depois da poison pill foi processada (partição não travou)
-    sql: "select count(*) from lancamento where event_id = 'pp-e-2'"   # AJUSTE
+  - name: message after the poison pill was processed (partition did not block)
+    sql: "select count(*) from ledger_entry where event_id = 'pp-e-2'"   # ADJUST
     dsn: postgresql://app:app@localhost:5432/app
     expect: 1
-  - name: poison pill foi para o DLT
-    command: "kcat -b localhost:9092 -t pagamentos-dlt -C -o beginning -e -q | wc -l"   # AJUSTE: nome do DLT (Spring Kafka 3: <topic>-dlt)
+  - name: poison pill went to the DLT
+    command: "kcat -b localhost:9092 -t payments-dlt -C -o beginning -e -q | wc -l"   # ADJUST: DLT name (Spring Kafka 3: <topic>-dlt)
     expect_min: 1

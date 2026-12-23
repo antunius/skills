@@ -1,24 +1,24 @@
 # Go
 
-Frameworks foco: `net/http`, gin, echo, gRPC, `database/sql`.
+Focus frameworks: `net/http`, gin, echo, gRPC, `database/sql`.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11, contra opentelemetry.io/docs/languages/go.
-- **Versões:** `go.opentelemetry.io/otel` e SDK 1.x (estáveis para traces e métricas); contrib (`otelhttp`, `otelgrpc`…) 0.x, casado com o SDK. Logs (bridges e SDK de logs) ainda evoluem. Confira as versões em pkg.go.dev antes de fixar.
+- **Checked in:** 2026-11, against opentelemetry.io/docs/languages/go.
+- **Versions:** `go.opentelemetry.io/otel` and SDK 1.x (stable for traces and metrics); contrib (`otelhttp`, `otelgrpc`…) 0.x, matched with the SDK. Logs (bridges and logs SDK) are still evolving. Check the versions on pkg.go.dev before pinning.
 - **Docs:** https://opentelemetry.io/docs/languages/go/ · https://github.com/open-telemetry/opentelemetry-go-contrib
-- Se a versão do projeto for diferente, confira o changelog antes de escrever código.
+- If the project's version is different, check the changelog before writing code.
 
-## 1. Detectar
+## 1. Detect
 
 - **Manifesto:** `go.mod`.
-- **Instrumentação existente:** `go.opentelemetry.io/otel`, `github.com/prometheus/client_golang`, `gopkg.in/DataDog/dd-trace-go`/`github.com/DataDog/dd-trace-go`, `github.com/newrelic/go-agent`, `github.com/getsentry/sentry-go`.
-- **Entradas:** `http.HandleFunc`, `mux.Handle`, `http.NewServeMux` com padrões (`"GET /users/{id}"`), `gin.Engine` (`r.GET`), `echo.New()`, `grpc.NewServer`, consumers (`sarama`, `franz-go`, `segmentio/kafka-go`, `amqp091-go`, SQS), `robfig/cron`.
-- **Saídas:** `http.Client`/`http.DefaultClient`, `sql.Open`, `pgx`, `go-redis`, `mongo-driver`, producers, `aws-sdk-go-v2`, SDKs de LLM.
+- **Existing instrumentation:** `go.opentelemetry.io/otel`, `github.com/prometheus/client_golang`, `gopkg.in/DataDog/dd-trace-go`/`github.com/DataDog/dd-trace-go`, `github.com/newrelic/go-agent`, `github.com/getsentry/sentry-go`.
+- **Entries:** `http.HandleFunc`, `mux.Handle`, `http.NewServeMux` with patterns (`"GET /users/{id}"`), `gin.Engine` (`r.GET`), `echo.New()`, `grpc.NewServer`, consumers (`sarama`, `franz-go`, `segmentio/kafka-go`, `amqp091-go`, SQS), `robfig/cron`.
+- **Exits:** `http.Client`/`http.DefaultClient`, `sql.Open`, `pgx`, `go-redis`, `mongo-driver`, producers, `aws-sdk-go-v2`, LLM SDKs.
 
 ## 2. Setup
 
-Go **não tem** auto-instrumentação dentro do processo como Java/Python: instrumente com wrappers do contrib. Alternativas sem mudar código: instrumentação por **eBPF** (projeto `opentelemetry-go-instrumentation`) e instrumentação em tempo de compilação — ambas ainda amadurecendo; confira o status.
+Go **does not have** in-process auto-instrumentation like Java/Python: instrument with the contrib wrappers. Alternatives without changing code: **eBPF** instrumentation (the `opentelemetry-go-instrumentation` project) and compile-time instrumentation — both still maturing; check the status.
 
 ```go
 // telemetry.go
@@ -37,7 +37,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-// Setup configura traces e métricas a partir das variáveis OTEL_*. Retorna shutdown.
+// Setup configures traces and metrics from the OTEL_* variables. Returns shutdown.
 func Setup(ctx context.Context) (func(context.Context) error, error) {
 	res, err := resource.New(ctx, resource.WithFromEnv(), resource.WithTelemetrySDK(), resource.WithHost())
 	if err != nil {
@@ -66,33 +66,33 @@ func Setup(ctx context.Context) (func(context.Context) error, error) {
 }
 ```
 
-Variáveis: `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER(_ARG)`. O pacote `autoexport` do contrib escolhe exporters por variável de ambiente (`OTEL_TRACES_EXPORTER=otlp|console|none`).
+Variables: `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER(_ARG)`. The contrib `autoexport` package chooses exporters by environment variable (`OTEL_TRACES_EXPORTER=otlp|console|none`).
 
 ## 3. Resource attributes
 
-`resource.WithFromEnv()` lê `OTEL_SERVICE_NAME` e `OTEL_RESOURCE_ATTRIBUTES`. Defina `service.version` pelo build (`-ldflags "-X main.version=…"`) e passe com `resource.WithAttributes(semconv.ServiceVersion(version))`.
+`resource.WithFromEnv()` reads `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. Set `service.version` in the build (`-ldflags "-X main.version=…"`) and pass it with `resource.WithAttributes(semconv.ServiceVersion(version))`.
 
-## 4. Auto-instrumentação (wrappers)
+## 4. Auto-instrumentation (wrappers)
 
-| Tipo | Pacote | Observação |
+| Type | Package | Note |
 |---|---|---|
-| Servidor HTTP | `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` (`otelhttp.NewHandler`) | **garanta `http.route`**: com `ServeMux` de padrões (Go 1.22+), confira se a versão do `otelhttp` usa `r.Pattern`; senão, defina o nome/rota por handler |
-| gin / echo | `…/github.com/gin-gonic/gin/otelgin`, `…/labstack/echo/otelecho` | preenchem rota |
-| Cliente HTTP | `otelhttp.NewTransport(http.DefaultTransport)` | injeta em todo destino — use um client separado para terceiros sem o transport, ou filtre |
-| gRPC | `…/google.golang.org/grpc/otelgrpc` via `grpc.StatsHandler(otelgrpc.NewServerHandler())` / `NewClientHandler()` | |
-| SQL | `github.com/XSAM/otelsql` | envolve `database/sql` |
+| HTTP server | `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` (`otelhttp.NewHandler`) | **ensure `http.route`**: with a pattern `ServeMux` (Go 1.22+), check whether your `otelhttp` version uses `r.Pattern`; otherwise, set the name/route per handler |
+| gin / echo | `…/github.com/gin-gonic/gin/otelgin`, `…/labstack/echo/otelecho` | fill in the route |
+| HTTP client | `otelhttp.NewTransport(http.DefaultTransport)` | injects into every destination — use a separate client without the transport for third parties, or filter |
+| gRPC | `…/google.golang.org/grpc/otelgrpc` through `grpc.StatsHandler(otelgrpc.NewServerHandler())` / `NewClientHandler()` | |
+| SQL | `github.com/XSAM/otelsql` | wraps `database/sql` |
 | Redis | `github.com/redis/go-redis/extra/redisotel` | |
-| Kafka/AMQP | varia por biblioteca; frequentemente manual (seção 6) | |
+| Kafka/AMQP | varies by library; often manual (section 6) | |
 
 ```go
 mux := http.NewServeMux()
 mux.HandleFunc("POST /checkout", checkoutHandler)
 srv := &http.Server{Addr: ":8080", Handler: otelhttp.NewHandler(mux, "server")}
 
-client := &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}   // só para serviços internos
+client := &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)}   // internal services only
 ```
 
-## 5. Métricas
+## 5. Metrics
 
 ```go
 var meter = otel.Meter("checkout")
@@ -100,7 +100,7 @@ var meter = otel.Meter("checkout")
 var secondsBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
 
 paymentDuration, _ := meter.Float64Histogram("checkout.payment.duration",
-	metric.WithUnit("s"), metric.WithDescription("Tempo para autorizar o pagamento"),
+	metric.WithUnit("s"), metric.WithDescription("Time to authorize the payment"),
 	metric.WithExplicitBucketBoundaries(secondsBuckets...))
 ordersCreated, _ := meter.Int64Counter("checkout.orders.created", metric.WithUnit("{order}"))
 _, _ = meter.Int64ObservableGauge("checkout.pool.connections.used", metric.WithUnit("{connection}"),
@@ -129,7 +129,7 @@ sdkmetric.NewMeterProvider(
 )
 ```
 
-**Temporality:** `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` ou `otlpmetricgrpc.WithTemporalitySelector`.
+**Temporality:** `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` or `otlpmetricgrpc.WithTemporalitySelector`.
 
 ## 6. Traces
 
@@ -150,7 +150,7 @@ func AuthorizePayment(ctx context.Context, o Order) error {
 }
 ```
 
-**Propagação manual (fila):**
+**Manual propagation (queue):**
 
 ```go
 // producer
@@ -168,11 +168,11 @@ ctx, span := tracer.Start(context.Background(), "process orders",
 defer span.End()
 ```
 
-**Contexto:** em Go o contexto é explícito. **Toda** função que faz I/O recebe `ctx context.Context` e repassa; uma goroutine iniciada com `context.Background()` perde o trace. Use `go worker(ctx, …)`.
+**Context:** in Go the context is explicit. **Every** function that does I/O receives `ctx context.Context` and passes it on; a goroutine started with `context.Background()` loses the trace. Use `go worker(ctx, …)`.
 
 ## 7. Logs
 
-`log/slog` com contexto (`slog.InfoContext(ctx, …)`) e um handler que extrai `trace_id`/`span_id`:
+`log/slog` with context (`slog.InfoContext(ctx, …)`) and a handler that extracts `trace_id`/`span_id`:
 
 ```go
 type traceHandler struct{ slog.Handler }
@@ -188,20 +188,20 @@ logger := slog.New(traceHandler{slog.NewJSONHandler(os.Stdout, nil)})
 logger.ErrorContext(ctx, "payment failed", "order.id", o.ID, "error.type", "timeout")
 ```
 
-Envio via OTLP: bridge `go.opentelemetry.io/contrib/bridges/otelslog` com o SDK de logs (confira a estabilidade). Padrão em projeto novo: JSON no stdout + `filelog`.
+Sending through OTLP: the `go.opentelemetry.io/contrib/bridges/otelslog` bridge with the logs SDK (check its stability). Default for a new project: JSON on stdout + `filelog`.
 
-## 8. Erros
+## 8. Errors
 
-- Handler HTTP: middleware que captura `panic` (`recover`), registra no span, loga uma vez e responde 500.
-- `error.type`: Go não tem classes; use o tipo concreto (`fmt.Sprintf("%T", err)` após `errors.As` para tipos conhecidos) ou valores fixos do domínio (`timeout`, `"503"`). Nunca `err.Error()`.
-- `context.DeadlineExceeded` → `timeout`; `context.Canceled` → cancelamento (fora do SLI).
+- HTTP handler: middleware that catches `panic` (`recover`), records on the span, logs once and responds 500.
+- `error.type`: Go has no classes; use the concrete type (`fmt.Sprintf("%T", err)` after `errors.As` for known types) or fixed domain values (`timeout`, `"503"`). Never `err.Error()`.
+- `context.DeadlineExceeded` → `timeout`; `context.Canceled` → cancellation (outside the SLI).
 
-## 9. Convivência com o que já existe
+## 9. Coexisting with what is already there
 
-- `client_golang` (Prometheus): mantenha; métricas novas no padrão existente. Para enviar as métricas OTel ao mesmo endpoint `/metrics`, há o exporter `go.opentelemetry.io/otel/exporters/prometheus`.
-- `dd-trace-go`: não instrumente o mesmo handler com os dois; use o modo OTel do dd-trace ou migre por etapas.
+- `client_golang` (Prometheus): keep it; new metrics follow the existing standard. To send the OTel metrics to the same `/metrics` endpoint, there is the `go.opentelemetry.io/otel/exporters/prometheus` exporter.
+- `dd-trace-go`: do not instrument the same handler with both; use dd-trace's OTel mode or migrate in stages.
 
-## 10. Desligar com segurança
+## 10. Shutting down safely
 
 ```go
 shutdown, err := telemetry.Setup(ctx)
@@ -209,10 +209,10 @@ shutdown, err := telemetry.Setup(ctx)
 ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 defer cancel()
 <-ctx.Done()
-_ = shutdown(context.Background())   // flush de spans e métricas
+_ = shutdown(context.Background())   // flushes spans and metrics
 ```
 
-## 11. Testes
+## 11. Tests
 
 ```go
 import "go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -226,27 +226,27 @@ func TestAuthorize(t *testing.T) {
 	if spans[0].Name() != "checkout.payment.authorize" { t.Fatal(spans[0].Name()) }
 }
 
-// métricas
+// metrics
 reader := sdkmetric.NewManualReader()
 mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 var rm metricdata.ResourceMetrics
 _ = reader.Collect(ctx, &rm)
 ```
 
-## 12. Armadilhas
+## 12. Pitfalls
 
-- **Sem `ctx` = sem trace.** Goroutines, callbacks e funções sem `ctx` quebram a árvore.
-- **`span.End()` esquecido** em caminho de erro: use `defer`.
-- `http.route` vazio ou com path cru se o wrapper não conhece a rota (seção 4).
-- `otelhttp.NewTransport` em cliente usado para terceiros propaga `traceparent` para fora.
-- Histograma sem buckets explícitos usa os padrões em ms — com unidade `s`, defina buckets.
+- **No `ctx` = no trace.** Goroutines, callbacks and functions without `ctx` break the tree.
+- **Forgotten `span.End()`** on an error path: use `defer`.
+- `http.route` empty or with the raw path if the wrapper does not know the route (section 4).
+- `otelhttp.NewTransport` on a client used for third parties propagates `traceparent` outside.
+- A histogram without explicit buckets uses the defaults in ms — with unit `s`, define buckets.
 
-## 13. Verificar localmente
+## 13. Verify locally
 
-Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+For one specific metric, follow the six steps in `metrics.md` §12 (exists → name/type/unit → distribution → tags → value moves → reaches the backend); the commands below cover steps 1–5.
 
 ```bash
 OTEL_SERVICE_NAME=checkout OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 OTEL_EXPORTER_OTLP_INSECURE=true go run ./cmd/server
 ```
 
-Com a stack local (`docker-compose.observability.yaml`) no ar, faça uma requisição e confira o trace e as métricas no Grafana local.
+With the local stack (`docker-compose.observability.yaml`) up, make a request and check the trace and the metrics in the local Grafana.

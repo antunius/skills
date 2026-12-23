@@ -1,0 +1,29 @@
+{
+  "id": "7f3c2a10-0003-4c3e-9a51-000000000001",
+  "name": "shipping-slow-lognormal",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/quotes"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "jsonBody": {
+      "amount": 25.90,
+      "deliveryDays": 3,
+      "serviceLevel": "STANDARD",
+      "carrier": "Example Carrier"
+    },
+    "delayDistribution": {
+      "type": "lognormal",
+      "median": 1500,
+      "sigma": 0.5
+    }
+  },
+  "metadata": {
+    "description": "Slow with a realistic long tail: median 1.5 s, p99 close to 5 s. Tests read timeout, the circuit breaker's slow-call and bulkhead."
+  }
+}

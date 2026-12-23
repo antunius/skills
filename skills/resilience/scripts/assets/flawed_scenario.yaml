@@ -1,12 +1,12 @@
-# Cenário com problemas (chaos.py scenario validate → exit 1):
-# hipótese sem número, sem abort, POST sem invariants e um tipo de falha desconhecido.
-name: frete-lento-ruim
+# Scenario with problems (chaos.py scenario validate → exit 1):
+# hypothesis without a number, no abort, POST without invariants and an unknown fault type.
+name: shipping-slow-bad
 maturity: L2
 target: http://localhost:8080
-hypothesis: "O checkout aguenta o frete lento"
+hypothesis: "Checkout holds up with slow shipping"
 faults:
   - type: toxic
-    proxy: frete
+    proxy: shipping
     toxic: latency
     attributes: {latency: 3000}
   - type: network-partition
@@ -14,7 +14,7 @@ faults:
 load:
   method: POST
   path: /checkout
-  body: {pedidoId: p-1}
+  body: {orderId: p-1}
   requests: 100
   concurrency: 10
 assertions:

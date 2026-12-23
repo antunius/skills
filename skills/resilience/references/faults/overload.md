@@ -1,12 +1,12 @@
-# Sobrecarga e falha em cascata
+# Overload and cascading failure
 
-Sobrecarga é quando o serviço recebe mais trabalho do que consegue terminar. O perigo não é ficar lento: é que, sem limite, ele aceita tudo, enfileira, cada requisição demora mais, os clientes desistem e refazem, e o serviço passa a gastar 100% da capacidade em trabalho que ninguém mais espera (goodput zero com CPU no máximo). A defesa é recusar cedo e barato, limitar filas e fazer o tempo de quem chama valer em toda a cadeia. Para medir capacidade sem falha, use k6/Gatling; aqui o foco é o comportamento **além** da capacidade.
+Overload is when the service receives more work than it can finish. The danger is not becoming slow: it is that, without a limit, it accepts everything, queues it, each request takes longer, the clients give up and redo, and the service ends up spending 100% of its capacity on work nobody is waiting for anymore (zero goodput with CPU at maximum). The defense is to refuse early and cheaply, limit queues and make the caller's time count along the whole chain. To measure capacity without failure, use k6/Gatling; here the focus is the behavior **beyond** capacity.
 
-## Pico de tráfego
+## Traffic spike
 
-**Sintoma:** p99 cresce sem limite; `tomcat_threads_busy_threads` no máximo; conexões esperando em `accept-count`; timeouts do cliente em todas as rotas; depois de o pico passar, o serviço demora para voltar (fila acumulada).
+**Symptom:** p99 grows without limit; `tomcat_threads_busy_threads` at maximum; connections waiting in `accept-count`; client timeouts on all routes; after the spike passes, the service takes a while to return (accumulated queue).
 
-**Como injetar:** carga acima da capacidade medida, com um recurso limitado para baratear o teste.
+**How to inject:** load above the measured capacity, with a limited resource to make the test cheaper.
 ```yaml
 faults:
   - type: docker
@@ -14,97 +14,97 @@ faults:
     container: app
     cpus: "0.5"
     restore_cpus: "2"
-load: {method: POST, path: /checkout, body: {pedidoId: p-1}, requests: 3000, concurrency: 300, client_timeout_s: 2, idempotency_key: unique}
+load: {method: POST, path: /checkout, body: {orderId: p-1}, requests: 3000, concurrency: 300, client_timeout_s: 2, idempotency_key: unique}
 assertions:
   expect_status: [200, 201, 503]
   max_p99_ms: 2000
 ```
 
-**O que quebra sem proteção:** Tomcat aceita até `max-connections` (8192) e enfileira em `accept-count` (100); todas as requisições ficam lentas em vez de algumas falharem rápido; com threads virtuais (`spring.threads.virtual.enabled: true`) não há nem o limite de 200 threads: o gargalo muda para o pool do Hikari ou para a dependência, sem proteção nenhuma.
+**What breaks without protection:** Tomcat accepts up to `max-connections` (8192) and queues in `accept-count` (100); all requests become slow instead of some failing fast; with virtual threads (`spring.threads.virtual.enabled: true`) there is not even the 200-thread limit: the bottleneck moves to the Hikari pool or to the dependency, with no protection at all.
 
-**Padrão correto:** load shedding: limite de concorrência na entrada e rejeição imediata com 503 + `Retry-After` quando cheio, preservando latência para quem entrou. Em Spring MVC, um `@Bulkhead` semáforo com `max-wait-duration: 0` (ou um filtro com `Semaphore.tryAcquire()`) nas rotas caras; rotas de health e baratas fora do limite. Priorize: rejeite primeiro o tráfego menos importante (relatórios, background) antes do checkout.
+**Correct pattern:** load shedding: a concurrency limit at the entry and immediate rejection with 503 + `Retry-After` when full, preserving latency for those who got in. In Spring MVC, a semaphore `@Bulkhead` with `max-wait-duration: 0` (or a filter with `Semaphore.tryAcquire()`) on the expensive routes; health and cheap routes outside the limit. Prioritize: reject the less important traffic first (reports, background) before checkout.
 
-**Erro comum ao aplicar:** rejeitar depois de já ter feito o trabalho caro (autenticação pesada, consulta ao banco); 503 sem `Retry-After` (o cliente refaz imediatamente); limite maior que o que o banco aguenta; aplicar o limite e manter um gateway com retry automático em 503 (a rejeição vira multiplicação, ver "Retry storm").
+**Common mistake when applying it:** rejecting after the expensive work has already been done (heavy authentication, database query); 503 without `Retry-After` (the client redoes immediately); a limit greater than what the database can take; applying the limit and keeping a gateway with automatic retry on 503 (the rejection becomes multiplication, see "Retry storm").
 
-**Como verificar:** sob o pico, as requisições aceitas mantêm p99 ≤ meta e as excedentes recebem 503 em poucos ms; ao fim da carga o p99 volta ao baseline imediatamente (sem fila acumulada).
+**How to verify:** under the spike, accepted requests keep p99 ≤ target and the excess ones receive 503 in a few ms; at the end of the load p99 returns to the baseline immediately (no accumulated queue).
 
 ## Retry storm
 
-**Sintoma:** uma falha curta da dependência vira minutos de indisponibilidade; o tráfego recebido pela dependência é múltiplo do tráfego dos usuários; picos sincronizados a cada N ms (retries sem jitter).
+**Symptom:** a short dependency failure becomes minutes of unavailability; the traffic received by the dependency is a multiple of the users' traffic; synchronized spikes every N ms (retries without jitter).
 
-**Como injetar:** dependência com erro intermitente e clientes com retry em várias camadas; meça a amplificação no WireMock.
+**How to inject:** dependency with an intermittent error and clients with retry in several layers; measure the amplification in WireMock.
 ```yaml
 faults:
   - type: wiremock
     url: http://localhost:8089
     mapping:
-      request: {method: POST, urlPath: /cotacoes}
+      request: {method: POST, urlPath: /quotes}
       response: {status: 503}
-load: {method: POST, path: /checkout, body: {pedidoId: p-1}, requests: 100, concurrency: 20, retries: 2}
+load: {method: POST, path: /checkout, body: {orderId: p-1}, requests: 100, concurrency: 20, retries: 2}
 invariants:
-  - name: amplificação máxima de 3x na dependência
-    command: "curl -s -XPOST localhost:8089/__admin/requests/count -d '{\"method\":\"POST\",\"urlPath\":\"/cotacoes\"}' | sed 's/[^0-9]//g'"
+  - name: maximum amplification of 3x on the dependency
+    command: "curl -s -XPOST localhost:8089/__admin/requests/count -d '{\"method\":\"POST\",\"urlPath\":\"/quotes\"}' | sed 's/[^0-9]//g'"
     expect_max: 300
 ```
 
-**O que quebra sem proteção:** cliente (3 tentativas) × serviço com `@Retry` (3) × Feign `Retryer` (5) = 45 chamadas por ação do usuário; sem jitter, todos voltam no mesmo instante e a dependência que estava se recuperando cai de novo.
+**What breaks without protection:** client (3 attempts) × service with `@Retry` (3) × Feign `Retryer` (5) = 45 calls per user action; without jitter, everyone comes back at the same instant and the dependency that was recovering goes down again.
 
-**Padrão correto:** retry em **uma camada só**, a mais próxima da falha que conhece a idempotência (`patterns.md` Retry); backoff exponencial com jitter; orçamento de retry: circuit breaker abrindo pela taxa de falha corta os retries quando a falha deixa de ser transitória (inclua `CallNotPermittedException` no `ignore-exceptions` do retry, `java-spring.md` §3); servidor devolve `Retry-After` e o cliente respeita. Feign: desligue o `Retryer` (`Retryer.NEVER_RETRY`, o padrão do Spring Cloud OpenFeign) se o Resilience4j já tenta.
+**Correct pattern:** retry in **a single layer**, the one closest to the failure that knows about idempotency (`patterns.md` Retry); exponential backoff with jitter; retry budget: a circuit breaker opening on the failure rate cuts the retries when the failure stops being transient (include `CallNotPermittedException` in the retry's `ignore-exceptions`, `java-spring.md` §3); the server returns `Retry-After` and the client respects it. Feign: turn off the `Retryer` (`Retryer.NEVER_RETRY`, the Spring Cloud OpenFeign default) if Resilience4j already retries.
 
-**Erro comum ao aplicar:** jitter "fixo" (mesmo atraso aleatório sorteado uma vez na subida); retry também no service mesh/ingress sem ninguém saber; inverter a ordem dos aspects (CB por fora do retry, mexendo em `retryAspectOrder`/`circuitBreakerAspectOrder`): o CB passa a contar só o resultado final e demora 3× mais para abrir.
+**Common mistake when applying it:** "fixed" jitter (the same random delay drawn once at startup); retry also in the service mesh/ingress without anyone knowing; inverting the aspect order (CB outside the retry, by changing `retryAspectOrder`/`circuitBreakerAspectOrder`): the CB then counts only the final result and takes 3× longer to open.
 
-**Como verificar:** invariante de amplificação ≤ `max-attempts` × requisições (aqui, `retries` do cliente já simula a camada externa: o serviço não deveria somar outra); depois do `finally`, a dependência volta sem novo pico.
+**How to verify:** amplification invariant ≤ `max-attempts` × requests (here, the client's `retries` already simulates the outer layer: the service should not add another); after `finally`, the dependency comes back without a new spike.
 
-## Fila de threads crescendo
+## Growing thread queue
 
-**Sintoma:** memória sobe devagar durante o incidente; `executor_queued_tasks` (Micrometer) crescendo; trabalho executado minutos depois de pedido; OOM no fim.
+**Symptom:** memory rises slowly during the incident; `executor_queued_tasks` (Micrometer) growing; work executed minutes after being requested; OOM at the end.
 
-**Como injetar:** carga em rota que delega para `@Async`/`ThreadPoolTaskExecutor` com o processamento lento.
+**How to inject:** load on a route that delegates to `@Async`/`ThreadPoolTaskExecutor` with slow processing.
 ```yaml
 faults:
   - type: chaos-monkey
     actuator: http://localhost:8080/actuator/chaosmonkey
     assaults: {level: 1, latencyActive: true, latencyRangeStart: 2000, latencyRangeEnd: 3000}
     watchers: {service: true}
-load: {method: POST, path: /notificacoes, body: {usuarioId: u-1}, requests: 2000, concurrency: 50}
+load: {method: POST, path: /notifications, body: {userId: u-1}, requests: 2000, concurrency: 50}
 ```
 
-**O que quebra sem proteção:** `spring.task.execution.pool.queue-capacity` padrão é ilimitado (`Integer.MAX_VALUE`) e com fila ilimitada o pool nunca passa de `core-size`; `Executors.newFixedThreadPool` também usa fila ilimitada. Tudo é aceito, nada termina a tempo.
+**What breaks without protection:** the default `spring.task.execution.pool.queue-capacity` is unbounded (`Integer.MAX_VALUE`) and with an unbounded queue the pool never goes beyond `core-size`; `Executors.newFixedThreadPool` also uses an unbounded queue. Everything is accepted, nothing finishes on time.
 
-**Padrão correto:** filas limitadas com política de rejeição explícita (`queue-capacity` finito; `RejectedExecutionException` → 503, ou `CallerRunsPolicy` para backpressure natural em quem submete); trabalho que precisa sobreviver vai para Kafka/tabela, não fila em memória; consumidores com backpressure (`messaging.md` "Consumer lag").
+**Correct pattern:** bounded queues with an explicit rejection policy (finite `queue-capacity`; `RejectedExecutionException` → 503, or `CallerRunsPolicy` for natural backpressure on the submitter); work that must survive goes to Kafka/a table, not an in-memory queue; consumers with backpressure (`messaging.md` "Consumer lag").
 
-**Erro comum ao aplicar:** `CallerRunsPolicy` num executor usado pela thread do Tomcat sem perceber que a requisição HTTP passa a executar o trabalho inteiro; fila limitada sem métrica (rejeição silenciosa).
+**Common mistake when applying it:** `CallerRunsPolicy` in an executor used by the Tomcat thread without realizing that the HTTP request ends up executing the whole work; a bounded queue without a metric (silent rejection).
 
-**Como verificar:** `executor_queued_tasks` ≤ capacidade durante a falha; requisições excedentes recebem 503 rápido; heap estável.
+**How to verify:** `executor_queued_tasks` ≤ capacity during the failure; excess requests receive 503 fast; stable heap.
 
-## Dependência lenta virando cascata
+## Slow dependency turning into a cascade
 
-**Sintoma:** serviço C fica lento; B, que chama C, fica lento; A, que chama B, cai. O alerta dispara em A, que não tem culpa. Traces mostram tempo esperando em cada salto.
+**Symptom:** service C becomes slow; B, which calls C, becomes slow; A, which calls B, goes down. The alert fires on A, which is not to blame. Traces show time waiting at each hop.
 
-**Como injetar:** latência na dependência mais funda, com a cadeia inteira no compose; assertions na ponta.
+**How to inject:** latency on the deepest dependency, with the whole chain in compose; assertions at the edge.
 ```yaml
 faults:
   - type: toxic
-    proxy: servico-c
+    proxy: service-c
     toxic: latency
     attributes: {latency: 5000}
-load: {method: GET, path: /a/resumo, requests: 300, concurrency: 30, client_timeout_s: 3}
+load: {method: GET, path: /a/summary, requests: 300, concurrency: 30, client_timeout_s: 3}
 assertions: {max_p99_ms: 1500, max_error_rate: 0.05}
 ```
 
-**O que quebra sem proteção:** timeouts maiores conforme se desce na cadeia (A espera 3 s, B espera 5 s por C): B continua trabalhando para requisições que A já abandonou; cada nível segura threads e conexões.
+**What breaks without protection:** timeouts that grow as you go down the chain (A waits 3 s, B waits 5 s for C): B keeps working for requests A has already abandoned; each level holds threads and connections.
 
-**Padrão correto:** timeouts propagados (deadline): a borda define o orçamento e repassa o tempo restante (header como `X-Request-Deadline` com instante absoluto, ou `grpc-timeout`); cada salto usa `min(timeout local, deadline - agora - margem)` e não inicia trabalho se o deadline já passou. Timeouts decrescentes ao descer na cadeia; bulkhead + CB por dependência em cada salto (`http-dependency.md`); fallback na camada que tem degradação aceitável.
+**Correct pattern:** propagated timeouts (deadline): the edge defines the budget and passes on the remaining time (a header such as `X-Request-Deadline` with an absolute instant, or `grpc-timeout`); each hop uses `min(local timeout, deadline - now - margin)` and does not start work if the deadline has already passed. Timeouts decreasing as you go down the chain; bulkhead + CB per dependency at each hop (`http-dependency.md`); fallback at the layer that has an acceptable degradation.
 
-**Erro comum ao aplicar:** deadline relativo (`timeout: 2s`) repassado sem descontar o tempo já gasto; propagar deadline e ignorá-lo no banco (a query segue até o `statement_timeout`); timeouts iguais em todos os níveis (o de cima expira junto com o de baixo e nenhum consegue dar fallback).
+**Common mistake when applying it:** a relative deadline (`timeout: 2s`) passed on without discounting the time already spent; propagating the deadline and ignoring it in the database (the query goes on until `statement_timeout`); equal timeouts at every level (the upper one expires together with the lower one and neither manages to fall back).
 
-**Como verificar:** p99 de A ≤ orçamento com C lento; B para de chamar C após o deadline (contagem no proxy/WireMock cai); A responde degradado em vez de erro.
+**How to verify:** A's p99 ≤ budget with C slow; B stops calling C after the deadline (count at the proxy/WireMock drops); A responds degraded instead of with an error.
 
-## Resumo
+## Summary
 
-| Falha | Injetor | Padrão | Erro comum |
+| Failure | Injector | Pattern | Common mistake |
 |---|---|---|---|
-| Pico de tráfego | carga acima da capacidade + `docker limit cpus` | load shedding (503 + `Retry-After`), bulkhead semáforo na entrada | rejeitar depois do trabalho caro |
-| Retry storm | WireMock 503 + retries em camadas | retry numa camada, jitter, CB como orçamento, `Retry-After` | retry também no gateway/mesh |
-| Fila crescendo | Chaos Monkey latência em `@Async` | filas limitadas + rejeição explícita | `queue-capacity` padrão ilimitado |
-| Cascata | toxic `latency` na dependência funda | deadline propagado, timeouts decrescentes, bulkhead + CB por salto | deadline relativo sem descontar |
+| Traffic spike | load above capacity + `docker limit cpus` | load shedding (503 + `Retry-After`), semaphore bulkhead at the entry | rejecting after the expensive work |
+| Retry storm | WireMock 503 + retries in layers | retry in one layer, jitter, CB as the budget, `Retry-After` | retry also in the gateway/mesh |
+| Growing queue | Chaos Monkey latency on `@Async` | bounded queues + explicit rejection | unbounded default `queue-capacity` |
+| Cascade | toxic `latency` on the deep dependency | propagated deadline, decreasing timeouts, bulkhead + CB per hop | relative deadline without discounting |

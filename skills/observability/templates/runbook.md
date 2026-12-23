@@ -1,52 +1,52 @@
-# Runbook: <NomeDoAlerta>
+# Runbook: <AlertName>
 
 | | |
 |---|---|
-| **Alerta** | `<NomeDoAlerta>` (regra em `observability/alerts/<arquivo>`) |
-| **Severidade** | <page \| ticket> |
-| **Dono** | <time> · escala: <link da escala de plantão> |
-| **SLO relacionado** | <`observability/slo/<jornada>.yaml`> — meta <99,5%> em 28 dias |
+| **Alert** | `<AlertName>` (rule in `observability/alerts/<file>`) |
+| **Severity** | <page \| ticket> |
+| **Owner** | <team> · rotation: <link to the on-call schedule> |
+| **Related SLO** | <`observability/slo/<journey>.yaml`> — target <99.5%> over 28 days |
 | **Dashboard** | <link> |
-| **Última revisão** | <AAAA-MM-DD> por <nome> |
+| **Last reviewed** | <YYYY-MM-DD> by <name> |
 
-## O que significa
+## What it means
 
-<Uma frase para quem nunca viu este alerta. Ex.: "O checkout está falhando para mais de 7% das requisições
-há pelo menos 1 hora e continua falhando nos últimos 5 minutos — nesse ritmo, o error budget do mês acaba em ~2 dias.">
+<One sentence for someone who has never seen this alert. E.g. "Checkout has been failing for more than 7% of requests
+for at least 1 hour and is still failing in the last 5 minutes — at this pace, the month's error budget runs out in ~2 days.">
 
-## Impacto no usuário
+## User impact
 
-<Quem é afetado e como. Ex.: "Clientes não conseguem finalizar compras; parte vê erro 500 no pagamento.">
+<Who is affected and how. E.g. "Customers cannot complete purchases; some see a 500 error at payment.">
 
-## Primeiras checagens (5 minutos)
+## First checks (5 minutes)
 
-1. **Dashboard do serviço** (<link>): a taxa de erro é de um `error.type` só ou de vários? Começou junto com um deploy (marcação azul)?
-2. **Dependências** (painel "RED das dependências"): alguma dependência crítica com erro ou latência alta?
-3. **Traces de exemplo** (<link para o Explore/Tempo com filtro `status=error` e rota>): onde o erro nasce?
-4. **Logs** (<link com filtro `service_name` + `severity=ERROR`>): mensagem e `error.type` predominantes.
+1. **Service dashboard** (<link>): is the error rate from a single `error.type` or several? Did it start together with a deploy (blue annotation)?
+2. **Dependencies** ("Outbound dependencies" row): any critical dependency with errors or high latency?
+3. **Example traces** (<link to Explore/Tempo filtered by `status=error` and route>): where does the error originate?
+4. **Logs** (<link filtered by `service_name` + `severity=ERROR`>): predominant message and `error.type`.
 
-## Hipóteses comuns → ação
+## Common hypotheses → action
 
-| Sinal | Provável causa | Ação |
+| Signal | Probable cause | Action |
 |---|---|---|
-| Começou num deploy | regressão | rollback (<comando/link>) |
-| `error.type` = `503` da dependência X | X fora ou degradada | ver status de X; ativar fallback/flag <nome> |
-| `error.type` = `timeout` + latência do banco alta | banco saturado | ver dashboard do banco; <ação> |
-| Só um `tenant.tier`/região | problema localizado | <ação> |
+| Started with a deploy | regression | rollback (<command/link>) |
+| `error.type` = `503` from dependency X | X down or degraded | check the status of X; enable fallback/flag <name> |
+| `error.type` = `timeout` + high database latency | saturated database | check the database dashboard; <action> |
+| Only one `tenant.tier`/region | localized problem | <action> |
 
-## Mitigação
+## Mitigation
 
-- <Rollback: comando ou link do pipeline>
-- <Desligar feature flag: nome e onde>
-- <Escalar réplicas / failover: comando>
+- <Rollback: command or pipeline link>
+- <Turn off feature flag: name and where>
+- <Scale replicas / failover: command>
 
-## Escalonamento
+## Escalation
 
-- Sem melhora em <15> minutos → <secundário / time da dependência / gestor>.
-- Incidente com impacto amplo → <processo de incidente, canal>.
+- No improvement in <15> minutes → <secondary / dependency's team / manager>.
+- Incident with broad impact → <incident process, channel>.
 
-## Histórico
+## History
 
-| Data | Causa | Ação | Postmortem |
+| Date | Cause | Action | Postmortem |
 |---|---|---|---|
-| <AAAA-MM-DD> | <…> | <…> | <link> |
+| <YYYY-MM-DD> | <…> | <…> | <link> |

@@ -1,30 +1,30 @@
-# Ambiente LOCAL para injetar falhas (L2). Não é produção.
-# Copie para resilience/docker-compose.chaos.yaml junto com toxiproxy.json e wiremock/mappings/.
+# LOCAL environment to inject failures (L2). Not production.
+# Copy to resilience/docker-compose.chaos.yaml together with toxiproxy.json and wiremock/mappings/.
 #
 #   docker compose -f resilience/docker-compose.chaos.yaml up -d
-#   python scripts/chaos.py scenario run resilience/scenarios/http-latencia.yaml
+#   python scripts/chaos.py scenario run resilience/scenarios/http-latency.yaml
 #
-# Topologia (as dependências ficam ATRÁS do Toxiproxy; a app fala com o proxy, nunca direto):
+# Topology (the dependencies sit BEHIND Toxiproxy; the app talks to the proxy, never directly):
 #
-#   app ──► toxiproxy:8666  (proxy "frete")    ──► wiremock:8080
+#   app ──► toxiproxy:8666  (proxy "shipping") ──► wiremock:8080
 #   app ──► toxiproxy:15432 (proxy "postgres") ──► postgres:5432
 #   app ──► toxiproxy:16379 (proxy "redis")    ──► redis:6379
-#   app ──► kafka:19092 (direto; ver a ressalva do advertised listener no serviço kafka)
-#   cliente (chaos.py) ──► toxiproxy:18080 (proxy "app") ──► app:8080   (só no cenário timeout-cliente-com-retry)
+#   app ──► kafka:19092 (direct; see the advertised listener caveat in the kafka service)
+#   client (chaos.py) ──► toxiproxy:18080 (proxy "app") ──► app:8080   (only in the client-timeout-with-retry scenario)
 #
-# Como apontar a app para o proxy:
-#   App rodando na máquina (IDE, mvn spring-boot:run): use o profile "chaos" (application-chaos.yaml),
-#     que aponta para localhost:8666 / localhost:15432 / localhost:16379.
-#   App rodando em contêiner: descomente o serviço "app" no fim deste arquivo; ele sobrescreve as URLs
-#     com os nomes da rede (toxiproxy:8666, toxiproxy:15432, ...).
+# How to point the app to the proxy:
+#   App running on the host (IDE, mvn spring-boot:run): use the "chaos" profile (application-chaos.yaml),
+#     which points to localhost:8666 / localhost:15432 / localhost:16379.
+#   App running in a container: uncomment the "app" service at the end of this file; it overrides the URLs
+#     with the network names (toxiproxy:8666, toxiproxy:15432, ...).
 #
-# Portas publicadas:
-#   8474  API do Toxiproxy (o chaos.py usa)     8089  WireMock (admin em /__admin)
-#   8666  frete via proxy                       15432 Postgres via proxy    16379 Redis via proxy
-#   5432  Postgres DIRETO (só para invariantes/psql; a app NÃO deve usar)
-#   6379  Redis DIRETO (idem)                   9092  Kafka para quem roda na máquina
-# Tudo só em 127.0.0.1: nada fica exposto na rede.
-# FIXE as versões das imagens no projeto (as tags abaixo são ponto de partida). # AJUSTE
+# Published ports:
+#   8474  Toxiproxy API (chaos.py uses it)      8089  WireMock (admin at /__admin)
+#   8666  shipping through the proxy            15432 Postgres through the proxy    16379 Redis through the proxy
+#   5432  Postgres DIRECT (only for invariants/psql; the app must NOT use it)
+#   6379  Redis DIRECT (same)                   9092  Kafka for whoever runs on the host
+# Everything on 127.0.0.1 only: nothing is exposed on the network.
+# PIN the image versions in the project (the tags below are a starting point). # ADJUST
 
 name: resilience-chaos
 
@@ -32,20 +32,20 @@ services:
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:${TOXIPROXY_VERSION:-2.9.0}
     container_name: chaos-toxiproxy
-    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]   # carrega os proxies na subida
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]   # loads the proxies on startup
     volumes:
       - ./toxiproxy.json:/config/toxiproxy.json:ro
     ports:
-      - "127.0.0.1:8474:8474"     # API de controle
-      - "127.0.0.1:8666:8666"     # frete
+      - "127.0.0.1:8474:8474"     # control API
+      - "127.0.0.1:8666:8666"     # shipping
       - "127.0.0.1:15432:15432"   # postgres
       - "127.0.0.1:16379:16379"   # redis
-      # Proxy "app" (cliente -> app). Serve ao cenário "timeout do cliente com sucesso no servidor":
-      # o load do chaos.py aponta para localhost:18080 e um toxic latency/timeout na RESPOSTA (downstream)
-      # faz o cliente desistir enquanto a app termina o efeito; o cliente refaz e a idempotência é testada.
-      # O upstream é app:8080, então exige a app no compose (serviço "app" abaixo). App rodando na máquina:
-      # troque o upstream no toxiproxy.json para host.docker.internal:8080 (no Linux, adicione
-      # extra_hosts: ["host.docker.internal:host-gateway"] neste serviço).
+      # Proxy "app" (client -> app). Used by the "client timeout with success on the server" scenario:
+      # chaos.py's load points to localhost:18080 and a latency/timeout toxic on the RESPONSE (downstream)
+      # makes the client give up while the app finishes the effect; the client redoes it and idempotency is tested.
+      # The upstream is app:8080, so it requires the app in compose ("app" service below). App running on the host:
+      # change the upstream in toxiproxy.json to host.docker.internal:8080 (on Linux, add
+      # extra_hosts: ["host.docker.internal:host-gateway"] to this service).
       - "127.0.0.1:18080:18080"   # app
     depends_on: [wiremock, postgres, redis]
     networks: [chaos]
@@ -54,13 +54,13 @@ services:
     image: wiremock/wiremock:${WIREMOCK_VERSION:-3.9.1}
     container_name: chaos-wiremock
     command: ["--disable-banner"]
-    # Só o stub "ok" é carregado na subida. Os stubs de falha (503, lento, 429, truncado, contrato) têm
-    # prioridade maior e são criados/apagados pelo chaos.py (faults[].mapping_file) durante o experimento.
-    # Se montar o diretório inteiro, os stubs de falha ganham do "ok" o tempo todo.
+    # Only the "ok" stub is loaded on startup. The failure stubs (503, slow, 429, truncated, contract) have
+    # higher priority and are created/deleted by chaos.py (faults[].mapping_file) during the experiment.
+    # If you mount the whole directory, the failure stubs beat the "ok" one all the time.
     volumes:
-      - ./wiremock/mappings/frete-ok.json:/home/wiremock/mappings/frete-ok.json:ro
-      # cenários saga-*: descomente
-      # - ./wiremock/mappings/saga-parceiros-ok.json:/home/wiremock/mappings/saga-parceiros-ok.json:ro
+      - ./wiremock/mappings/shipping-ok.json:/home/wiremock/mappings/shipping-ok.json:ro
+      # saga-* scenarios: uncomment
+      # - ./wiremock/mappings/saga-partners-ok.json:/home/wiremock/mappings/saga-partners-ok.json:ro
     ports:
       - "127.0.0.1:8089:8080"
     networks: [chaos]
@@ -69,7 +69,7 @@ services:
     image: postgres:${POSTGRES_VERSION:-16-alpine}
     container_name: chaos-postgres
     environment:
-      POSTGRES_DB: app          # AJUSTE: nome do banco, usuário e senha do projeto
+      POSTGRES_DB: app          # ADJUST: the project's database name, user and password
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
     ports:
@@ -91,19 +91,19 @@ services:
   kafka:
     image: apache/kafka:${KAFKA_VERSION:-3.8.0}
     container_name: chaos-kafka
-    # KRaft (sem ZooKeeper), um nó que é broker e controller.
+    # KRaft (no ZooKeeper), one node that is both broker and controller.
     #
-    # RESSALVA DO ADVERTISED LISTENER: o cliente Kafka só usa o bootstrap para buscar metadados; depois
-    # conecta no endereço ANUNCIADO pelo broker. Por isso:
-    #   - quem está na rede do compose usa kafka:19092 (listener PLAINTEXT);
-    #   - quem está na máquina usa localhost:9092 (listener PLAINTEXT_HOST).
-    # Colocar o Kafka atrás do Toxiproxy exige anunciar o endereço do PROXY (ex.: toxiproxy:19093) num
-    # listener próprio e criar o proxy "kafka" no toxiproxy.json; senão o cliente pula o proxy depois do
-    # bootstrap e o toxic não tem efeito. Mais simples: falhe o Kafka com docker stop/pause (faults[].type: docker).
+    # ADVERTISED LISTENER CAVEAT: the Kafka client only uses the bootstrap to fetch metadata; then it
+    # connects to the address ANNOUNCED by the broker. Therefore:
+    #   - whoever is on the compose network uses kafka:19092 (PLAINTEXT listener);
+    #   - whoever is on the host uses localhost:9092 (PLAINTEXT_HOST listener).
+    # Putting Kafka behind Toxiproxy requires announcing the PROXY's address (e.g. toxiproxy:19093) on its
+    # own listener and creating the "kafka" proxy in toxiproxy.json; otherwise the client skips the proxy after the
+    # bootstrap and the toxic has no effect. Simpler: make Kafka fail with docker stop/pause (faults[].type: docker).
     #
-    # Ferramentas de linha de comando ficam em /opt/kafka/bin/*.sh nesta imagem. Os cenários usam
-    # "via: kcat" (instale o kcat na máquina); "via: docker:<contêiner>" espera kafka-console-producer no PATH
-    # (imagens confluentinc/cp-kafka).
+    # Command-line tools live in /opt/kafka/bin/*.sh in this image. The scenarios use
+    # "via: kcat" (install kcat on the host); "via: docker:<container>" expects kafka-console-producer on the PATH
+    # (confluentinc/cp-kafka images).
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: "broker,controller"
@@ -117,36 +117,36 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"   # cômodo no local; em ambientes reais, crie os tópicos (incl. *-dlt)
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"   # handy locally; in real environments, create the topics (incl. *-dlt)
     ports:
       - "127.0.0.1:9092:9092"
     networks: [chaos]
 
   # ---------------------------------------------------------------------------------------------
-  # Exemplo: a app no mesmo compose (necessário para os cenários com faults[].type: docker na app,
-  # como graceful-shutdown e consumer-morto-no-meio). Descomente e AJUSTE imagem/build, porta e nomes.
+  # Example: the app in the same compose (needed for the scenarios with faults[].type: docker on the app,
+  # such as graceful-shutdown and consumer-killed-midway). Uncomment and ADJUST image/build, port and names.
   #
   # app:
-  #   build: ..                                   # AJUSTE: ou image: minha-app:dev
-  #   container_name: chaos-app                   # os cenários usam este nome
+  #   build: ..                                   # ADJUST: or image: my-app:dev
+  #   container_name: chaos-app                   # the scenarios use this name
   #   environment:
-  #     SPRING_PROFILES_ACTIVE: chaos             # application-chaos.yaml (Chaos Monkey desligado até ser ativado)
-  #     # Dentro da rede, sobrescreva as URLs do profile (que apontam para localhost) com os nomes do compose:
+  #     SPRING_PROFILES_ACTIVE: chaos             # application-chaos.yaml (Chaos Monkey off until enabled)
+  #     # Inside the network, override the profile's URLs (which point to localhost) with the compose names:
   #     SPRING_DATASOURCE_URL: jdbc:postgresql://toxiproxy:15432/app
   #     SPRING_DATA_REDIS_HOST: toxiproxy
   #     SPRING_DATA_REDIS_PORT: 16379
   #     SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
-  #     FRETE_URL: http://toxiproxy:8666           # AJUSTE: a propriedade da URL do frete no projeto
+  #     SHIPPING_URL: http://toxiproxy:8666        # ADJUST: the project's property for the shipping URL
   #   ports:
   #     - "127.0.0.1:8080:8080"
-  #   stop_grace_period: 30s                      # > spring.lifecycle.timeout-per-shutdown-phase, senão o docker mata antes de drenar
+  #   stop_grace_period: 30s                      # > spring.lifecycle.timeout-per-shutdown-phase, otherwise docker kills it before it drains
   #   depends_on:
   #     postgres: { condition: service_healthy }
   #     toxiproxy: { condition: service_started }
   #     kafka: { condition: service_started }
   #   networks: [chaos]
   #
-  # Consumer separado (cenário consumer-morto-no-meio): mesmo bloco com container_name: chaos-worker.
+  # Separate consumer (consumer-killed-midway scenario): same block with container_name: chaos-worker.
 
 networks:
   chaos:

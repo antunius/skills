@@ -1,7 +1,7 @@
-# Provider de dashboards do Grafana (provisioning por arquivo).
-# Copie para observability/dashboards/grafana/provider.yaml e monte em provisioning/dashboards/.
-# Também lido por scripts/grafana_apply.py para saber a pasta dos dashboards.
-# Passo a passo: references/backends/prometheus-grafana.md, seção 6.1.
+# Grafana dashboard provider (file provisioning).
+# Copy to observability/dashboards/grafana/provider.yaml and mount in provisioning/dashboards/.
+# Also read by scripts/grafana_apply.py to find the dashboards' folder.
+# Step by step: references/backends/prometheus-grafana.md, section 6.1.
 apiVersion: 1
 providers:
   - name: checkout
@@ -9,8 +9,8 @@ providers:
     folder: Checkout
     folderUid: checkout
     type: file
-    disableDeletion: true          # remover o JSON não apaga o dashboard
-    allowUiUpdates: false          # edições na UI não sobrevivem; mude o JSON versionado
-    updateIntervalSeconds: 30      # o Grafana relê os arquivos sozinho
+    disableDeletion: true          # removing the JSON does not delete the dashboard
+    allowUiUpdates: false          # UI edits do not survive; change the versioned JSON
+    updateIntervalSeconds: 30      # Grafana rereads the files by itself
     options:
       path: /var/lib/grafana/dashboards/checkout

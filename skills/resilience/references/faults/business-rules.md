@@ -1,108 +1,108 @@
-# Regras de negócio sob falha
+# Business rules under failure
 
-A falha técnica só importa pelo que faz com o negócio. Um retry, um duplo clique, uma reentrega do Kafka ou duas requisições simultâneas devolvem 200 e deixam o estado errado: cliente cobrado duas vezes, estoque negativo, saldo que não bate com os lançamentos. Nada disso aparece em taxa de erro. Por isso todo cenário deste arquivo **declara invariantes** (`invariants:` do cenário, `experiments.md` §2) e a hipótese só é confirmada se elas valerem depois da carga e do desfazer.
+The technical failure only matters for what it does to the business. A retry, a double click, a Kafka redelivery or two simultaneous requests return 200 and leave the wrong state: customer charged twice, negative stock, balance that does not match the entries. None of this shows up in the error rate. That is why every scenario in this file **declares invariants** (`invariants:` in the scenario, `experiments.md` §2) and the hypothesis is only confirmed if they hold after the load and the undo.
 
-Como escrever uma invariante boa:
+How to write a good invariant:
 
-| Regra | Exemplo |
+| Rule | Example |
 |---|---|
-| Conta o estado, não a resposta | `select count(*) from cobranca where pedido_id = 'p-1'` = 1, não "todas as respostas 201" |
-| Usa uma chave fixa da carga | o `body` do cenário usa `pedidoId: p-1` para dar para consultar depois |
-| Checa conservação, não só limite | `estoque + reservas = estoque inicial` pega lost update que não fica negativo |
-| Roda depois que o assíncrono alcança | consumer/relay: `command` com espera (`sleep 5; psql …`) |
-| Começa de um estado conhecido | `command` de setup no início de `faults` (sem `undo`) que reseta as linhas da chave usada |
+| Counts the state, not the response | `select count(*) from charge where order_id = 'p-1'` = 1, not "all responses 201" |
+| Uses a fixed key from the load | the scenario's `body` uses `orderId: p-1` so it can be queried afterwards |
+| Checks conservation, not only a limit | `stock + reservations = initial stock` catches a lost update that does not go negative |
+| Runs after the asynchronous side catches up | consumer/relay: `command` with a wait (`sleep 5; psql …`) |
+| Starts from a known state | setup `command` at the start of `faults` (without `undo`) that resets the rows of the key used |
 
-## Request duplicado (duplo clique, retry do cliente, retry do gateway)
+## Duplicate request (double click, client retry, gateway retry)
 
-**Sintoma:** dois pedidos/cobranças/transferências idênticos com segundos de diferença; reclamação "cobrou duas vezes"; correlação com timeouts no app mobile ou com retries do gateway/ingress.
+**Symptom:** two identical orders/charges/transfers seconds apart; "I was charged twice" complaint; correlation with timeouts in the mobile app or with gateway/ingress retries.
 
-**Como injetar:** a própria carga: o mesmo POST N vezes em paralelo. Rode duas vezes: `idempotency_key: none` (o antes, mostra o problema) e `idempotency_key: same` (o depois).
+**How to inject:** the load itself: the same POST N times in parallel. Run it twice: `idempotency_key: none` (the before, shows the problem) and `idempotency_key: same` (the after).
 ```yaml
 faults: []
 load:
   method: POST
-  path: /pedidos
+  path: /orders
   headers: {Content-Type: application/json}
-  body: {clienteId: c-1, carrinhoId: car-77, valor: 100}
+  body: {customerId: c-1, cartId: car-77, amount: 100}
   requests: 20
   concurrency: 20
   idempotency_key: same
 assertions:
   expect_status: [200, 201, 409]
 invariants:
-  - name: um pedido por carrinho
-    sql: "select count(*) from pedido where carrinho_id = 'car-77'"
+  - name: one order per cart
+    sql: "select count(*) from orders where cart_id = 'car-77'"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 1
 ```
 
-**O que quebra sem proteção:** 20 pedidos. Com "check-then-act" (`if (!repo.existsByCarrinhoId(id)) repo.save(...)`), as 20 threads leem "não existe" antes de qualquer uma gravar: ainda 20 (ou 2–5, o que é pior porque parece raro).
+**What breaks without protection:** 20 orders. With "check-then-act" (`if (!repo.existsByCartId(id)) repo.save(...)`), the 20 threads read "does not exist" before any of them writes: still 20 (or 2–5, which is worse because it looks rare).
 
-**Padrão correto:** duas camadas complementares (`java-spring.md` §6, `templates/patterns/idempotency/`):
-1. **Idempotency-Key com a resposta armazenada.** Tabela `idempotency_key(key pk, request_hash, status, response_status, response_body, created_at)`. O `insert … on conflict do nothing` (ou o `DataIntegrityViolationException` da PK) é a trava. Em conflito: mesmo hash + `DONE` → devolve a resposta guardada (mesmo status e corpo); mesmo hash + `IN_PROGRESS` → 409 com `Retry-After`; hash diferente → 422. TTL de 24 h com limpeza.
-2. **Unique constraint na chave natural** (`unique(carrinho_id)` em `pedido`, `unique(pedido_id)` em `cobranca`). Pega o que a chave não pega: cliente que não manda a chave, ou manda uma nova por tentativa.
+**Correct pattern:** two complementary layers (`java-spring.md` §6, `templates/patterns/idempotency/`):
+1. **Idempotency-Key with the stored response.** Table `idempotency_key(key pk, request_hash, status, response_status, response_body, created_at)`. The `insert … on conflict do nothing` (or the PK's `DataIntegrityViolationException`) is the lock. On conflict: same hash + `DONE` → returns the stored response (same status and body); same hash + `IN_PROGRESS` → 409 with `Retry-After`; different hash → 422. TTL of 24 h with cleanup.
+2. **Unique constraint on the natural key** (`unique(cart_id)` on `orders`, `unique(order_id)` on `charge`). Catches what the key does not: a client that does not send the key, or sends a new one per attempt.
 
-Duas formas de posicionar o registro da chave, escolha consciente:
-- **Mesma transação do efeito:** o segundo insert com a mesma PK **espera** o primeiro commitar (o Postgres bloqueia no índice único) e então recebe o conflito e lê `DONE`. Simples e atômico; segura conexão enquanto espera.
-- **Transação própria antes do efeito:** libera rápido com 409, mas um crash deixa `IN_PROGRESS` para sempre: precisa de `locked_until` (lease) e de retomada.
+Two ways of positioning the key record, choose consciously:
+- **Same transaction as the effect:** the second insert with the same PK **waits** for the first one to commit (Postgres blocks on the unique index) and then gets the conflict and reads `DONE`. Simple and atomic; holds a connection while it waits.
+- **Its own transaction before the effect:** releases fast with 409, but a crash leaves `IN_PROGRESS` forever: it needs `locked_until` (lease) and resumption.
 
-**Erro comum ao aplicar:** checar "já existe?" e depois inserir (race); guardar a chave sem guardar a resposta (o retry recebe 409/erro em vez do pedido criado, e o cliente cria outro); aceitar a mesma chave com payload diferente; chave sem TTL; chave por usuário mas sem escopo (`key` sozinho como PK permite que um cliente colida com outro — use `(cliente_id, key)`); dedupe em memória/Redis sem persistir junto do efeito.
+**Common mistake when applying it:** checking "does it exist?" and then inserting (race); storing the key without storing the response (the retry gets a 409/error instead of the created order, and the client creates another one); accepting the same key with a different payload; a key without a TTL; a key without a scope (`key` alone as PK lets one client collide with another — use `(customer_id, key)`); dedupe in memory/Redis without persisting it together with the effect.
 
-**Como verificar:** com `same`: invariante = 1 e todas as respostas 2xx devolvem o mesmo `id`; com `none`: invariante = 1 pela unique de negócio (as outras recebem 409/422 tratado, não 500). Teste de integração com `CountDownLatch` (`java-spring.md` §10).
+**How to verify:** with `same`: invariant = 1 and all 2xx responses return the same `id`; with `none`: invariant = 1 through the business unique (the others get a handled 409/422, not a 500). Integration test with `CountDownLatch` (`java-spring.md` §10).
 
-## Timeout do cliente com sucesso no servidor
+## Client timeout with success on the server
 
-**Sintoma:** o cliente recebe timeout, refaz, e a operação acontece duas vezes; ou o cliente mostra "falhou" e o cliente final foi cobrado. É o caso mais traiçoeiro porque cada lado "fez o certo".
+**Symptom:** the client gets a timeout, redoes the request, and the operation happens twice; or the client shows "failed" and the end customer was charged. It is the most treacherous case because each side "did the right thing".
 
-**Como injetar:** coloque a **app** atrás de um proxy do Toxiproxy (`app`, ouvindo em 18080) e atrase só a resposta: a requisição chega, o servidor commita, a resposta demora mais que o timeout do cliente, que refaz.
+**How to inject:** put the **app** behind a Toxiproxy proxy (`app`, listening on 18080) and delay only the response: the request arrives, the server commits, the response takes longer than the client's timeout, and the client redoes it.
 ```yaml
-target: http://localhost:18080          # app via proxy "app" do Toxiproxy
+target: http://localhost:18080          # app through Toxiproxy's "app" proxy
 faults:
   - type: toxic
     proxy: app
     toxic: latency
-    stream: downstream                  # só a resposta atrasa; o efeito já aconteceu
+    stream: downstream                  # only the response is delayed; the effect has already happened
     attributes: {latency: 3000}
 load:
   method: POST
-  path: /pagamentos
-  body: {pedidoId: p-9, valor: 100}
+  path: /payments
+  body: {orderId: p-9, amount: 100}
   requests: 5
   concurrency: 1
   client_timeout_s: 1
   retries: 2
-  idempotency_key: same                 # compare com none
+  idempotency_key: same                 # compare with none
 assertions:
-  max_error_rate: 1.0                   # o cliente vai ver timeout; o que importa é a invariante
+  max_error_rate: 1.0                   # the client will see a timeout; what matters is the invariant
 invariants:
-  - name: uma cobrança para p-9
-    sql: "select count(*) from cobranca where pedido_id = 'p-9'"
+  - name: one charge for p-9
+    sql: "select count(*) from charge where order_id = 'p-9'"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 1
 ```
 
-**O que quebra sem proteção:** cada tentativa cria uma cobrança (até 15 aqui). Remover o retry não resolve: o cliente fica sem saber se pagou e o usuário clica de novo.
+**What breaks without protection:** each attempt creates a charge (up to 15 here). Removing the retry does not solve it: the client does not know whether it paid and the user clicks again.
 
-**Padrão correto:** idempotência no servidor (seção anterior) + chave **estável entre tentativas** gerada antes do primeiro envio; do lado do cliente, ao receber timeout, refazer com a **mesma** chave (seguro) ou consultar o status (`GET /pagamentos?pedidoId=p-9`) antes de decidir. Servidor que recebe deadline (`overload.md` "Timeouts propagados") não começa efeito novo quando o deadline já passou.
+**Correct pattern:** idempotency on the server (previous section) + a key **stable across attempts** generated before the first send; on the client side, on receiving a timeout, redo with the **same** key (safe) or query the status (`GET /payments?orderId=p-9`) before deciding. A server that receives a deadline (`overload.md` "Propagated timeouts") does not start a new effect when the deadline has already passed.
 
-**Erro comum ao aplicar:** retry cego numa operação que já foi feita; gerar `UUID.randomUUID()` como chave dentro do método com `@Retry` (cada tentativa é "nova"); tratar timeout como falha definitiva e marcar o pedido como `FALHOU` (o pagamento existe); timeout do cliente menor que o p99 normal do servidor (gera o cenário sozinho, todo dia).
+**Common mistake when applying it:** blind retry of an operation that has already been done; generating `UUID.randomUUID()` as the key inside the method with `@Retry` (each attempt is "new"); treating a timeout as a definitive failure and marking the order as `FAILED` (the payment exists); client timeout shorter than the server's normal p99 (creates the scenario by itself, every day).
 
-**Como verificar:** invariante = 1 com `same`; com `none` deve aparecer > 1 no "antes" (prova que o cenário reproduz); a resposta da segunda tentativa que conseguir passar é idêntica à primeira.
+**How to verify:** invariant = 1 with `same`; with `none` it must show > 1 in the "before" (proves that the scenario reproduces it); the response of the second attempt that gets through is identical to the first.
 
-## Mensagem Kafka reentregue
+## Redelivered Kafka message
 
-**Sintoma:** saldo maior que a soma dos lançamentos; e-mail/push duplicado; estoque baixado em dobro, sempre perto de deploy, restart ou rebalance.
+**Symptom:** balance greater than the sum of the entries; duplicate e-mail/push; stock decremented twice, always near a deploy, restart or rebalance.
 
-**Como injetar:** reentrega real (matar o consumer no meio do lote; ao voltar, a partição entrega de novo desde o último offset comitado) ou republicar o mesmo evento.
+**How to inject:** real redelivery (kill the consumer in the middle of the batch; when it comes back, the partition delivers again from the last committed offset) or republish the same event.
 ```yaml
 faults:
   - type: kafka-publish
     broker: localhost:9092
-    topic: pagamentos
+    topic: payments
     via: docker:kafka
     messages:
-      - {key: conta-1, value: '{"eventId":"e-1","contaId":"conta-1","valor":100}'}
-      - {key: conta-1, value: '{"eventId":"e-2","contaId":"conta-1","valor":50}'}
+      - {key: account-1, value: '{"eventId":"e-1","accountId":"account-1","amount":100}'}
+      - {key: account-1, value: '{"eventId":"e-2","accountId":"account-1","amount":50}'}
     repeat: 2
   - type: docker
     action: kill
@@ -110,178 +110,178 @@ faults:
     when: during
     delay_s: 1
 invariants:
-  - name: saldo = soma dos lançamentos
-    sql: "select count(*) from conta c where c.saldo <> (select coalesce(sum(l.valor), 0) from lancamento l where l.conta_id = c.id)"
+  - name: balance = sum of the entries
+    sql: "select count(*) from account a where a.balance <> (select coalesce(sum(l.amount), 0) from ledger_entry l where l.account_id = a.id)"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 0
-  - name: cada evento aplicado uma vez
-    sql: "select count(*) - count(distinct event_id) from lancamento"
+  - name: each event applied once
+    sql: "select count(*) - count(distinct event_id) from ledger_entry"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 0
 ```
 
-**O que quebra sem proteção:** listener com `conta.setSaldo(conta.getSaldo() + valor)` aplica a cada entrega.
+**What breaks without protection:** a listener with `account.setBalance(account.getBalance() + amount)` applies it on each delivery.
 
-**Padrão correto:** idempotent consumer: `processed_messages(event_id unique)` (ou `unique(event_id)` na própria tabela do efeito, como `lancamento`) gravado **na mesma transação** do efeito, com o offset comitado pelo container depois do listener (`java-spring.md` §4, `templates/patterns/inbox/`). Melhor ainda quando o modelo é naturalmente idempotente: ledger (insere lançamento único por evento, saldo derivado) em vez de incremento; upsert por chave; update condicional por estado.
+**Correct pattern:** idempotent consumer: `processed_messages(event_id unique)` (or `unique(event_id)` on the effect's own table, such as `ledger_entry`) written **in the same transaction** as the effect, with the offset committed by the container after the listener (`java-spring.md` §4, `templates/patterns/inbox/`). Even better when the model is naturally idempotent: a ledger (inserts a single entry per event, derived balance) instead of an increment; upsert by key; conditional update by state.
 
-**Erro comum ao aplicar:** dedupe em memória ou Redis com TTL; commit do offset antes do efeito (`AckMode.MANUAL_IMMEDIATE` com `ack.acknowledge()` no começo, `enable.auto.commit: true`); `saldo = saldo + x` sem dedupe; registro de processado em transação separada do efeito (crash entre os dois duplica ou perde); `eventId` ausente do evento (o consumer gera um aleatório e nunca deduplica); deduplicar por `offset` (republicação via outbox gera offset novo para o mesmo evento).
+**Common mistake when applying it:** dedupe in memory or Redis with a TTL; offset commit before the effect (`AckMode.MANUAL_IMMEDIATE` with `ack.acknowledge()` at the beginning, `enable.auto.commit: true`); `balance = balance + x` without dedupe; processed record in a transaction separate from the effect (a crash between the two duplicates or loses); `eventId` missing from the event (the consumer generates a random one and never deduplicates); deduplicating by `offset` (republishing through the outbox generates a new offset for the same event).
 
-**Como verificar:** as duas invariantes acima; total de `processed_messages` = número de `eventId` distintos publicados.
+**How to verify:** the two invariants above; total of `processed_messages` = number of distinct `eventId`s published.
 
-## Eventos fora de ordem
+## Out-of-order events
 
-**Sintoma:** estado final regride: pedido cancelado aparece como pago, preço antigo sobrescreve o novo; não reproduz sob carga baixa.
+**Symptom:** the final state regresses: a cancelled order shows up as paid, an old price overwrites the new one; does not reproduce under low load.
 
-**Como injetar:** publicar v2 antes de v1 (`order: reverse`), ou o mesmo agregado com chaves diferentes (vão para partições diferentes e são consumidas em paralelo).
+**How to inject:** publish v2 before v1 (`order: reverse`), or the same aggregate with different keys (they go to different partitions and are consumed in parallel).
 ```yaml
 faults:
   - type: kafka-publish
     broker: localhost:9092
-    topic: pedido-status
+    topic: order-status
     via: docker:kafka
     messages:
-      - {key: p-1, value: '{"eventId":"e-1","pedidoId":"p-1","status":"PAGO","versao":2}'}
-      - {key: p-1, value: '{"eventId":"e-2","pedidoId":"p-1","status":"CANCELADO","versao":3}'}
+      - {key: p-1, value: '{"eventId":"e-1","orderId":"p-1","status":"PAID","version":2}'}
+      - {key: p-1, value: '{"eventId":"e-2","orderId":"p-1","status":"CANCELLED","version":3}'}
     order: reverse
 invariants:
-  - name: estado final é o da maior versão
-    sql: "select count(*) from pedido where id = 'p-1' and status = 'CANCELADO' and versao = 3"
+  - name: final state is that of the highest version
+    sql: "select count(*) from orders where id = 'p-1' and status = 'CANCELLED' and version = 3"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 1
 ```
 
-**O que quebra sem proteção:** "último que chegou vence".
+**What breaks without protection:** "last one to arrive wins".
 
-**Padrão correto:** chave de partição = id do agregado (ordem garantida na partição, `messaging.md`); **versão ou sequence no evento**, atribuída por quem é dono do agregado. Depois, depende do tipo de evento:
-- **Evento de estado** (carrega o estado completo): aplique só se for mais novo e descarte o obsoleto: `update pedido set status = :s, versao = :v where id = :id and versao < :v`.
-- **Evento delta** (`+50`, `item adicionado`): precisa de todos, em ordem. Se chegou `seq = n + 2` e o último aplicado é `n`, estacione (tabela de pendentes ou retry topic) até o `n + 1` chegar.
-- **Transição de estado**: valide a transição (`where status in (:anterioresValidos)`); transição inválida vai para análise, não sobrescreve.
+**Correct pattern:** partition key = aggregate id (ordering guaranteed in the partition, `messaging.md`); **version or sequence in the event**, assigned by whoever owns the aggregate. After that, it depends on the type of event:
+- **State event** (carries the full state): apply only if it is newer and discard the obsolete one: `update orders set status = :s, version = :v where id = :id and version < :v`.
+- **Delta event** (`+50`, `item added`): needs all of them, in order. If `seq = n + 2` arrived and the last one applied is `n`, park it (pending table or retry topic) until `n + 1` arrives.
+- **State transition**: validate the transition (`where status in (:validPrevious)`); an invalid transition goes to analysis, it does not overwrite.
 
-**Erro comum ao aplicar:** confiar no timestamp do evento (relógios de produtores diferentes, `network-infra.md` "Clock skew"); aplicar o "último que chegou"; versão gerada pelo consumer; descartar delta "obsoleto" (perde dinheiro).
+**Common mistake when applying it:** trusting the event's timestamp (clocks of different producers, `network-infra.md` "Clock skew"); applying the "last one to arrive"; version generated by the consumer; discarding an "obsolete" delta (loses money).
 
-**Como verificar:** a invariante acima; para deltas, saldo final igual à soma independente da ordem de publicação.
+**How to verify:** the invariant above; for deltas, a final balance equal to the sum regardless of the publication order.
 
-## Atualização concorrente (lost update, oversell)
+## Concurrent update (lost update, oversell)
 
-**Sintoma:** vendemos 52 unidades de um item com estoque 50; contador de reservas não bate com o estoque; edição de um usuário "some" depois que outro salvou.
+**Symptom:** we sold 52 units of an item with a stock of 50; the reservation counter does not match the stock; one user's edit "disappears" after another one saved.
 
-**Como injetar:** N requisições concorrentes no mesmo recurso. Estoque inicial 50, 100 tentativas de reservar 1.
+**How to inject:** N concurrent requests on the same resource. Initial stock 50, 100 attempts to reserve 1.
 ```yaml
 faults:
   - type: command
-    run: "psql postgresql://app:app@localhost:5432/app -c \"delete from reserva where produto_id = 42; update estoque set quantidade = 50 where produto_id = 42\""
+    run: "psql postgresql://app:app@localhost:5432/app -c \"delete from reservation where product_id = 42; update stock set quantity = 50 where product_id = 42\""
 load:
   method: POST
-  path: /produtos/42/reservas
-  body: {qtd: 1}
+  path: /products/42/reservations
+  body: {qty: 1}
   requests: 100
   concurrency: 50
   idempotency_key: unique
 assertions:
   expect_status: [201, 409]
 invariants:
-  - name: estoque nunca negativo
-    sql: "select quantidade from estoque where produto_id = 42"
+  - name: stock never negative
+    sql: "select quantity from stock where product_id = 42"
     dsn: postgresql://app:app@localhost:5432/app
     expect_min: 0
-  - name: conservação (estoque + reservas = 50)
-    sql: "select (select quantidade from estoque where produto_id = 42) + (select count(*) from reserva where produto_id = 42)"
+  - name: conservation (stock + reservations = 50)
+    sql: "select (select quantity from stock where product_id = 42) + (select count(*) from reservation where product_id = 42)"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 50
 ```
 
-**O que quebra sem proteção:** `findById` → `setQuantidade(q - 1)` → `save` em `READ COMMITTED` (padrão do Postgres): duas transações leem 10, ambas gravam 9; uma reserva foi criada sem baixar estoque (a conservação quebra mesmo sem ficar negativo). `synchronized` não ajuda com 2 réplicas.
+**What breaks without protection:** `findById` → `setQuantity(q - 1)` → `save` in `READ COMMITTED` (Postgres default): two transactions read 10, both write 9; a reservation was created without decrementing stock (conservation breaks even without going negative). `synchronized` does not help with 2 replicas.
 
-**Padrão correto** (`java-spring.md` §7):
-- **Update condicional atômico** quando a regra cabe numa expressão: `update estoque set quantidade = quantidade - :q where produto_id = :id and quantidade >= :q`; 0 linhas = insuficiente (409). Sem leitura prévia, sem retry.
-- **`@Version` (optimistic lock) + retry** quando a regra precisa da entidade carregada; retry de `ObjectOptimisticLockingFailureException` **fora** da transação, poucas tentativas com jitter; esgotou → 409.
-- **Lock pessimista** (`@Lock(PESSIMISTIC_WRITE)` + `jakarta.persistence.lock.timeout`) só para contenção alta num registro quente, com timeout e ordem de lock.
-- **Lost update entre usuários (edição):** a versão vai ao cliente (`ETag`) e volta (`If-Match`); divergiu → 412.
+**Correct pattern** (`java-spring.md` §7):
+- **Atomic conditional update** when the rule fits in an expression: `update stock set quantity = quantity - :q where product_id = :id and quantity >= :q`; 0 rows = insufficient (409). No prior read, no retry.
+- **`@Version` (optimistic lock) + retry** when the rule needs the loaded entity; retry on `ObjectOptimisticLockingFailureException` **outside** the transaction, few attempts with jitter; exhausted → 409.
+- **Pessimistic lock** (`@Lock(PESSIMISTIC_WRITE)` + `jakarta.persistence.lock.timeout`) only for high contention on a hot record, with a timeout and lock ordering.
+- **Lost update between users (editing):** the version goes to the client (`ETag`) and comes back (`If-Match`); diverged → 412.
 
-**Erro comum ao aplicar:** `findById` → altera → `save` sem versão; `@Version` sem tratar o conflito (vira 500); montar a entidade a partir do DTO com `version` nulo e chamar `save` (o `merge` sobrescreve sem checar); retry do conflito dentro da transação que já falhou; subir isolamento para `SERIALIZABLE` sem retry de `40001`.
+**Common mistake when applying it:** `findById` → change → `save` without a version; `@Version` without handling the conflict (becomes a 500); building the entity from the DTO with a null `version` and calling `save` (the `merge` overwrites without checking); retrying the conflict inside the transaction that has already failed; raising isolation to `SERIALIZABLE` without a retry on `40001`.
 
-**Como verificar:** as duas invariantes; número de 201 = 50 exatamente; teste de integração com `CountDownLatch` asserindo a conservação.
+**How to verify:** the two invariants; number of 201s = exactly 50; integration test with `CountDownLatch` asserting conservation.
 
-## Fluxo parcial entre serviços (saga parcial)
+## Partial flow across services (partial saga)
 
-**Sintoma:** cliente cobrado e pedido não confirmado; estoque reservado para pedido que nunca vai sair; atendimento resolvendo "na mão".
+**Symptom:** customer charged and order not confirmed; stock reserved for an order that will never ship; support fixing it "by hand".
 
-**Como injetar:** matar o serviço entre passos da saga (`consistency.md` "Falha no meio de um fluxo"), ou fazê-lo responder 503 no passo de compensação para testar a compensação sob falha.
+**How to inject:** kill the service between saga steps (`consistency.md` "Failure in the middle of a flow"), or make it respond 503 at the compensation step to test compensation under failure.
 ```yaml
 faults:
   - type: docker
     action: kill
-    container: estoque-service
+    container: stock-service
     when: during
     delay_s: 2
 invariants:
-  - name: cobrança sem pedido confirmado tem estorno
-    sql: "select count(*) from cobranca c join pedido p on p.id = c.pedido_id where p.status = 'CANCELADO' and c.status = 'APROVADA'"
+  - name: charge without a confirmed order has a refund
+    sql: "select count(*) from charge c join orders o on o.id = c.order_id where o.status = 'CANCELLED' and c.status = 'APPROVED'"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 0
 ```
 
-**O que quebra sem proteção:** passos aplicados sem compensação; ou compensação aplicada duas vezes (estorno em dobro) quando é refeita após crash.
+**What breaks without protection:** steps applied without compensation; or compensation applied twice (double refund) when it is redone after a crash.
 
-**Padrão correto:** saga com estados explícitos e compensação idempotente (detalhe técnico, decisão por passo e outros cenários em `consistency.md`; código em `templates/patterns/saga/`). Do ponto de vista do negócio, decida e escreva: qual passo é o **ponto sem volta** (depois dele só se segue em frente, com retry até conseguir); o que o usuário vê nos estados intermediários (`PROCESSANDO`, não `CONFIRMADO`); qual o timeout de cada estado e quem é avisado; compensação semântica (estorno, cancelamento de reserva) em vez de "desfazer" que apaga histórico.
+**Correct pattern:** saga with explicit states and idempotent compensation (technical detail, per-step decision and other scenarios in `consistency.md`; code in `templates/patterns/saga/`). From the business point of view, decide and write down: which step is the **point of no return** (after it you only move forward, retrying until it works); what the user sees in the intermediate states (`PROCESSING`, not `CONFIRMED`); what the timeout of each state is and who is notified; semantic compensation (refund, reservation cancellation) instead of an "undo" that erases history.
 
-**Erro comum ao aplicar:** compensação que não é idempotente; estado "fantasma" (pedido `CONFIRMADO` antes do pagamento aprovar, para "melhorar a UX"); compensar um passo que não aconteceu; e-mail de confirmação disparado antes do ponto sem volta.
+**Common mistake when applying it:** compensation that is not idempotent; "ghost" state (order `CONFIRMED` before the payment is approved, to "improve the UX"); compensating a step that did not happen; confirmation e-mail sent before the point of no return.
 
-**Como verificar:** a invariante acima + "nenhuma saga em estado intermediário além do timeout" + "estorno no máximo 1 por cobrança".
+**How to verify:** the invariant above + "no saga in an intermediate state beyond the timeout" + "at most 1 refund per charge".
 
-## Exactly-once ilusório
+## Illusory exactly-once
 
-**Sintoma:** o time ligou "exactly-once" e ainda assim há duplicatas no banco ou chamadas HTTP repetidas.
+**Symptom:** the team turned on "exactly-once" and there are still duplicates in the database or repeated HTTP calls.
 
-**Como injetar:** duplicata + crash no meio do processamento (as duas seções acima juntas): `kafka-publish` com `repeat: 2` e `docker kill` do consumer com `when: during`.
+**How to inject:** duplicate + crash in the middle of processing (the two sections above together): `kafka-publish` with `repeat: 2` and `docker kill` of the consumer with `when: during`.
 
-**O que quebra sem proteção:** a expectativa. O que cada mecanismo garante:
+**What breaks without protection:** the expectation. What each mechanism guarantees:
 
-| Mecanismo | Garante | Não garante |
+| Mechanism | Guarantees | Does not guarantee |
 |---|---|---|
-| `enable.idempotence=true` (producer) | retry do producer não duplica no broker | reentrega ao consumer; duplicata do relay/outbox |
-| Transações Kafka (`spring.kafka.producer.transaction-id-prefix`) + consumer `isolation.level: read_committed` | read-process-write **só dentro do Kafka**: offset e mensagens de saída comitam juntos | gravação no banco, chamada HTTP, e-mail feitos no listener (executam de novo no abort/reentrega) |
-| `@Transactional` no listener com DataSource + Kafka | sincronização best-effort (um commit depois do outro) | atomicidade: crash entre os dois commits = duplicata ou perda |
+| `enable.idempotence=true` (producer) | a producer retry does not duplicate in the broker | redelivery to the consumer; relay/outbox duplicate |
+| Kafka transactions (`spring.kafka.producer.transaction-id-prefix`) + consumer `isolation.level: read_committed` | read-process-write **only within Kafka**: offset and output messages commit together | database write, HTTP call, e-mail done in the listener (they run again on abort/redelivery) |
+| `@Transactional` on the listener with DataSource + Kafka | best-effort synchronization (one commit after the other) | atomicity: a crash between the two commits = duplicate or loss |
 
-**Padrão correto:** use transações Kafka quando o efeito é só produzir em outro tópico (stream processing). Para qualquer efeito externo, idempotência: inbox na mesma transação do banco, idempotency key na chamada HTTP derivada do `eventId`.
+**Correct pattern:** use Kafka transactions when the effect is only producing to another topic (stream processing). For any external effect, idempotency: inbox in the same database transaction, idempotency key on the HTTP call derived from the `eventId`.
 
-**Erro comum ao aplicar:** achar que `enable.idempotence` resolve a duplicata no consumer; ligar transações no producer e esquecer `read_committed` nos consumidores (leem mensagens de transações abortadas); usar `ChainedKafkaTransactionManager` (depreciado) como se fosse 2PC.
+**Common mistake when applying it:** thinking that `enable.idempotence` solves the duplicate in the consumer; turning on transactions in the producer and forgetting `read_committed` in the consumers (they read messages from aborted transactions); using `ChainedKafkaTransactionManager` (deprecated) as if it were 2PC.
 
-**Como verificar:** as invariantes de "Mensagem Kafka reentregue" com o crash ativo; contagem de chamadas no WireMock por `eventId` > 1 com efeito = 1 no fornecedor (idempotency key funcionando).
+**How to verify:** the invariants of "Redelivered Kafka message" with the crash active; call count in WireMock per `eventId` > 1 with effect = 1 at the provider (idempotency key working).
 
-## Fallback que finge sucesso
+## Fallback that fakes success
 
-**Sintoma:** pedidos `CONFIRMADO` sem pagamento, descobertos na conciliação; estoque "disponível" vindo de cache para item esgotado.
+**Symptom:** `CONFIRMED` orders without a payment, discovered in reconciliation; "available" stock coming from cache for a sold-out item.
 
-**Como injetar:** derrubar a dependência crítica com o CB e o fallback ativos.
+**How to inject:** take down the critical dependency with the CB and the fallback active.
 ```yaml
 faults:
   - type: proxy-down
-    proxy: pagamento
+    proxy: payment
 invariants:
-  - name: nenhum pedido confirmado sem pagamento aprovado
-    sql: "select count(*) from pedido p where p.status = 'CONFIRMADO' and not exists (select 1 from pagamento g where g.pedido_id = p.id and g.status = 'APROVADO')"
+  - name: no confirmed order without an approved payment
+    sql: "select count(*) from orders o where o.status = 'CONFIRMED' and not exists (select 1 from payment g where g.order_id = o.id and g.status = 'APPROVED')"
     dsn: postgresql://app:app@localhost:5432/app
     expect: 0
 ```
 
-**O que quebra sem proteção:** `fallbackMethod` que devolve `Pagamento.aprovado()` para "não perder venda".
+**What breaks without protection:** a `fallbackMethod` that returns `Payment.approved()` so as "not to lose the sale".
 
-**Padrão correto:** degradação explícita: aceitar o pedido como `PAGAMENTO_PENDENTE` e processar quando a dependência voltar (com idempotência), ou 503 claro. A decisão de qual degradação é aceitável é do negócio: registre-a no relatório como pendência se não estiver decidida.
+**Correct pattern:** explicit degradation: accept the order as `PAYMENT_PENDING` and process it when the dependency comes back (with idempotency), or a clear 503. Deciding which degradation is acceptable belongs to the business: record it in the report as an open item if it has not been decided.
 
-**Erro comum ao aplicar:** fallback em `Throwable`; fallback que retorna `null` e o chamador interpreta como "ok".
+**Common mistake when applying it:** fallback on `Throwable`; a fallback that returns `null` and the caller interprets it as "ok".
 
-**Como verificar:** a invariante acima; pedidos `PAGAMENTO_PENDENTE` são reprocessados até 0 depois do `finally`.
+**How to verify:** the invariant above; `PAYMENT_PENDING` orders are reprocessed down to 0 after `finally`.
 
-## Resumo
+## Summary
 
-| Falha | Como injetar | Padrão correto | Erro comum |
+| Failure | How to inject | Correct pattern | Common mistake |
 |---|---|---|---|
-| Request duplicado | `load.idempotency_key: same/none`, concorrência alta | Idempotency-Key com resposta armazenada + unique na chave natural | check-then-act; chave sem resposta; sem TTL |
-| Timeout com sucesso no servidor | toxic `latency` downstream na app + `client_timeout_s` + `retries` | idempotência no servidor + chave estável + consulta de status | retry cego; chave nova por tentativa |
-| Reentrega Kafka | `kafka-publish repeat` + `docker kill` do consumer | inbox/unique `event_id` na mesma transação; ledger/upsert | dedupe em memória; offset antes do efeito |
-| Fora de ordem | `kafka-publish order: reverse`, chaves diferentes | chave por agregado + versão; descartar obsoleto; estacionar delta | timestamp; último que chegou |
-| Lost update / oversell | carga concorrente no mesmo recurso | update condicional; `@Version` + retry; `If-Match` | `findById` → `save` sem versão |
-| Saga parcial | `docker kill` entre passos | estados explícitos, compensação idempotente, ponto sem volta | compensação não idempotente; estado fantasma |
-| Exactly-once ilusório | duplicata + crash | transações Kafka só Kafka→Kafka; idempotência para o resto | `enable.idempotence` "resolve" |
-| Fallback que finge sucesso | `proxy-down` com CB + fallback | estado pendente ou 503 explícito | `Pagamento.aprovado()` no fallback |
+| Duplicate request | `load.idempotency_key: same/none`, high concurrency | Idempotency-Key with stored response + unique on the natural key | check-then-act; key without response; no TTL |
+| Timeout with success on the server | toxic `latency` downstream on the app + `client_timeout_s` + `retries` | idempotency on the server + stable key + status query | blind retry; new key per attempt |
+| Kafka redelivery | `kafka-publish repeat` + `docker kill` of the consumer | inbox/unique `event_id` in the same transaction; ledger/upsert | in-memory dedupe; offset before the effect |
+| Out of order | `kafka-publish order: reverse`, different keys | key per aggregate + version; discard the obsolete; park the delta | timestamp; last one to arrive |
+| Lost update / oversell | concurrent load on the same resource | conditional update; `@Version` + retry; `If-Match` | `findById` → `save` without a version |
+| Partial saga | `docker kill` between steps | explicit states, idempotent compensation, point of no return | non-idempotent compensation; ghost state |
+| Illusory exactly-once | duplicate + crash | Kafka transactions only Kafka→Kafka; idempotency for the rest | `enable.idempotence` "solves it" |
+| Fallback that fakes success | `proxy-down` with CB + fallback | pending state or explicit 503 | `Payment.approved()` in the fallback |

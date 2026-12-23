@@ -1,0 +1,39 @@
+# Database down. Domain: references/faults/database.md and instance-lifecycle.md
+# Without protection: requests hang until the default connection-timeout (30 s), generic 500, and if
+# liveness checks the database the orchestrator restarts every pod in a loop.
+# With protection: fast failure (Hikari 2 s) with 503, readiness DOWN (leaves the load balancer), liveness UP,
+# and recovery on its own when the database comes back.
+name: db-down
+description: "Postgres proxy disabled; the service must fail fast with 503, keep liveness and recover on its own"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With Postgres down, GET /orders/p-1 responds 503 with p99 < 2500 ms, liveness stays 200 and readiness returns to 200 within 10 s after the database comes back"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 300                                  # ADJUST
+abort:
+  max_error_rate: 1.0                              # every response will be 503 by design; the abort here is the p99
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: proxy-down
+    proxy: postgres
+load:
+  method: GET
+  path: /orders/p-1                                # ADJUST
+  requests: 100
+  concurrency: 10
+  client_timeout_s: 10
+  retries: 0
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 2500
+  expect_status: [503]                             # 500 or client timeout = hypothesis refuted
+invariants:
+  - name: liveness stays UP with the database down
+    command: "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health/liveness"
+    expect: 200
+  - name: readiness is UP again within 10 s after the database comes back (invariants run after the fault is undone)
+    command: "sleep 10; curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health/readiness"
+    expect: 200

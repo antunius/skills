@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-"""Lint de métricas para a skill observability — sem dependências externas.
+"""Metrics linter for the observability skill — no external dependencies.
 
-Dois modos:
+Two modes:
 
-  1. Definições (recomendado):
+  1. Definitions (recommended):
        python lint_metrics.py observability/metrics.yaml [--attributes A] [--budget B] [--format json]
-     Valida nomes, unidades, tipos, buckets, atributos (alta cardinalidade, catálogo) e estima séries
-     contra o orçamento. O catálogo (attributes.yaml) e o orçamento (budget.yaml) são procurados na mesma
-     pasta do arquivo de definições quando não informados.
+     Validates names, units, types, buckets, attributes (high cardinality, catalog) and estimates series
+     against the budget. The catalog (attributes.yaml) and the budget (budget.yaml) are looked up in the same
+     folder as the definitions file when not given.
 
-  2. Varredura heurística de código:
+  2. Heuristic code scan:
        python lint_metrics.py --scan src/ [--target otel|prometheus]
-     Procura criação de instrumentos OTel (Python, Go, Java/Kotlin, JS/TS, .NET) e de clientes Prometheus
-     (client_golang, prometheus_client, prom-client, simpleclient) e Micrometer (Counter/Timer/
-     DistributionSummary/Gauge.builder, registry.counter/timer/summary/gauge, @Timed, @Counted) e valida
-     nome, unidade, buckets, Summary e labels visíveis no código. No Micrometer também acusa Timer sem
-     histograma (MET-10; considera management.metrics.distribution.percentiles-histogram.* em
-     application*.yml|properties) e a mesma métrica com conjuntos de tags diferentes (MET-11).
-     Não estima cardinalidade — use o modo 1 para isso.
+     Looks for the creation of OTel instruments (Python, Go, Java/Kotlin, JS/TS, .NET) and Prometheus clients
+     (client_golang, prometheus_client, prom-client, simpleclient) and Micrometer (Counter/Timer/
+     DistributionSummary/Gauge.builder, registry.counter/timer/summary/gauge, @Timed, @Counted) and validates
+     name, unit, buckets, Summary and labels visible in the code. For Micrometer it also flags a Timer without
+     a histogram (MET-10; it considers management.metrics.distribution.percentiles-histogram.* in
+     application*.yml|properties) and the same metric with different tag sets (MET-11).
+     It does not estimate cardinality — use mode 1 for that.
 
-Saída: uma linha por achado (SEVERIDADE CÓDIGO alvo: mensagem). Códigos com prefixo MET/ATR/CST são IDs de
-references/anti-patterns.md. Código de saída 1 se houver erro, 0 caso contrário (avisos não falham).
+Output: one line per finding (SEVERITY CODE target: message). Codes with the MET/ATR/CST prefix are IDs from
+references/anti-patterns.md. Exit code 1 if there is an error, 0 otherwise (warnings do not fail).
 """
 from __future__ import annotations
 
@@ -52,12 +52,12 @@ HIGH_CARDINALITY = re.compile(
     r"url|uri|path|query|timestamp|ts|message|msg|stacktrace|trace_id|span_id)($|[._])",
     re.IGNORECASE,
 )
-# atributos legítimos em métrica que casariam o padrão acima
+# legitimate metric attributes that would match the pattern above
 LOW_CARDINALITY_ALLOWLIST = {
     "http.route", "url.scheme", "url.template", "server.address", "server.port",
     "http.request.method", "network.protocol.version", "user_agent.name",
 }
-DEFAULT_OTEL_BOUNDARIES = 15  # SDK OTel: [0,5,10,25,50,75,100,250,500,750,1000,2500,5000,7500,10000]
+DEFAULT_OTEL_BOUNDARIES = 15  # OTel SDK: [0,5,10,25,50,75,100,250,500,750,1000,2500,5000,7500,10000]
 MAX_BUCKETS = 20
 MAX_ERROR_TYPE_VALUES = 20
 
@@ -75,7 +75,7 @@ class Finding:
         return f"{self.severity:7} {self.code:12} {self.target}{loc}: {self.message}"
 
 
-# --------------------------------------------------------------------------- checagens
+# --------------------------------------------------------------------------- checks
 
 
 def check_name(name: str, mtype: str, unit: Optional[str], target: str) -> List[Finding]:
@@ -83,32 +83,32 @@ def check_name(name: str, mtype: str, unit: Optional[str], target: str) -> List[
     if target == "otel":
         if not OTEL_NAME.match(name):
             out.append(Finding(ERROR, "NAME", name,
-                               "nome fora da convenção OTel: minúsculas, separado por ponto, "
-                               "formato namespace.substantivo (ex.: checkout.orders.created)"))
+                               "name outside the OTel convention: lowercase, dot-separated, "
+                               "format namespace.noun (e.g. checkout.orders.created)"))
         if UNIT_IN_NAME.search(name):
             out.append(Finding(ERROR, "MET-05", name,
-                               "unidade ou _total no nome; com SDK OTel a unidade vai no metadado e o exporter "
-                               "Prometheus acrescenta os sufixos (evita checkout_orders_total_total)"))
+                               "unit or _total in the name; with the OTel SDK the unit goes in the metadata and the "
+                               "Prometheus exporter adds the suffixes (avoids checkout_orders_total_total)"))
     else:
         if not PROM_NAME.match(name):
-            out.append(Finding(ERROR, "NAME", name, "nome inválido para Prometheus ([a-zA-Z_:][a-zA-Z0-9_:]*)"))
+            out.append(Finding(ERROR, "NAME", name, "invalid name for Prometheus ([a-zA-Z_:][a-zA-Z0-9_:]*)"))
         if mtype == "counter" and not name.endswith("_total"):
-            out.append(Finding(WARNING, "MET-08", name, "counter Prometheus deve terminar em _total"))
+            out.append(Finding(WARNING, "MET-08", name, "a Prometheus counter must end in _total"))
         if PROM_NON_BASE_UNIT.search(name):
             out.append(Finding(WARNING, "MET-09", name,
-                               "unidade fora da base no nome (ms, milliseconds, kb…); Prometheus usa unidades base: "
+                               "non-base unit in the name (ms, milliseconds, kb…); Prometheus uses base units: "
                                "_seconds, _bytes"))
         elif unit == "s" and not name.endswith(("_seconds", "_seconds_total")) and mtype != "gauge":
-            out.append(Finding(WARNING, "MET-09", name, "métrica em segundos deve ter o sufixo _seconds"))
+            out.append(Finding(WARNING, "MET-09", name, "a metric in seconds must have the _seconds suffix"))
     return out
 
 
 def check_unit(name: str, unit: Optional[str]) -> List[Finding]:
     if unit is None or str(unit).strip() == "":
-        return [Finding(ERROR, "UNIT", name, "unidade ausente; use UCUM: s, ms, By, 1, {request}, {order}…")]
+        return [Finding(ERROR, "UNIT", name, "missing unit; use UCUM: s, ms, By, 1, {request}, {order}…")]
     u = str(unit).strip()
     if u.lower() in NON_UCUM_UNITS:
-        return [Finding(ERROR, "UNIT", name, f"unidade '{u}' não é UCUM; use '{NON_UCUM_UNITS[u.lower()]}'")]
+        return [Finding(ERROR, "UNIT", name, f"unit '{u}' is not UCUM; use '{NON_UCUM_UNITS[u.lower()]}'")]
     return []
 
 
@@ -120,25 +120,25 @@ def check_buckets(name: str, mtype: str, unit: Optional[str], buckets: Optional[
     if not buckets:
         if unit == "s" and not has_bucket_hint:
             out.append(Finding(WARNING, "MET-02", name,
-                               "histograma em segundos sem buckets explícitos: os buckets padrão do SDK OTel são "
-                               "para milissegundos (0…10000) — defina [0.005 … 10] via advice ou View"))
+                               "histogram in seconds without explicit buckets: the OTel SDK's default buckets are "
+                               "for milliseconds (0…10000) — define [0.005 … 10] through advice or a View"))
         return out
     try:
         values = [float(b) for b in buckets]
     except (TypeError, ValueError):
-        return [Finding(ERROR, "BUCKETS", name, "buckets precisam ser números")]
+        return [Finding(ERROR, "BUCKETS", name, "buckets must be numbers")]
     if values != sorted(values):
-        out.append(Finding(ERROR, "BUCKETS", name, "buckets precisam estar em ordem crescente"))
+        out.append(Finding(ERROR, "BUCKETS", name, "buckets must be in ascending order"))
     if unit == "s" and max(values) > 100:
         out.append(Finding(ERROR, "MET-02", name,
-                           f"buckets parecem milissegundos (máx. {max(values):g}) com unidade 's'"))
+                           f"buckets look like milliseconds (max. {max(values):g}) with unit 's'"))
     if unit == "ms" and max(values) < 1:
         out.append(Finding(WARNING, "MET-02", name,
-                           f"buckets parecem segundos (máx. {max(values):g}) com unidade 'ms'"))
+                           f"buckets look like seconds (max. {max(values):g}) with unit 'ms'"))
     if len(values) > MAX_BUCKETS:
         out.append(Finding(WARNING, "CST-02", name,
-                           f"{len(values)} buckets; cada bucket é uma série — use ~10–15 alinhados ao SLO "
-                           "ou histograma exponencial"))
+                           f"{len(values)} buckets; each bucket is a series — use ~10–15 aligned with the SLO "
+                           "or an exponential histogram"))
     return out
 
 
@@ -153,31 +153,31 @@ def check_attributes(name: str, attributes: Dict[str, Any], catalog: Optional[Di
         entry = (catalog or {}).get(attr) if catalog is not None else None
         if _is_unbounded(card):
             code = "ATR-01" if attr == "http.route" else ("ATR-02" if attr == "error.type" else "MET-01")
-            out.append(Finding(ERROR, code, target, "atributo ilimitado em métrica; vai para span/log"))
+            out.append(Finding(ERROR, code, target, "unbounded attribute on a metric; it goes on the span/log"))
             continue
         if attr == "error.type" and isinstance(card, (int, float)) and card > MAX_ERROR_TYPE_VALUES:
             out.append(Finding(ERROR, "ATR-02", target,
-                               f"error.type com {int(card)} valores; use lista fechada (status, classe, timeout, _OTHER)"))
+                               f"error.type with {int(card)} values; use a closed list (status, class, timeout, _OTHER)"))
         if attr not in LOW_CARDINALITY_ALLOWLIST and HIGH_CARDINALITY.search(attr):
             allowed = entry and "metric" in (entry.get("allowed_in") or [])
             if not allowed:
                 out.append(Finding(ERROR, "MET-01", target,
-                                   "nome sugere alta cardinalidade (id, user, email, url, path…); "
-                                   "use uma versão limitada (ex.: tenant.tier) e deixe o identificador no span"))
+                                   "the name suggests high cardinality (id, user, email, url, path…); "
+                                   "use a bounded version (e.g. tenant.tier) and leave the identifier on the span"))
                 continue
         if catalog is not None:
             if entry is None:
                 out.append(Finding(WARNING, "ATR-03", target,
-                                   "atributo fora do catálogo attributes.yaml; acrescente (nome, valores, onde pode ir)"))
+                                   "attribute missing from the attributes.yaml catalog; add it (name, values, where it may go)"))
                 continue
             allowed_in = entry.get("allowed_in") or []
             if "metric" not in allowed_in:
                 out.append(Finding(ERROR, "MET-01", target,
-                                   f"o catálogo não permite este atributo em métricas (allowed_in: {allowed_in})"))
+                                   f"the catalog does not allow this attribute on metrics (allowed_in: {allowed_in})"))
             values = entry.get("values")
             if isinstance(values, list) and isinstance(card, (int, float)) and card > len(values):
                 out.append(Finding(WARNING, "ATR-03", target,
-                                   f"cardinalidade declarada ({int(card)}) maior que os valores do catálogo ({len(values)})"))
+                                   f"declared cardinality ({int(card)}) greater than the catalog's values ({len(values)})"))
     return out
 
 
@@ -192,7 +192,7 @@ def estimate_series(mtype: str, attributes: Dict[str, Any], instances: int, buck
             return None
     if mtype == "histogram":
         boundaries = len(buckets) if buckets else DEFAULT_OTEL_BOUNDARIES
-        total *= boundaries + 3  # boundaries+1 buckets (inclui +Inf) + _sum + _count
+        total *= boundaries + 3  # boundaries+1 buckets (includes +Inf) + _sum + _count
     return total
 
 
@@ -213,16 +213,16 @@ def check_budget(defs: Dict[str, Any], budget: Optional[Dict[str, Any]], estimat
             limit = int(exceptions[name].get("max_series", per_metric))
         if est > limit:
             out.append(Finding(ERROR, "CST-04", name,
-                               f"~{est:,} séries estimadas acima do orçamento de {limit:,} por métrica; "
-                               "reduza atributos/buckets/instâncias ou registre exceção justificada em budget.yaml"))
-    service = defs.get("service") or "serviço"
+                               f"~{est:,} estimated series above the budget of {limit:,} per metric; "
+                               "reduce attributes/buckets/instances or record a justified exception in budget.yaml"))
+    service = defs.get("service") or "service"
     if total > per_service:
         out.append(Finding(ERROR, "CST-04", str(service),
-                           f"~{total:,} séries estimadas no serviço, acima do orçamento de {per_service:,}"))
+                           f"~{total:,} estimated series in the service, above the budget of {per_service:,}"))
     return out
 
 
-# --------------------------------------------------------------------------- modo definições
+# --------------------------------------------------------------------------- definitions mode
 
 
 def lint_definitions(defs: Dict[str, Any], catalog: Optional[Dict[str, Any]],
@@ -230,25 +230,25 @@ def lint_definitions(defs: Dict[str, Any], catalog: Optional[Dict[str, Any]],
     findings: List[Finding] = []
     target = (target_override or defs.get("target") or "otel").lower()
     if target not in ("otel", "prometheus"):
-        findings.append(Finding(ERROR, "CONFIG", "target", f"target inválido: {target} (use otel ou prometheus)"))
+        findings.append(Finding(ERROR, "CONFIG", "target", f"invalid target: {target} (use otel or prometheus)"))
         target = "otel"
     instances = defs.get("instances") or 1
     metrics = defs.get("metrics") or []
     if not isinstance(metrics, list) or not metrics:
-        return findings + [Finding(ERROR, "CONFIG", "metrics", "nenhuma métrica definida (lista 'metrics')")]
+        return findings + [Finding(ERROR, "CONFIG", "metrics", "no metric defined ('metrics' list)")]
     seen = set()
     estimates: Dict[str, Optional[int]] = {}
     for m in metrics:
         name = str(m.get("name") or "")
         if not name:
-            findings.append(Finding(ERROR, "CONFIG", "metrics", "métrica sem 'name'"))
+            findings.append(Finding(ERROR, "CONFIG", "metrics", "metric without 'name'"))
             continue
         if name in seen:
-            findings.append(Finding(ERROR, "CONFIG", name, "métrica definida duas vezes"))
+            findings.append(Finding(ERROR, "CONFIG", name, "metric defined twice"))
         seen.add(name)
         mtype = str(m.get("type") or "").lower()
         if mtype not in VALID_TYPES:
-            findings.append(Finding(ERROR, "TYPE", name, f"tipo inválido '{mtype}'; use {sorted(VALID_TYPES)}"))
+            findings.append(Finding(ERROR, "TYPE", name, f"invalid type '{mtype}'; use {sorted(VALID_TYPES)}"))
         unit = m.get("unit")
         unit = None if unit is None else str(unit)
         findings += check_name(name, mtype, unit, target)
@@ -256,17 +256,17 @@ def lint_definitions(defs: Dict[str, Any], catalog: Optional[Dict[str, Any]],
         findings += check_buckets(name, mtype, unit, m.get("buckets"))
         attrs = m.get("attributes") or {}
         if not isinstance(attrs, dict):
-            findings.append(Finding(ERROR, "CONFIG", name, "'attributes' deve ser um mapa atributo → cardinalidade"))
+            findings.append(Finding(ERROR, "CONFIG", name, "'attributes' must be a map attribute → cardinality"))
             attrs = {}
         findings += check_attributes(name, attrs, catalog)
         if not m.get("description"):
-            findings.append(Finding(WARNING, "DESCRIPTION", name, "sem descrição (aparece no backend e ajuda quem consulta)"))
+            findings.append(Finding(WARNING, "DESCRIPTION", name, "no description (it shows in the backend and helps whoever queries it)"))
         estimates[name] = estimate_series(mtype, attrs, int(m.get("instances") or instances), m.get("buckets"))
     findings += check_budget(defs, budget, estimates)
     return findings
 
 
-# --------------------------------------------------------------------------- modo varredura
+# --------------------------------------------------------------------------- scan mode
 
 SOURCE_EXT = {".py", ".go", ".java", ".kt", ".kts", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".cs"}
 SKIP_DIRS = {".git", "node_modules", "vendor", ".venv", "venv", "build", "dist", "target", "bin", "obj", "__pycache__"}
@@ -308,8 +308,8 @@ def _iter_sources(root: str) -> Iterable[str]:
 
 
 def _call_extent(text: str, open_paren: int, max_len: int = 1500) -> int:
-    """Índice logo após o ')' que fecha o '(' em open_paren, mais o encadeamento de builders
-    (.setUnit(...).build(), .with_unit(...)) que vier em seguida. Ignora parênteses dentro de strings."""
+    """Index right after the ')' that closes the '(' at open_paren, plus any builder chaining
+    (.setUnit(...).build(), .with_unit(...)) that follows. Ignores parentheses inside strings."""
     def close_of(start: int) -> int:
         depth, quote, i = 0, None, start
         end = min(len(text), start + max_len)
@@ -333,7 +333,7 @@ def _call_extent(text: str, open_paren: int, max_len: int = 1500) -> int:
         return end
 
     pos = close_of(open_paren)
-    # encadeamento estilo builder: ).setUnit("s").setExplicitBucketBoundariesAdvice(...).build()
+    # builder-style chaining: ).setUnit("s").setExplicitBucketBoundariesAdvice(...).build()
     chain = re.compile(r"\s*\.\s*[A-Za-z_]\w*\s*(?=\()")
     while True:
         m = chain.match(text, pos)
@@ -342,7 +342,7 @@ def _call_extent(text: str, open_paren: int, max_len: int = 1500) -> int:
         pos = close_of(m.end())
 
 
-# Clientes Prometheus (o nome segue a convenção Prometheus; labels ficam visíveis no código)
+# Prometheus clients (the name follows the Prometheus convention; labels are visible in the code)
 _PROM_GO = re.compile(r"\b(?:promauto|prometheus)\.New(Counter|Gauge|Histogram|Summary)(Vec)?\s*\(")
 _PROM_PY = re.compile(r"(?<![\w.])(Counter|Gauge|Histogram|Summary)\(\s*[\"']([^\"']+)[\"']")
 _PROM_JS = re.compile(r"new\s+(?:\w+\.)?(Counter|Gauge|Histogram|Summary)\s*\(\s*\{")
@@ -360,20 +360,20 @@ def check_prometheus_client(name: str, kind: str, labels: List[str]) -> List[Fin
     out = check_name(name, mtype, None, "prometheus")
     if kind == "Summary":
         out.append(Finding(WARNING, "MET-04", name,
-                           "Summary não agrega entre instâncias e fixa os percentis; use Histogram (em segundos)"))
+                           "Summary does not aggregate across instances and fixes the percentiles; use a Histogram (in seconds)"))
     for label in labels:
         target = f"{name} → {label}"
         if label.lower() in ("path", "url", "uri", "endpoint", "full_path"):
             out.append(Finding(ERROR, "ATR-01", target,
-                               "label com path/URL: se vier de r.URL.Path/request.path, cada ID vira série; use o template da rota"))
+                               "label with path/URL: if it comes from r.URL.Path/request.path, each ID becomes a series; use the route template"))
         elif label not in LOW_CARDINALITY_ALLOWLIST and HIGH_CARDINALITY.search(label):
             out.append(Finding(ERROR, "MET-01", target,
-                               "label de alta cardinalidade (id, user, email, session…); tire da métrica e leve para span/log"))
+                               "high-cardinality label (id, user, email, session…); take it off the metric and move it to the span/log"))
     return out
 
 
 def _scan_prometheus(text: str) -> List[tuple]:
-    """Retorna (posição, nome, tipo, labels) para métricas de clientes Prometheus."""
+    """Returns (position, name, type, labels) for Prometheus client metrics."""
     found = []
     for m in _PROM_GO.finditer(text):
         snippet = text[m.start(): _call_extent(text, text.index("(", m.start()))]
@@ -402,8 +402,8 @@ def _scan_prometheus(text: str) -> List[tuple]:
     return found
 
 
-# Micrometer (Spring Boot, Quarkus, Micronaut). Nomes em minúsculas com ponto; o registry Prometheus
-# converte "." → "_" e acrescenta _total / _seconds sozinho.
+# Micrometer (Spring Boot, Quarkus, Micronaut). Lowercase dotted names; the Prometheus registry
+# converts "." → "_" and adds _total / _seconds by itself.
 _MM_BUILDER = re.compile(r"\b(Counter|Timer|DistributionSummary|Gauge|LongTaskTimer|FunctionCounter|FunctionTimer)"
                          r"\.builder\(\s*\"([^\"]+)\"")
 _MM_REGISTRY = re.compile(r"\b\w+\.(counter|timer|summary|gauge|more\(\)\.longTaskTimer)\(\s*\"([^\"]+)\"")
@@ -421,7 +421,7 @@ _SPRING_CONFIG = re.compile(r"^application.*\.(ya?ml|properties)$")
 
 
 def _split_args(s: str) -> List[str]:
-    """Divide uma lista de argumentos nas vírgulas de nível 0 (respeita strings e parênteses)."""
+    """Splits an argument list at level-0 commas (respects strings and parentheses)."""
     args, depth, quote, cur, i = [], 0, None, [], 0
     while i < len(s):
         ch = s[i]
@@ -455,7 +455,7 @@ def _split_args(s: str) -> List[str]:
 
 def _call_args(text: str, open_paren: int) -> List[str]:
     end = _call_extent(text, open_paren)
-    # só a primeira chamada, sem o encadeamento
+    # only the first call, without the chaining
     depth, i = 0, open_paren
     while i < end:
         if text[i] == "(":
@@ -469,7 +469,7 @@ def _call_args(text: str, open_paren: int) -> List[str]:
 
 
 def _pair_keys(args: List[str]) -> Optional[List[str]]:
-    """Chaves de uma lista alternada chave, valor. None se alguma chave não for literal."""
+    """Keys of an alternating key, value list. None if any key is not a literal."""
     keys = []
     for k in args[0::2]:
         m = _STRING_LIT.match(k)
@@ -480,7 +480,7 @@ def _pair_keys(args: List[str]) -> Optional[List[str]]:
 
 
 def _mm_tag_keys(snippet: str, extra_args: Optional[List[str]]) -> tuple:
-    """(chaves, completo). 'completo' = todas as tags foram lidas como literais."""
+    """(keys, complete). 'complete' = every tag was read as a literal."""
     keys: List[str] = []
     complete = True
 
@@ -524,8 +524,8 @@ def _mm_tag_keys(snippet: str, extra_args: Optional[List[str]]) -> tuple:
 
 
 def _spring_histogram_config(root: str) -> List[str]:
-    """Prefixos com management.metrics.distribution.percentiles-histogram.<prefixo>=true
-    em application*.yml|properties. 'all' cobre tudo."""
+    """Prefixes with management.metrics.distribution.percentiles-histogram.<prefix>=true
+    in application*.yml|properties. 'all' covers everything."""
     prefixes: List[str] = []
     start = root if os.path.isdir(root) else os.path.dirname(root)
     for dirpath, dirnames, filenames in os.walk(start):
@@ -540,7 +540,7 @@ def _spring_histogram_config(root: str) -> List[str]:
                 continue
             for m in re.finditer(r"percentiles-histogram\.([\w.\-\[\]]+)\s*[=:]\s*true", "\n".join(lines)):
                 prefixes.append(m.group(1).strip("[]"))
-            for i, line in enumerate(lines):  # YAML aninhado
+            for i, line in enumerate(lines):  # nested YAML
                 if re.match(r"^\s*percentiles-histogram:\s*$", line):
                     indent = len(line) - len(line.lstrip())
                     for nxt in lines[i + 1:]:
@@ -563,51 +563,51 @@ def check_micrometer(name: str, kind: str, tag_keys: List[str], has_histogram: b
     out: List[Finding] = []
     if not _MM_NAME.match(name):
         out.append(Finding(ERROR, "NAME", name,
-                           "Micrometer usa minúsculas separadas por ponto (checkout.orders.created); "
-                           "o registry converte para o formato de cada backend"))
+                           "Micrometer uses lowercase dot-separated names (checkout.orders.created); "
+                           "the registry converts to each backend's format"))
     elif "." not in name:
         out.append(Finding(WARNING, "NAME", name,
-                           "sem namespace de domínio; use domínio.substantivo (ex.: checkout.orders.created)"))
+                           "no domain namespace; use domain.noun (e.g. checkout.orders.created)"))
     if _MM_SUFFIX.search(name):
         out.append(Finding(ERROR, "MET-05", name,
-                           "sufixo de unidade/tipo no nome; o registry Prometheus acrescenta _total, _seconds, "
-                           "_count, _sum, _max (evita checkout_orders_total_total)"))
+                           "unit/type suffix in the name; the Prometheus registry adds _total, _seconds, "
+                           "_count, _sum, _max (avoids checkout_orders_total_total)"))
     if kind in _MM_DISTRIBUTION and not has_histogram:
         out.append(Finding(WARNING, "MET-10", name,
-                           f"{kind} sem histograma: por padrão o Micrometer só exporta count, sum e max — sem "
-                           "_bucket não há p95/p99 nem SLO de latência. Use .publishPercentileHistogram(), "
-                           "@Timed(histogram = true) ou management.metrics.distribution.percentiles-histogram."
-                           f"{name}=true, e .serviceLevelObjectives(<limite do SLO>)"))
+                           f"{kind} without a histogram: by default Micrometer only exports count, sum and max — without "
+                           "_bucket there is no p95/p99 or latency SLO. Use .publishPercentileHistogram(), "
+                           "@Timed(histogram = true) or management.metrics.distribution.percentiles-histogram."
+                           f"{name}=true, and .serviceLevelObjectives(<SLO threshold>)"))
     if client_percentiles:
         out.append(Finding(WARNING, "MET-04", name,
-                           "percentis calculados na aplicação (publishPercentiles/percentiles) não agregam "
-                           "entre instâncias; prefira o histograma"))
+                           "percentiles computed in the application (publishPercentiles/percentiles) do not aggregate "
+                           "across instances; prefer the histogram"))
     for key in tag_keys:
         target = f"{name} → {key}"
         if key.lower() in ("path", "url", "uri", "endpoint", "full_path"):
             out.append(Finding(ERROR, "ATR-01", target,
-                               "tag com path/URL: se vier de request.getRequestURI(), cada ID vira série; "
-                               "use o template da rota"))
+                               "tag with path/URL: if it comes from request.getRequestURI(), each ID becomes a series; "
+                               "use the route template"))
         elif key not in LOW_CARDINALITY_ALLOWLIST and HIGH_CARDINALITY.search(key):
             out.append(Finding(ERROR, "MET-01", target,
-                               "tag de alta cardinalidade (id, user, email, session…); tire da métrica e leve "
-                               "para span/log"))
+                               "high-cardinality tag (id, user, email, session…); take it off the metric and move it "
+                               "to the span/log"))
     return out
 
 
 def _scan_micrometer(text: str) -> List[tuple]:
-    """Retorna (posição, nome, tipo, chaves de tag, completo, tem_histograma, percentis_no_cliente)."""
+    """Returns (position, name, type, tag keys, complete, has_histogram, client_percentiles)."""
     if "io.micrometer" not in text:
         return []
     found = []
     for regex, registry in ((_MM_BUILDER, False), (_MM_REGISTRY, True), (_MM_ANNOTATION, False)):
         for m in regex.finditer(text):
             kind = m.group(1) if regex is _MM_BUILDER else _MM_KIND[m.group(1)]
-            open_paren = text.rindex("(", m.start(), m.start(2))  # o '(' logo antes do nome
+            open_paren = text.rindex("(", m.start(), m.start(2))  # the '(' right before the name
             snippet = text[m.start(): _call_extent(text, open_paren)]
             args = _call_args(text, open_paren)
             if registry and kind == "Gauge":
-                # gauge(nome, [tags,] objeto, função): só Tags.of(...) explícito conta como tag
+                # gauge(name, [tags,] object, function): only an explicit Tags.of(...) counts as tags
                 tag_arg = args[1:2] if args[1:2] and args[1].strip().startswith("Tags.") else None
                 keys, _ = _mm_tag_keys("", tag_arg)
                 complete = False
@@ -630,8 +630,8 @@ def scan(root: str, target: str) -> List[Finding]:
                 sources.append((path, fh.read()))
         except OSError:
             continue
-    # MeterFilter global com DistributionStatisticConfig.builder().percentilesHistogram(true): não dá para
-    # saber a quais métricas se aplica, então MET-10 vira só um lembrete de conferir.
+    # Global MeterFilter with DistributionStatisticConfig.builder().percentilesHistogram(true): there is no way to
+    # know which metrics it applies to, so MET-10 becomes just a reminder to check.
     mm_filter = next((os.path.relpath(p, base) for p, t in sources
                       if "io.micrometer" in t and re.search(r"percentilesHistogram\(\s*true\s*\)", t)), None)
     for path, text in sources:
@@ -663,7 +663,7 @@ def scan(root: str, target: str) -> List[Finding]:
             if mm_filter:
                 for f in local:
                     if f.code == "MET-10":
-                        f.message += f" (há um MeterFilter com percentilesHistogram(true) em {mm_filter}: confira se cobre esta métrica)"
+                        f.message += f" (there is a MeterFilter with percentilesHistogram(true) in {mm_filter}: check whether it covers this metric)"
             for f in local:
                 f.location = loc
             findings += local
@@ -673,8 +673,8 @@ def scan(root: str, target: str) -> List[Finding]:
         if len(sets) > 1:
             desc = "; ".join(f"{loc}: {{{', '.join(k) or '—'}}}" for k, loc in sets.items())
             findings.append(Finding(ERROR, "MET-11", name,
-                                    "mesma métrica registrada com conjuntos de tags diferentes — o registry "
-                                    f"Prometheus rejeita ou descarta séries. Use as mesmas chaves em todo lugar: {desc}",
+                                    "same metric registered with different tag sets — the Prometheus registry "
+                                    f"rejects or drops series. Use the same keys everywhere: {desc}",
                                     next(iter(sets.values()))))
     return findings
 
@@ -690,17 +690,17 @@ def _load_file(path: Optional[str]) -> Optional[Any]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Lint de métricas (skill observability).")
-    ap.add_argument("definitions", nargs="?", help="arquivo de definições (observability/metrics.yaml)")
-    ap.add_argument("--attributes", help="catálogo (padrão: attributes.yaml ao lado das definições)")
-    ap.add_argument("--budget", help="orçamento (padrão: budget.yaml ao lado das definições)")
-    ap.add_argument("--target", choices=["otel", "prometheus"], help="sobrescreve o 'target' das definições")
-    ap.add_argument("--scan", metavar="PATH", help="varre código-fonte em vez de ler definições")
+    ap = argparse.ArgumentParser(description="Metrics linter (observability skill).")
+    ap.add_argument("definitions", nargs="?", help="definitions file (observability/metrics.yaml)")
+    ap.add_argument("--attributes", help="catalog (default: attributes.yaml next to the definitions)")
+    ap.add_argument("--budget", help="budget (default: budget.yaml next to the definitions)")
+    ap.add_argument("--target", choices=["otel", "prometheus"], help="overrides the definitions' 'target'")
+    ap.add_argument("--scan", metavar="PATH", help="scans source code instead of reading definitions")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     args = ap.parse_args(argv)
 
     if not args.definitions and not args.scan:
-        ap.error("informe o arquivo de definições ou --scan PATH")
+        ap.error("give the definitions file or --scan PATH")
 
     findings: List[Finding] = []
     if args.scan:
@@ -709,10 +709,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             defs = _load_file(args.definitions)
         except obs_yaml.YamlError as e:
-            print(f"ERROR   CONFIG       {args.definitions}: YAML inválido: {e}", file=sys.stderr)
+            print(f"ERROR   CONFIG       {args.definitions}: invalid YAML: {e}", file=sys.stderr)
             return 1
         if not isinstance(defs, dict):
-            print(f"ERROR   CONFIG       {args.definitions}: arquivo vazio ou não é um mapa", file=sys.stderr)
+            print(f"ERROR   CONFIG       {args.definitions}: empty file or not a map", file=sys.stderr)
             return 1
         base = os.path.dirname(os.path.abspath(args.definitions))
         attrs_doc = _load_file(args.attributes or os.path.join(base, "attributes.yaml"))
@@ -729,7 +729,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         for f in findings:
             print(f.text())
-        print(f"\n{errors} erro(s), {warnings} aviso(s)")
+        print(f"\n{errors} error(s), {warnings} warning(s)")
     return 1 if errors else 0
 
 

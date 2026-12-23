@@ -1,8 +1,0 @@
-schema_version: "1.1"
-name: node-trace-quebra-na-fila
-expected_outcome: |
-  Identifica que o contexto não é propagado pelas mensagens (o wrapper publish monta a mensagem sem headers de
-  contexto e o consumer não extrai nada); injeta traceparent nos headers da mensagem no producer (span PRODUCER) e extrai no
-  consumer criando span CONSUMER ligado ao producer (link ou pai), sem mudar de ferramenta; e explica como verificar.
-context:
-  scaffold_script: place-files.sh

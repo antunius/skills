@@ -1,49 +1,49 @@
-# Java/Spring — implementação dos padrões
+# Java/Spring — implementing the patterns
 
-Base: Spring Boot 3.x, Java 17+. **Confira as versões no `pom.xml`/`build.gradle` antes de escrever**: nomes de propriedades e métodos de builder mudam entre minors (ex.: `RestTemplateBuilder.setConnectTimeout` foi depreciado no Boot 3.4 em favor de `connectTimeout`; o Boot 3.4 introduziu `spring.http.client.*`). Em dúvida, prefira configurar no código (estável) e consulte a documentação da versão.
+Baseline: Spring Boot 3.x, Java 17+. **Check the versions in `pom.xml`/`build.gradle` before writing**: property names and builder methods change between minors (e.g. `RestTemplateBuilder.setConnectTimeout` was deprecated in Boot 3.4 in favor of `connectTimeout`; Boot 3.4 introduced `spring.http.client.*`). When in doubt, prefer configuring in code (stable) and consult the documentation for the version.
 
-## 1. Dependências
+## 1. Dependencies
 
 ```xml
 <dependency><groupId>io.github.resilience4j</groupId><artifactId>resilience4j-spring-boot3</artifactId></dependency>
 <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-aop</artifactId></dependency>
 <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-actuator</artifactId></dependency>
-<!-- testes -->
+<!-- tests -->
 <dependency><groupId>org.testcontainers</groupId><artifactId>toxiproxy</artifactId><scope>test</scope></dependency>
 <dependency><groupId>org.wiremock.integrations.testcontainers</groupId><artifactId>wiremock-testcontainers-module</artifactId><scope>test</scope></dependency>
-<!-- só no profile chaos -->
+<!-- only in the chaos profile -->
 <dependency><groupId>de.codecentric</groupId><artifactId>chaos-monkey-spring-boot</artifactId></dependency>
 ```
-Fixe versões pelo BOM do projeto ou pela última compatível no Maven Central. Sem o starter AOP, as anotações do Resilience4j **não fazem nada** (sem erro).
+Pin versions through the project's BOM or the latest compatible one on Maven Central. Without the AOP starter, the Resilience4j annotations **do nothing** (with no error).
 
-## 2. Timeouts por cliente
+## 2. Timeouts per client
 
-| Cliente | Onde | Default perigoso |
+| Client | Where | Dangerous default |
 |---|---|---|
-| `RestTemplate` / `RestClient` | request factory | `SimpleClientHttpRequestFactory` sem timeout = infinito |
-| `WebClient` (Reactor Netty) | `HttpClient` | sem `responseTimeout` = espera para sempre |
-| OpenFeign | `spring.cloud.openfeign.client.config.<cliente>` | read 60 s |
-| HikariCP | `spring.datasource.hikari.connection-timeout` | 30 s para obter conexão |
-| JDBC statement | `statement_timeout`/`query.timeout` | sem limite |
+| `RestTemplate` / `RestClient` | request factory | `SimpleClientHttpRequestFactory` without a timeout = infinite |
+| `WebClient` (Reactor Netty) | `HttpClient` | without `responseTimeout` = waits forever |
+| OpenFeign | `spring.cloud.openfeign.client.config.<client>` | read 60 s |
+| HikariCP | `spring.datasource.hikari.connection-timeout` | 30 s to get a connection |
+| JDBC statement | `statement_timeout`/`query.timeout` | no limit |
 | Redis (Lettuce) | `spring.data.redis.timeout` | 60 s |
-| Kafka producer | `max.block.ms`, `delivery.timeout.ms` | `send()` bloqueia até 60 s com broker fora |
+| Kafka producer | `max.block.ms`, `delivery.timeout.ms` | `send()` blocks up to 60 s with the broker down |
 
 ```java
 @Bean
-RestClient freteClient(RestClient.Builder builder, @Value("${frete.url}") String url) {
+RestClient shippingClient(RestClient.Builder builder, @Value("${shipping.url}") String url) {
     var http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(500)).build();
     var factory = new JdkClientHttpRequestFactory(http);
     factory.setReadTimeout(Duration.ofMillis(800));
     return builder.baseUrl(url).requestFactory(factory).build();
 }
 
-@Bean // RestTemplate (Boot 3.4+: connectTimeout/readTimeout; antes: setConnectTimeout/setReadTimeout)
-RestTemplate pagamentoRestTemplate(RestTemplateBuilder b) {
+@Bean // RestTemplate (Boot 3.4+: connectTimeout/readTimeout; before: setConnectTimeout/setReadTimeout)
+RestTemplate paymentRestTemplate(RestTemplateBuilder b) {
     return b.connectTimeout(Duration.ofMillis(500)).readTimeout(Duration.ofSeconds(2)).build();
 }
 
 @Bean
-WebClient estoqueWebClient(WebClient.Builder b) {
+WebClient stockWebClient(WebClient.Builder b) {
     var http = reactor.netty.http.client.HttpClient.create()
         .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 500)
         .responseTimeout(Duration.ofMillis(800));
@@ -54,7 +54,7 @@ WebClient estoqueWebClient(WebClient.Builder b) {
 ```yaml
 spring:
   cloud.openfeign.client.config:
-    frete: { connect-timeout: 500, read-timeout: 800 }      # ms
+    shipping: { connect-timeout: 500, read-timeout: 800 }      # ms
   datasource:
     url: jdbc:postgresql://db:5432/app?options=-c%20statement_timeout=5000
     hikari: { connection-timeout: 2000, maximum-pool-size: 10 }
@@ -68,42 +68,42 @@ spring:
 
 ## 3. Resilience4j
 
-Configuração base comentada em `templates/resilience4j.application.yaml`. Uso:
+Commented base configuration in `templates/resilience4j.application.yaml`. Usage:
 
 ```java
 @Service
-class FreteService {
-    private final RestClient frete;
+class ShippingService {
+    private final RestClient shipping;
 
-    @Retry(name = "frete")
-    @CircuitBreaker(name = "frete", fallbackMethod = "freteEstimado")
-    @Bulkhead(name = "frete")
-    public Cotacao cotar(Pedido p) {
-        return frete.post().uri("/cotacoes").body(p).retrieve().body(Cotacao.class);
+    @Retry(name = "shipping")
+    @CircuitBreaker(name = "shipping", fallbackMethod = "estimatedShipping")
+    @Bulkhead(name = "shipping")
+    public Quote quote(Order p) {
+        return shipping.post().uri("/quotes").body(p).retrieve().body(Quote.class);
     }
 
-    // mesma assinatura + a exceção como último parâmetro; seja específico no tipo
-    private Cotacao freteEstimado(Pedido p, CallNotPermittedException e) { return Cotacao.estimada(p); }
-    private Cotacao freteEstimado(Pedido p, ResourceAccessException e)  { return Cotacao.estimada(p); }
+    // same signature + the exception as the last parameter; be specific about the type
+    private Quote estimatedShipping(Order p, CallNotPermittedException e) { return Quote.estimated(p); }
+    private Quote estimatedShipping(Order p, ResourceAccessException e)  { return Quote.estimated(p); }
 }
 ```
 
-Armadilhas:
-- **Self-invocation:** chamar `this.cotar()` de outro método da mesma classe passa por fora do proxy — nenhum padrão é aplicado. Chame de outro bean.
-- **Exceções:** `retry-exceptions` e `record-exceptions` explícitos (I/O, 5xx). `ignore-exceptions` para erros de negócio e 4xx (`HttpClientErrorException`), e `CallNotPermittedException` no retry.
-- **4xx/5xx no RestClient:** `retrieve()` lança `HttpClientErrorException` (4xx) e `HttpServerErrorException` (5xx) — dá para separar por tipo na configuração.
-- **TimeLimiter** só se aplica a métodos que retornam `CompletableFuture`/tipos reativos; não cancela I/O bloqueante. O timeout real fica no cliente (§2).
-- **Métricas:** com Actuator + Micrometer, `resilience4j_circuitbreaker_state`, `resilience4j_circuitbreaker_calls_seconds`, `resilience4j_retry_calls_total`, `resilience4j_bulkhead_available_concurrent_calls`. Exponha `management.endpoints.web.exposure.include: health,prometheus,circuitbreakers`. Alertas: skill `observability`.
+Pitfalls:
+- **Self-invocation:** calling `this.quote()` from another method of the same class bypasses the proxy — no pattern is applied. Call it from another bean.
+- **Exceptions:** explicit `retry-exceptions` and `record-exceptions` (I/O, 5xx). `ignore-exceptions` for business errors and 4xx (`HttpClientErrorException`), and `CallNotPermittedException` in the retry.
+- **4xx/5xx in RestClient:** `retrieve()` throws `HttpClientErrorException` (4xx) and `HttpServerErrorException` (5xx) — they can be separated by type in the configuration.
+- **TimeLimiter** only applies to methods that return `CompletableFuture`/reactive types; it does not cancel blocking I/O. The real timeout lives in the client (§2).
+- **Metrics:** with Actuator + Micrometer, `resilience4j_circuitbreaker_state`, `resilience4j_circuitbreaker_calls_seconds`, `resilience4j_retry_calls_total`, `resilience4j_bulkhead_available_concurrent_calls`. Expose `management.endpoints.web.exposure.include: health,prometheus,circuitbreakers`. Alerts: `observability` skill.
 
-**Spring Retry** (se for o que o projeto usa): `@Retryable(retryFor = {ResourceAccessException.class}, noRetryFor = {HttpClientErrorException.class}, maxAttempts = 3, backoff = @Backoff(delay = 200, multiplier = 2, random = true))` + `@Recover`. `random = true` é o jitter.
+**Spring Retry** (if that is what the project uses): `@Retryable(retryFor = {ResourceAccessException.class}, noRetryFor = {HttpClientErrorException.class}, maxAttempts = 3, backoff = @Backoff(delay = 200, multiplier = 2, random = true))` + `@Recover`. `random = true` is the jitter.
 
 ## 4. Kafka (Spring Kafka)
 
-**Error handler com DLT e backoff:**
+**Error handler with DLT and backoff:**
 ```java
 @Bean
 DefaultErrorHandler errorHandler(KafkaTemplate<Object, Object> template) {
-    var recoverer = new DeadLetterPublishingRecoverer(template);   // publica em <topic>-dlt (Spring Kafka 3.x)
+    var recoverer = new DeadLetterPublishingRecoverer(template);   // publishes to <topic>-dlt (Spring Kafka 3.x)
     var backoff = new ExponentialBackOffWithMaxRetries(3);
     backoff.setInitialInterval(500); backoff.setMultiplier(2); backoff.setMaxInterval(5000);
     var handler = new DefaultErrorHandler(recoverer, backoff);
@@ -111,119 +111,119 @@ DefaultErrorHandler errorHandler(KafkaTemplate<Object, Object> template) {
     return handler;
 }
 ```
-- Desserialização: `ErrorHandlingDeserializer` envolvendo o deserializer real, senão a poison pill trava o consumer em loop.
-- Commit: deixe o container comitar depois do listener (`AckMode.BATCH`/`RECORD`, padrão) ou `MANUAL` com `ack.acknowledge()` **depois** do efeito comitado. `enable-auto-commit: true` comita por tempo, independente do efeito.
-- Ordem: chave de partição = id do agregado (`kafkaTemplate.send(topic, pedidoId, evento)`).
-- Producer: `acks=all` e `enable.idempotence=true` (padrão nos clientes Kafka 3.x) evitam duplicata **no broker** por retry do producer — não evitam duplicata no consumer.
+- Deserialization: `ErrorHandlingDeserializer` wrapping the real deserializer, otherwise the poison pill puts the consumer in a loop.
+- Commit: let the container commit after the listener (`AckMode.BATCH`/`RECORD`, default) or `MANUAL` with `ack.acknowledge()` **after** the effect is committed. `enable-auto-commit: true` commits by time, regardless of the effect.
+- Ordering: partition key = aggregate id (`kafkaTemplate.send(topic, orderId, event)`).
+- Producer: `acks=all` and `enable.idempotence=true` (default in Kafka 3.x clients) avoid duplicates **in the broker** from producer retries — they do not avoid duplicates in the consumer.
 
-**Idempotent consumer (inbox)** — modelo completo em `templates/patterns/inbox/`:
+**Idempotent consumer (inbox)** — complete model in `templates/patterns/inbox/`:
 ```java
-@KafkaListener(topics = "pagamentos")
+@KafkaListener(topics = "payments")
 @Transactional
-public void on(PagamentoAprovado e) {
-    if (inbox.registrar(e.eventId()) == 0) return;   // insert ... on conflict do nothing; 0 = já processado
-    contas.creditar(e.contaId(), e.valor());          // mesmo commit do registro
+public void on(PaymentApproved e) {
+    if (inbox.register(e.eventId()) == 0) return;     // insert ... on conflict do nothing; 0 = already processed
+    accounts.credit(e.accountId(), e.amount());       // same commit as the record
 }
 ```
 
 ## 5. Outbox
 
-Modelo em `templates/patterns/outbox/` (DDL + relay). Essência:
+Model in `templates/patterns/outbox/` (DDL + relay). Essence:
 ```java
 @Transactional
-public Pedido criar(NovoPedido cmd) {
-    var pedido = pedidos.save(Pedido.de(cmd));
-    outbox.save(OutboxEvent.of("pedido", pedido.getId(), "PedidoCriado", json(pedido)));
-    return pedido;                                     // nenhum kafkaTemplate.send aqui
+public Order create(NewOrder cmd) {
+    var order = orders.save(Order.from(cmd));
+    outbox.save(OutboxEvent.of("order", order.getId(), "OrderCreated", json(order)));
+    return order;                                      // no kafkaTemplate.send here
 }
 ```
-Relay: `@Scheduled` lendo `select … from outbox where published_at is null order by id limit 100 for update skip locked`, publica com a chave do agregado, marca `published_at`. Com várias instâncias, `skip locked` evita publicar em dobro (o consumidor continua precisando ser idempotente). Alternativas: Debezium (CDC) com o outbox event router; Spring Modulith (`spring-modulith-events-*`) que persiste o registro de publicação.
+Relay: `@Scheduled` reading `select … from outbox where published_at is null order by id limit 100 for update skip locked`, publishes with the aggregate's key, sets `published_at`. With several instances, `skip locked` avoids publishing twice (the consumer still needs to be idempotent). Alternatives: Debezium (CDC) with the outbox event router; Spring Modulith (`spring-modulith-events-*`), which persists the publication record.
 
-### 5.1 Saga (vários efeitos remotos)
+### 5.1 Saga (several remote effects)
 
-Modelo em `templates/patterns/saga/` (DDL, `SagaDefinition`, `SagaOrchestrator`, `PedidoSagaExemplo`). Requer Postgres, `@EnableScheduling`, Java 17+. Antes de usar, faça a decisão por passo de `faults/consistency.md`: muitos fluxos não precisam de saga.
+Model in `templates/patterns/saga/` (DDL, `SagaDefinition`, `SagaOrchestrator`, `OrderSagaExample`). Requires Postgres, `@EnableScheduling`, Java 17+. Before using it, make the per-step decision in `faults/consistency.md`: many flows do not need a saga.
 ```java
-@Transactional                                          // endpoint (responde 202) ou listener
-public void receber(PedidoRecebido e) {
-    if (inbox.registrar(..., e.eventId(), ...) == 0) return;   // só no listener
-    pedidos.inserir(e.pedidoId(), "PROCESSANDO");
-    sagas.iniciar("pedido", e.pedidoId(), json(e));     // mesmo commit; nenhuma chamada remota aqui
+@Transactional                                          // endpoint (responds 202) or listener
+public void receive(OrderReceived e) {
+    if (inbox.register(..., e.eventId(), ...) == 0) return;    // listener only
+    orders.insert(e.orderId(), "PROCESSING");
+    sagas.start("order", e.orderId(), json(e));         // same commit; no remote call here
 }
 
-new SagaDefinition("pedido", Duration.ofMinutes(10), List.of(
-    passo("estoque",   COMPENSAVEL,     ctx -> reservar(ctx.chave()), ctx -> cancelarReserva(ctx.chave())),
-    passo("pagamento", PONTO_SEM_VOLTA, ctx -> cobrar(ctx.chave()),   ctx -> estornar(ctx.chave())),
-    passo("entrega",   REPETIVEL,       ctx -> agendar(ctx.chave()),  ctx -> { })));
+new SagaDefinition("order", Duration.ofMinutes(10), List.of(
+    step("stock",    COMPENSABLE,        ctx -> reserve(ctx.key()),  ctx -> cancelReservation(ctx.key())),
+    step("payment",  POINT_OF_NO_RETURN, ctx -> charge(ctx.key()),   ctx -> refund(ctx.key())),
+    step("delivery", RETRIABLE,          ctx -> schedule(ctx.key()), ctx -> { })));
 ```
-- `ctx.chave()` = `sagaId:passo`, estável entre tentativas. O destino precisa honrá-la; se não aceita Idempotency-Key, consulte pelo id de negócio antes de repetir.
-- `RecusaDefinitiva` (4xx de negócio) compensa; qualquer outra exceção repete com backoff.
-- `MAX_TENTATIVAS` × backoff precisa cobrir a queda que você quer suportar (20 ≈ 45 min); até o ponto sem volta, vale também o `prazo` da saga. O que acabar primeiro decide.
-- Timeout HTTP de um passo < `LEASE`. Desligue o `@Retry` do cliente usado pela saga: quem repete é ela (uma camada só).
-- O contrato do endpoint muda de 201 síncrono para 202 + consulta de status: **combine com quem consome a API antes**.
-- Alerta em `INTERVENCAO` > 0 e em saga além do prazo; `retomar(id)` depois de resolver a causa.
-- Teste cada passo falhando, a resposta perdida, o crash antes de gravar `CONCLUIDO`, a compensação falhando e dois workers ao mesmo tempo. Asserte o número de efeitos por chave no destino, não só o status da saga.
+- `ctx.key()` = `sagaId:step`, stable across attempts. The destination must honor it; if it does not accept an Idempotency-Key, query by the business id before repeating.
+- `PermanentRejection` (business 4xx) compensates; any other exception retries with backoff.
+- `MAX_ATTEMPTS` × backoff must cover the outage you want to withstand (20 ≈ 45 min); up to the point of no return, the saga's `deadline` also applies. Whichever ends first decides.
+- HTTP timeout of a step < `LEASE`. Turn off `@Retry` on the client used by the saga: the saga is the one that retries (a single layer).
+- The endpoint's contract changes from a synchronous 201 to 202 + a status query: **agree on it with the API's consumers beforehand**.
+- Alert on `INTERVENTION` > 0 and on a saga past its deadline; `resume(id)` after resolving the cause.
+- Test each step failing, the lost response, the crash before writing `COMPLETED`, the compensation failing and two workers at the same time. Assert the number of effects per key at the destination, not only the saga's status.
 
 ## 6. Idempotency key (API)
 
-Modelo em `templates/patterns/idempotency/`. Fluxo:
-1. `Idempotency-Key` obrigatório no POST de efeito (400 se ausente, se for política).
-2. `insert into idempotency_key(key, request_hash, status) values (?, ?, 'IN_PROGRESS')` — **a unique constraint é a trava**, não um `exists` antes.
-3. Conflito na chave: mesmo hash + `DONE` → devolve a resposta guardada; mesmo hash + `IN_PROGRESS` → 409 (tente depois); hash diferente → 422.
-4. Executa o efeito, grava `status = DONE`, `response_status`, `response_body` — idealmente na mesma transação do efeito.
-5. TTL (ex.: 24 h) com limpeza periódica.
-Complemente com unique constraint de negócio (ex.: `unique(pedido_id)` em `cobranca`).
+Model in `templates/patterns/idempotency/`. Flow:
+1. `Idempotency-Key` mandatory on a POST with an effect (400 if absent, if that is the policy).
+2. `insert into idempotency_key(key, request_hash, status) values (?, ?, 'IN_PROGRESS')` — **the unique constraint is the lock**, not an `exists` beforehand.
+3. Conflict on the key: same hash + `DONE` → returns the stored response; same hash + `IN_PROGRESS` → 409 (try later); different hash → 422.
+4. Runs the effect, writes `status = DONE`, `response_status`, `response_body` — ideally in the same transaction as the effect.
+5. TTL (e.g. 24 h) with periodic cleanup.
+Complement it with a business unique constraint (e.g. `unique(order_id)` on `charge`).
 
-## 7. Concorrência no banco
+## 7. Concurrency in the database
 
 ```java
-@Entity class Estoque { @Id Long id; int quantidade; @Version long version; }
+@Entity class Stock { @Id Long id; int quantity; @Version long version; }
 
 @Retryable(retryFor = ObjectOptimisticLockingFailureException.class, maxAttempts = 3, backoff = @Backoff(delay = 20, random = true))
 @Transactional
-public void reservar(long id, int qtd) {
+public void reserve(long id, int qty) {
     var e = repo.findById(id).orElseThrow();
-    if (e.getQuantidade() < qtd) throw new EstoqueInsuficiente();
-    e.setQuantidade(e.getQuantidade() - qtd);           // @Version detecta a corrida no flush
+    if (e.getQuantity() < qty) throw new InsufficientStock();
+    e.setQuantity(e.getQuantity() - qty);               // @Version detects the race on flush
 }
 
-// ou atômico, sem ler antes:
+// or atomic, without reading first:
 @Modifying
-@Query("update Estoque e set e.quantidade = e.quantidade - :qtd where e.id = :id and e.quantidade >= :qtd")
-int reservarAtomico(long id, int qtd);                   // 0 linhas = insuficiente
+@Query("update Stock e set e.quantity = e.quantity - :qty where e.id = :id and e.quantity >= :qty")
+int reserveAtomically(long id, int qty);                 // 0 rows = insufficient
 ```
-Deadlock/serialization failure (`CannotAcquireLockException`, SQLState `40001`/`40P01`): retry da **transação inteira** (anotação fora do `@Transactional`), com backoff curto.
+Deadlock/serialization failure (`CannotAcquireLockException`, SQLState `40001`/`40P01`): retry of the **whole transaction** (annotation outside `@Transactional`), with a short backoff.
 
-## 8. Ciclo de vida
+## 8. Lifecycle
 
 ```yaml
 server.shutdown: graceful
 spring.lifecycle.timeout-per-shutdown-phase: 20s
 management:
-  endpoint.health.probes.enabled: true                 # automático em Kubernetes
+  endpoint.health.probes.enabled: true                 # automatic on Kubernetes
   endpoint.health.group:
-    liveness.include: livenessState                    # nunca db/redis/kafka
-    readiness.include: readinessState,db               # dependência essencial pode tirar do balanceador
+    liveness.include: livenessState                    # never db/redis/kafka
+    readiness.include: readinessState,db               # an essential dependency may take it out of the load balancer
 ```
-Kubernetes: `terminationGracePeriodSeconds` > `timeout-per-shutdown-phase` + `preStop` (`sleep 5–10` para o endpoint sair do Service antes de parar de aceitar conexões); `startupProbe` para apps que demoram a subir; `PodDisruptionBudget`.
-Consumers Kafka param no shutdown do contexto e comitam o que concluíram; efeito em andamento + kill = reentrega → idempotência.
+Kubernetes: `terminationGracePeriodSeconds` > `timeout-per-shutdown-phase` + `preStop` (`sleep 5–10` for the endpoint to leave the Service before it stops accepting connections); `startupProbe` for apps that are slow to start; `PodDisruptionBudget`.
+Kafka consumers stop on context shutdown and commit what they completed; an effect in progress + kill = redelivery → idempotency.
 
-## 9. Profile `chaos`
+## 9. `chaos` profile
 
-`templates/application-chaos.yaml`: URLs das dependências apontando para o Toxiproxy e Chaos Monkey habilitável via Actuator. Rode a app com `--spring.profiles.active=chaos` (ou `SPRING_PROFILES_ACTIVE=chaos` no compose). Nunca ative em produção; mantenha a dependência do Chaos Monkey num profile Maven/Gradle se o time preferir não empacotá-la.
+`templates/application-chaos.yaml`: dependency URLs pointing to Toxiproxy and Chaos Monkey that can be enabled through Actuator. Run the app with `--spring.profiles.active=chaos` (or `SPRING_PROFILES_ACTIVE=chaos` in compose). Never activate it in production; keep the Chaos Monkey dependency in a Maven/Gradle profile if the team prefers not to package it.
 
-## 10. Testes que reproduzem a falha
+## 10. Tests that reproduce the failure
 
-- **Falha de rede/dependência:** `templates/FaultInjectionIT.java` (Toxiproxy + WireMock + Postgres via Testcontainers).
-- **Concorrência/duplicidade:** N threads disparando a mesma operação ao mesmo tempo, liberadas por um `CountDownLatch`, e asserção na **invariante** (count no banco), não no status:
+- **Network/dependency failure:** `templates/FaultInjectionIT.java` (Toxiproxy + WireMock + Postgres through Testcontainers).
+- **Concurrency/duplication:** N threads firing the same operation at the same time, released by a `CountDownLatch`, and an assertion on the **invariant** (count in the database), not on the status:
 ```java
 var start = new CountDownLatch(1);
 var pool = Executors.newFixedThreadPool(20);
 var futures = IntStream.range(0, 20).mapToObj(i -> pool.submit(() -> {
     start.await();
-    return rest.postForEntity("/pagamentos", req(headers("Idempotency-Key", "k-1")), String.class).getStatusCode();
+    return rest.postForEntity("/payments", req(headers("Idempotency-Key", "k-1")), String.class).getStatusCode();
 })).toList();
 start.countDown();
 for (var f : futures) f.get(10, SECONDS);
-assertThat(jdbc.queryForObject("select count(*) from cobranca where pedido_id = 'p-1'", Integer.class)).isEqualTo(1);
+assertThat(jdbc.queryForObject("select count(*) from charge where order_id = 'p-1'", Integer.class)).isEqualTo(1);
 ```
-- **Kafka duplicado:** publique o mesmo evento duas vezes (mesmo `eventId`) e aguarde (`Awaitility`) que o efeito tenha sido aplicado uma vez.
+- **Duplicate Kafka message:** publish the same event twice (same `eventId`) and wait (`Awaitility`) for the effect to have been applied once.

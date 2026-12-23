@@ -1,4 +1,4 @@
-"""Testes dos scripts da skill resilience (somente biblioteca padrão).
+"""Tests for the resilience skill's scripts (standard library only).
 
     cd skills/resilience && python3 -m unittest discover -s scripts/tests -v
 """
@@ -63,11 +63,11 @@ class TestFlatten(unittest.TestCase):
     def test_relaxed_binding_and_nesting(self):
         flat = scan_risks.flatten({"spring": {"data.redis": {"connect-timeout": "1s"},
                                               "cloud": {"openfeign": {"client": {"config": {
-                                                  "Frete_Api": {"readTimeout": 800}}}}}},
+                                                  "Shipping_Api": {"readTimeout": 800}}}}}},
                                    "management": {"endpoint": {"health": {"group": {"liveness": {
                                        "include": ["livenessState", "db"]}}}}}})
         self.assertEqual(flat["spring.data.redis.connecttimeout"], "1s")
-        self.assertEqual(flat["spring.cloud.openfeign.client.config.frete_api.readtimeout".replace("_", "")], 800)
+        self.assertEqual(flat["spring.cloud.openfeign.client.config.shipping_api.readtimeout".replace("_", "")], 800)
         self.assertEqual(flat["management.endpoint.health.group.liveness.include.1"], "db")
 
     def test_bracket_keys(self):
@@ -96,15 +96,15 @@ class TestMethodExtraction(unittest.TestCase):
     def test_java_methods_with_annotations_and_generics(self):
         src = '''class A {
     @PostMapping(value = "/x", consumes = {"application/json"})
-    public ResponseEntity<List<String>> criar(@RequestBody Map<String, Object> b) throws IOException {
+    public ResponseEntity<List<String>> create(@RequestBody Map<String, Object> b) throws IOException {
         if (b.isEmpty()) { return null; }
-        String s = "chave { não conta }";
+        String s = "brace { does not count }";
         return ok();
     }
-    void outro() { new Thread(new Runnable() { public void run() {} }).start(); }
+    void other() { new Thread(new Runnable() { public void run() {} }).start(); }
 }'''
         ms = scan_risks.extract_methods(src)
-        self.assertEqual([m.name for m in ms], ["criar", "outro"])
+        self.assertEqual([m.name for m in ms], ["create", "other"])
         self.assertIn("@PostMapping", ms[0].header)
         self.assertIn("return ok();", ms[0].body)
         self.assertEqual(ms[0].line, 3)
@@ -112,14 +112,14 @@ class TestMethodExtraction(unittest.TestCase):
     def test_kotlin_fun(self):
         src = '''class A(private val repo: Repo) {
     @KafkaListener(topics = ["x"])
-    fun on(e: Evento) {
+    fun on(e: Event) {
         repo.save(e)
     }
 
-    fun soma(a: Int, b: Int): Int = a + b
+    fun sum(a: Int, b: Int): Int = a + b
 }'''
         ms = scan_risks.extract_methods(src, kotlin=True)
-        self.assertEqual([m.name for m in ms], ["on", "soma"])
+        self.assertEqual([m.name for m in ms], ["on", "sum"])
         self.assertIn("@KafkaListener", ms[0].header)
 
 
@@ -133,9 +133,9 @@ class TestScanSampleRepo(unittest.TestCase):
 
     def assertRule(self, rule: str, file_part: str, severity: Optional[str] = None):
         hits = [f for f in self.by_id.get(rule, []) if file_part in f.file]
-        self.assertTrue(hits, f"{rule} não encontrado em {file_part}: {[(f.id, f.file) for f in self.findings]}")
+        self.assertTrue(hits, f"{rule} not found in {file_part}: {[(f.id, f.file) for f in self.findings]}")
         if severity:
-            self.assertTrue(any(f.severity == severity for f in hits), f"{rule} sem severidade {severity}")
+            self.assertTrue(any(f.severity == severity for f in hits), f"{rule} without severity {severity}")
         for f in hits:
             self.assertTrue(f.fix and f.line >= 1 and f.confidence in ("high", "medium", "low"))
         return hits
@@ -145,39 +145,39 @@ class TestScanSampleRepo(unittest.TestCase):
 
     def test_http(self):
         self.assertRule("RES-HTTP-01", "HttpConfig.java", "high")
-        self.assertRule("RES-HTTP-02", "FreteClient.java", "high")
+        self.assertRule("RES-HTTP-02", "ShippingClient.java", "high")
 
     def test_retry_and_cb(self):
-        self.assertRule("RES-RETRY-01", "PagamentoGateway.java", "high")
+        self.assertRule("RES-RETRY-01", "PaymentGateway.java", "high")
         r2 = self.by_id["RES-RETRY-02"]
-        self.assertTrue(any("application.yml" in f.file for f in r2))        # instância sem exponential backoff
-        self.assertTrue(any("PagamentoGateway" in f.file for f in r2))       # @Retryable sem backoff
-        self.assertRule("RES-CB-01", "PagamentoGateway.java", "low")
+        self.assertTrue(any("application.yml" in f.file for f in r2))        # instance without exponential backoff
+        self.assertTrue(any("PaymentGateway" in f.file for f in r2))         # @Retryable without backoff
+        self.assertRule("RES-CB-01", "PaymentGateway.java", "low")
 
     def test_consistency_and_messaging(self):
-        self.assertRule("RES-CONS-01", "PedidoService.java", "high")
-        self.assertRule("RES-MSG-01", "PagamentoListener.java", "high")
-        self.assertRule("RES-MSG-02", "PagamentoListener.java", "medium")
-        self.assertRule("RES-MSG-03", "PagamentoListener.java", "high")
+        self.assertRule("RES-CONS-01", "OrderService.java", "high")
+        self.assertRule("RES-MSG-01", "PaymentListener.java", "high")
+        self.assertRule("RES-MSG-02", "PaymentListener.java", "medium")
+        self.assertRule("RES-MSG-03", "PaymentListener.java", "high")
         self.assertRule("RES-MSG-03", "application.yml", "medium")
         self.assertRule("RES-KAFKA-01", "application.yml", "medium")
 
     def test_partial_flow(self):
         hit = self.assertRule("RES-CONS-02", "CheckoutService.java", "high")[0]
-        self.assertIn("4 efeitos externos", hit.message)
+        self.assertIn("4 external effects", hit.message)
         self.assertRule("RES-CONS-03", "CheckoutService.java", "medium")
         self.assertRule("RES-CONS-04", "CheckoutService.java", "medium")
         self.assertRule("RES-CONS-05", "CheckoutService.java", "medium")
 
     def test_business_rules(self):
-        self.assertRule("RES-BIZ-01", "PedidoController.java", "medium")
-        self.assertRule("RES-BIZ-02", "PedidoService.java", "medium")
-        hit = self.assertRule("RES-BIZ-03", "PedidoService.java", "medium")[0]
+        self.assertRule("RES-BIZ-01", "OrderController.java", "medium")
+        self.assertRule("RES-BIZ-02", "OrderService.java", "medium")
+        hit = self.assertRule("RES-BIZ-03", "OrderService.java", "medium")[0]
         self.assertEqual(hit.confidence, "high")
-        self.assertIn("Estoque", hit.message)
+        self.assertIn("Stock", hit.message)
 
     def test_lifecycle_and_infra(self):
-        self.assertRule("RES-LIFE-01", "LojaApplication.java", "medium")
+        self.assertRule("RES-LIFE-01", "StoreApplication.java", "medium")
         self.assertRule("RES-LIFE-02", "application.yml", "high")
         self.assertRule("RES-DB-01", "application.yml", "low")
         self.assertRule("RES-DB-02", "application.yml", "low")
@@ -197,8 +197,8 @@ class TestScanSampleRepo(unittest.TestCase):
         repo = os.path.join(ASSETS, "sample_repo")
         code, out, _ = run(scan_risks.main, [repo, "--format", "markdown"])
         self.assertEqual(code, 1)
-        self.assertIn("## Severidade Alta (high)", out)
-        self.assertIn("| ID | Local | Achado | Correção | Confiança |", out)
+        self.assertIn("## High severity", out)
+        self.assertIn("| ID | Location | Finding | Fix | Confidence |", out)
         code, out, _ = run(scan_risks.main, [repo, "--format", "json"])
         data = json.loads(out)
         self.assertEqual(set(f["id"] for f in data["findings"]), ALL_RULES)
@@ -206,9 +206,9 @@ class TestScanSampleRepo(unittest.TestCase):
                          {"id", "severity", "file", "line", "message", "fix", "confidence"})
         code, _, _ = run(scan_risks.main, [os.path.join(ASSETS, "clean_repo")])
         self.assertEqual(code, 0)
-        code, _, err = run(scan_risks.main, ["/nao/existe/repo"])
+        code, _, err = run(scan_risks.main, ["/does/not/exist/repo"])
         self.assertEqual(code, 2)
-        self.assertIn("não encontrado", err)
+        self.assertIn("not found", err)
 
     def test_output_file(self):
         tmp = tempfile.mkdtemp()
@@ -217,13 +217,13 @@ class TestScanSampleRepo(unittest.TestCase):
             code, stdout, _ = run(scan_risks.main, [os.path.join(ASSETS, "sample_repo"), "--format", "markdown",
                                                     "--output", out])
             self.assertEqual(code, 1)
-            self.assertIn("# Riscos de resiliência", read(out))
+            self.assertIn("# Resilience risks", read(out))
         finally:
             shutil.rmtree(tmp)
 
 
 class TestScanFixtures(unittest.TestCase):
-    """Fixtures inline por regra (casos positivos e negativos)."""
+    """Inline fixtures per rule (positive and negative cases)."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -263,7 +263,7 @@ class TestScanFixtures(unittest.TestCase):
         self.assertIn("RES-HTTP-01", self.ids())
 
     def test_feign_default_config_and_legacy_prefix(self):
-        self.java("F.java", '@FeignClient("estoque")\ninterface F {}')
+        self.java("F.java", '@FeignClient("stock")\ninterface F {}')
         self.assertIn("RES-HTTP-02", self.ids())
         self.conf("feign:\n  client:\n    config:\n      default:\n        connectTimeout: 500\n"
                   "        readTimeout: 800\n")
@@ -272,7 +272,7 @@ class TestScanFixtures(unittest.TestCase):
     def test_retry_idempotency_mention_suppresses(self):
         body = """class G {
     @Retryable(backoff = @Backoff(delay = 100, multiplier = 2))
-    Recibo cobrar(C c) { return rest.exchange("/c", HttpMethod.POST, new HttpEntity<>(c, h), Recibo.class).getBody(); }
+    Receipt charge(C c) { return rest.exchange("/c", HttpMethod.POST, new HttpEntity<>(c, h), Receipt.class).getBody(); }
 }"""
         self.java("G.java", body)
         self.assertEqual(self.ids(), ["RES-RETRY-01"])
@@ -286,20 +286,20 @@ class TestScanFixtures(unittest.TestCase):
       default:
         enable-exponential-backoff: true
     instances:
-      frete:
+      shipping:
         max-attempts: 3
-      pagamento:
+      payment:
         base-config: default
 """)
         ids = self.ids()
         self.assertNotIn("RES-RETRY-02", ids)
 
     def test_retry_annotation_without_instance(self):
-        self.java("G.java", 'class G { @Retry(name = "frete") Cot cotar() { return rest.getForObject("/c", Cot.class); } }')
+        self.java("G.java", 'class G { @Retry(name = "shipping") Quote quote() { return rest.getForObject("/c", Quote.class); } }')
         self.assertIn("RES-RETRY-02", self.ids())
 
     def test_circuit_breaker_with_fallback_is_clean(self):
-        self.java("G.java", 'class G { @CircuitBreaker(name = "x", fallbackMethod = "fb") Cot c() { return null; } }')
+        self.java("G.java", 'class G { @CircuitBreaker(name = "x", fallbackMethod = "fb") Quote c() { return null; } }')
         self.assertEqual(self.ids(), [])
 
     def test_dual_write_variants(self):
@@ -307,16 +307,16 @@ class TestScanFixtures(unittest.TestCase):
             streamBridge.send("out", p); } }""")
         self.assertEqual(self.ids(), ["RES-CONS-01"])
 
-    # ---- fluxo parcial (RES-CONS-02..05)
+    # ---- partial flow (RES-CONS-02..05)
     FEIGN = """@FeignClient(name = "x")
 interface %s {
     @PostMapping("/a") void %s(@RequestParam("id") Long id);
-    @GetMapping("/b/{id}") Info consultar(@PathVariable("id") Long id);
+    @GetMapping("/b/{id}") Info getStatus(@PathVariable("id") Long id);
 }"""
 
     def clients(self) -> None:
-        self.java("EstoqueClient.java", self.FEIGN % ("EstoqueClient", "reservar"))
-        self.java("PagamentoClient.java", self.FEIGN % ("PagamentoClient", "cobrar"))
+        self.java("StockClient.java", self.FEIGN % ("StockClient", "reserve"))
+        self.java("PaymentClient.java", self.FEIGN % ("PaymentClient", "charge"))
 
     def cons(self) -> List[scan_risks.Finding]:
         return [f for f in self.found() if f.id in ("RES-CONS-02", "RES-CONS-03", "RES-CONS-04", "RES-CONS-05")]
@@ -324,95 +324,95 @@ interface %s {
     def flow(self, body: str, header: str = "", extra: str = "") -> List[scan_risks.Finding]:
         self.clients()
         self.java("S.java", """class S {
-    private final EstoqueClient estoque;
-    private final PagamentoClient pagamento;
+    private final StockClient stock;
+    private final PaymentClient payment;
     private final InboxRepository inbox;
     %s
     %s
-    void f(Evento e) { %s }
+    void f(Event e) { %s }
 }""" % (extra, header, body))
         return self.cons()
 
     def test_partial_flow_endpoint_vs_listener_with_inbox(self):
-        body = "estoque.reservar(e.id()); pagamento.cobrar(e.id());"
+        body = "stock.reserve(e.id()); payment.charge(e.id());"
         hits = self.flow(body)
         self.assertEqual([(f.id, f.severity) for f in hits], [("RES-CONS-02", "medium")])
-        # inbox cala o RES-MSG-01, mas não protege as chamadas remotas
-        hits = self.flow("if (inbox.registrar(e.eventId()) == 0) return; " + body,
+        # the inbox silences RES-MSG-01, but does not protect the remote calls
+        hits = self.flow("if (inbox.register(e.eventId()) == 0) return; " + body,
                          '@KafkaListener(topics = "t") @Transactional')
         self.assertEqual([(f.id, f.severity) for f in hits], [("RES-CONS-02", "high")])
-        self.assertIn("inbox sozinha não evita", hits[0].message)
-        self.assertIn("rollback do @Transactional", hits[0].message)
+        self.assertIn("inbox alone does not prevent", hits[0].message)
+        self.assertIn("@Transactional rollback", hits[0].message)
 
     def test_partial_flow_ignores_reads_and_single_write(self):
-        self.assertEqual(self.flow("estoque.consultar(e.id()); pagamento.consultar(e.id()); pagamento.cobrar(e.id());"),
+        self.assertEqual(self.flow("stock.getStatus(e.id()); payment.getStatus(e.id()); payment.charge(e.id());"),
                          [])
 
     def test_partial_flow_exclusive_branches(self):
-        self.assertEqual(self.flow("if (e.a()) { estoque.reservar(e.id()); } else { pagamento.cobrar(e.id()); }"), [])
+        self.assertEqual(self.flow("if (e.a()) { stock.reserve(e.id()); } else { payment.charge(e.id()); }"), [])
 
     def test_partial_flow_through_private_methods_reports_once(self):
-        hits = self.flow("a(e); b(e);", extra="""void entrada(Evento e) { f(e); }
-    private void a(Evento e) { estoque.reservar(e.id()); }
-    private void b(Evento e) { this.pagamento.cobrar(e.id()); }""")
+        hits = self.flow("a(e); b(e);", extra="""void entry(Event e) { f(e); }
+    private void a(Event e) { stock.reserve(e.id()); }
+    private void b(Event e) { this.payment.charge(e.id()); }""")
         self.assertEqual([f.id for f in hits], ["RES-CONS-02"])
         self.assertIn("f():", hits[0].message)
 
     def test_partial_flow_listener_delegates_to_service_and_port(self):
         self.java("L.java", """class L { private final S s;
-            @KafkaListener(topics = "t") void on(Evento e) { s.processar(e); } }""")
-        self.java("Porta.java", "interface Cobranca { void cobrar(Long id); }")
-        self.java("Adapter.java", """class HttpCobranca implements Cobranca { private final RestClient http;
-            public void cobrar(Long id) { http.post().uri("/c").retrieve(); } }""")
-        self.java("S.java", """class S { private final Cobranca cobranca; private final NotaGateway nota;
-            void processar(Evento e) { cobranca.cobrar(e.id()); nota.emitir(e.id()); } }""")
+            @KafkaListener(topics = "t") void on(Event e) { s.process(e); } }""")
+        self.java("Port.java", "interface Charge { void charge(Long id); }")
+        self.java("Adapter.java", """class HttpCharge implements Charge { private final RestClient http;
+            public void charge(Long id) { http.post().uri("/c").retrieve(); } }""")
+        self.java("S.java", """class S { private final Charge charge; private final InvoiceGateway invoice;
+            void process(Event e) { charge.charge(e.id()); invoice.emit(e.id()); } }""")
         hits = self.cons()
         self.assertEqual([(f.id, f.severity, f.confidence) for f in hits], [("RES-CONS-02", "high", "medium")])
 
     def test_partial_flow_http_plus_message(self):
-        hits = self.flow('pagamento.cobrar(e.id()); kafkaTemplate.send("pago", e);')
+        hits = self.flow('payment.charge(e.id()); kafkaTemplate.send("paid", e);')
         self.assertEqual([f.id for f in hits], ["RES-CONS-02"])
-        self.assertIn("publicação de mensagem", hits[0].message)
+        self.assertIn("message publication", hits[0].message)
 
     def test_partial_flow_compensation_without_state_still_reported(self):
-        hits = self.flow("""estoque.reservar(e.id());
-            try { pagamento.cobrar(e.id()); } catch (Exception x) { compensar(e); throw x; }""")
+        hits = self.flow("""stock.reserve(e.id());
+            try { payment.charge(e.id()); } catch (Exception x) { compensate(e); throw x; }""")
         self.assertEqual([f.id for f in hits], ["RES-CONS-02"])
-        self.assertIn("se perde num crash", hits[0].message)
+        self.assertIn("lost in a crash", hits[0].message)
 
     def test_partial_flow_durable_saga_is_clean(self):
-        body = "estoque.reservar(e.id()); pagamento.cobrar(e.id());"
+        body = "stock.reserve(e.id()); payment.charge(e.id());"
         self.assertEqual(self.flow(body, extra="private final SagaRepository sagas;"), [])
         self.clients()
         self.java("S.java", """package x;
 import io.temporal.workflow.Workflow;
-class S { EstoqueClient estoque; PagamentoClient pagamento; void f(Evento e) { %s } }""" % body)
+class S { StockClient stock; PaymentClient payment; void f(Event e) { %s } }""" % body)
         self.assertEqual(self.cons(), [])
 
     def test_remote_write_in_transaction(self):
-        self.assertEqual([f.id for f in self.flow("pagamento.cobrar(e.id());", "@Transactional")], ["RES-CONS-03"])
-        self.assertEqual(self.flow("pagamento.cobrar(e.id());"), [])
-        self.assertEqual(self.flow("pagamento.consultar(e.id());", "@Transactional"), [])
+        self.assertEqual([f.id for f in self.flow("payment.charge(e.id());", "@Transactional")], ["RES-CONS-03"])
+        self.assertEqual(self.flow("payment.charge(e.id());"), [])
+        self.assertEqual(self.flow("payment.getStatus(e.id());", "@Transactional"), [])
 
     def test_remote_write_in_loop(self):
-        for body in ("for (Long id : e.ids()) { pagamento.cobrar(id); }", "for (Long id : e.ids()) pagamento.cobrar(id);",
-                     "e.ids().forEach(id -> pagamento.cobrar(id));"):
+        for body in ("for (Long id : e.ids()) { payment.charge(id); }", "for (Long id : e.ids()) payment.charge(id);",
+                     "e.ids().forEach(id -> payment.charge(id));"):
             self.assertEqual([f.id for f in self.flow(body)], ["RES-CONS-04"], body)
-        self.assertEqual(self.flow("for (Long id : e.ids()) { log.info(id); } pagamento.cobrar(e.id());"), [])
+        self.assertEqual(self.flow("for (Long id : e.ids()) { log.info(id); } payment.charge(e.id());"), [])
 
     def test_swallowed_remote_error(self):
         self.assertEqual([f.id for f in self.flow(
-            'try { pagamento.cobrar(e.id()); } catch (Exception x) { log.error("falhou", x); }')], ["RES-CONS-05"])
-        for handled in ("throw new Falha(x);", "pedido.setStatus(PAGAMENTO_PENDENTE);", "return;"):
-            self.assertEqual(self.flow("try { pagamento.cobrar(e.id()); } catch (Exception x) { %s }" % handled), [],
+            'try { payment.charge(e.id()); } catch (Exception x) { log.error("failed", x); }')], ["RES-CONS-05"])
+        for handled in ("throw new Failure(x);", "order.setStatus(PAYMENT_PENDING);", "return;"):
+            self.assertEqual(self.flow("try { payment.charge(e.id()); } catch (Exception x) { %s }" % handled), [],
                              handled)
 
     def test_partial_flow_kotlin(self):
-        write(os.path.join(self.tmp, "src/main/kotlin/x/S.kt"), """class S(private val estoque: EstoqueClient, private val pagamento: PagamentoClient) {
+        write(os.path.join(self.tmp, "src/main/kotlin/x/S.kt"), """class S(private val stock: StockClient, private val payment: PaymentClient) {
     @KafkaListener(topics = ["t"])
-    fun on(e: Evento) {
-        estoque.reservar(e.id)
-        pagamento.cobrar(e.id)
+    fun on(e: Event) {
+        stock.reserve(e.id)
+        payment.charge(e.id)
     }
 }""")
         self.clients()
@@ -426,28 +426,28 @@ class S { EstoqueClient estoque; PagamentoClient pagamento; void f(Evento e) { %
     def test_listener_with_dedupe_is_clean(self):
         self.java("L.java", """class L {
     @RabbitListener(queues = "q")
-    void on(Evento e) {
-        if (inbox.registrar(e.eventId()) == 0) return;
-        saldo.save(e);
+    void on(Event e) {
+        if (inbox.register(e.eventId()) == 0) return;
+        balance.save(e);
     }
 }""")
         self.assertEqual(self.ids(), [])
-        # existsBy...Event + save conta como dedupe (sem RES-MSG-01), mas é check-then-act (RES-BIZ-02)
+        # existsBy...Event + save counts as dedupe (no RES-MSG-01), but it is check-then-act (RES-BIZ-02)
         self.java("L.java", """class L {
     @RabbitListener(queues = "q")
-    void on(Evento e) {
+    void on(Event e) {
         if (repo.existsByEventId(e.eventId())) return;
-        saldo.save(e);
+        balance.save(e);
     }
 }""")
         self.assertEqual(self.ids(), ["RES-BIZ-02"])
 
     def test_listener_kotlin_increment_without_dedupe(self):
-        write(os.path.join(self.tmp, "src/main/kotlin/x/L.kt"), """class L(private val contas: Contas) {
-    @SqsListener("pagamentos")
-    fun on(e: Pagamento) {
-        val c = contas.get(e.conta)
-        c.saldo += e.valor
+        write(os.path.join(self.tmp, "src/main/kotlin/x/L.kt"), """class L(private val accounts: Accounts) {
+    @SqsListener("payments")
+    fun on(e: Payment) {
+        val c = accounts.get(e.account)
+        c.balance += e.amount
     }
 }""")
         self.assertIn("RES-MSG-01", self.ids())
@@ -459,75 +459,75 @@ class S { EstoqueClient estoque; PagamentoClient pagamento; void f(Evento e) { %
         self.assertEqual(self.ids(), [])
 
     def test_commit_sync_after_effect_is_fine(self):
-        self.java("L.java", """class L { @KafkaListener(topics = "t") void on(Evento e, Acknowledgment ack) {
-            inbox.registrar(e.eventId()); repo.save(e); ack.acknowledge(); } }
+        self.java("L.java", """class L { @KafkaListener(topics = "t") void on(Event e, Acknowledgment ack) {
+            inbox.register(e.eventId()); repo.save(e); ack.acknowledge(); } }
             class K { DefaultErrorHandler h; }""")
         self.assertEqual(self.ids(), [])
 
     def test_listener_delegating_effect_to_service(self):
-        self.java("L.java", """class L { @KafkaListener(topics = "t") void on(Evento e, Acknowledgment ack) {
-            ack.acknowledge(); contaService.aplicar(e); } }
+        self.java("L.java", """class L { @KafkaListener(topics = "t") void on(Event e, Acknowledgment ack) {
+            ack.acknowledge(); accountService.apply(e); } }
             class K { DefaultErrorHandler h; }""")
-        self.java("S.java", """class S { @Transactional public void aplicar(Evento e) {
-            Conta c = repo.findById(e.contaId()).orElseThrow();
-            c.setSaldo(c.getSaldo().add(e.valor())); repo.save(c); } }""")
+        self.java("S.java", """class S { @Transactional public void apply(Event e) {
+            Account c = repo.findById(e.accountId()).orElseThrow();
+            c.setBalance(c.getBalance().add(e.amount())); repo.save(c); } }""")
         ids = self.ids()
         self.assertIn("RES-MSG-01", ids)
         self.assertIn("RES-MSG-03", ids)
         self.assertIn("RES-BIZ-03", ids)
 
     def test_listener_delegating_to_idempotent_service(self):
-        self.java("L.java", """class L { @KafkaListener(topics = "t") void on(Evento e) { contaService.aplicar(e); } }
+        self.java("L.java", """class L { @KafkaListener(topics = "t") void on(Event e) { accountService.apply(e); } }
             class K { DefaultErrorHandler h; }""")
-        self.java("S.java", """class S { public void aplicar(Evento e) {
-            if (inbox.registrar(e.eventId()) == 0) return; repo.save(e); } }""")
+        self.java("S.java", """class S { public void apply(Event e) {
+            if (inbox.register(e.eventId()) == 0) return; repo.save(e); } }""")
         self.assertNotIn("RES-MSG-01", self.ids())
 
     def test_request_mapping_post(self):
         self.java("C.java", """class C {
     @RequestMapping(value = "/p", method = RequestMethod.POST)
-    R criar(@RequestBody P p) { return s.criar(p); }
+    R create(@RequestBody P p) { return s.create(p); }
 }""")
         self.assertEqual(self.ids(), ["RES-BIZ-01"])
 
     def test_check_then_act_find_is_present(self):
         self.java("S.java", """class S { void f(P p) {
-            if (repo.findByPedidoId(p.pedidoId()).isPresent()) return;
+            if (repo.findByOrderId(p.orderId()).isPresent()) return;
             repo.save(p); } }""")
         self.assertEqual(self.ids(), ["RES-BIZ-02"])
 
     def test_rmw_version_lock_and_unknown_type(self):
-        self.java("E.java", "@Entity\nclass Conta { @Id Long id; long saldo; }")
-        self.java("R.java", "interface ContaRepo extends JpaRepository<Conta, Long> {}")
-        self.java("S.java", """class S { private final ContaRepo contas;
-    void debitar(long id, long v) { var c = contas.findById(id).orElseThrow(); c.setSaldo(c.getSaldo() - v); }
+        self.java("E.java", "@Entity\nclass Account { @Id Long id; long balance; }")
+        self.java("R.java", "interface AccountRepo extends JpaRepository<Account, Long> {}")
+        self.java("S.java", """class S { private final AccountRepo accounts;
+    void debit(long id, long v) { var c = accounts.findById(id).orElseThrow(); c.setBalance(c.getBalance() - v); }
 }""")
         hits = [f for f in self.found() if f.id == "RES-BIZ-03"]
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0].confidence, "high")
-        self.java("E.java", "@Entity\nclass Conta { @Id Long id; long saldo; @Version long version; }")
+        self.java("E.java", "@Entity\nclass Account { @Id Long id; long balance; @Version long version; }")
         self.assertNotIn("RES-BIZ-03", self.ids())
-        # entidade sem @Version, mas método com @Lock
-        self.java("E.java", "@Entity\nclass Conta { @Id Long id; long saldo; }")
-        self.java("S.java", """class S { private final ContaRepo contas;
+        # entity without @Version, but method with @Lock
+        self.java("E.java", "@Entity\nclass Account { @Id Long id; long balance; }")
+        self.java("S.java", """class S { private final AccountRepo accounts;
     @Lock(LockModeType.PESSIMISTIC_WRITE)
-    void debitar(long id, long v) { var c = contas.findById(id).orElseThrow(); c.setSaldo(c.getSaldo() - v); }
+    void debit(long id, long v) { var c = accounts.findById(id).orElseThrow(); c.setBalance(c.getBalance() - v); }
 }""")
         self.assertNotIn("RES-BIZ-03", self.ids())
-        # tipo desconhecido → confiança baixa
+        # unknown type → low confidence
         self.java("S.java", """class S {
-    void debitar(long id, long v) { var c = carteiras.findById(id).orElseThrow(); c.setSaldo(c.getSaldo() - v); }
+    void debit(long id, long v) { var c = wallets.findById(id).orElseThrow(); c.setBalance(c.getBalance() - v); }
 }""")
         hits = [f for f in self.found() if f.id == "RES-BIZ-03"]
         self.assertEqual([h.confidence for h in hits], ["low"])
 
     def test_rmw_kotlin_entity_with_version_in_constructor(self):
         write(os.path.join(self.tmp, "src/main/kotlin/x/E.kt"),
-              "@Entity\nclass Estoque(@Id val id: Long, var quantidade: Int, @Version var version: Long = 0)\n")
-        write(os.path.join(self.tmp, "src/main/kotlin/x/S.kt"), """class S(private val repo: EstoqueRepository) {
-    fun reservar(id: Long, n: Int) {
-        val e: Estoque = repo.findById(id).orElseThrow()
-        e.quantidade -= n
+              "@Entity\nclass Stock(@Id val id: Long, var quantity: Int, @Version var version: Long = 0)\n")
+        write(os.path.join(self.tmp, "src/main/kotlin/x/S.kt"), """class S(private val repo: StockRepository) {
+    fun reserve(id: Long, n: Int) {
+        val e: Stock = repo.findById(id).orElseThrow()
+        e.quantity -= n
     }
 }""")
         self.assertNotIn("RES-BIZ-03", self.ids())
@@ -574,12 +574,12 @@ class S { EstoqueClient estoque; PagamentoClient pagamento; void f(Evento e) { %
 class QuietServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def handle_error(self, request, client_address):  # conexões cortadas pelo cliente não interessam
+    def handle_error(self, request, client_address):  # connections cut by the client do not matter
         pass
 
 
 class FakeServer:
-    """Servidor HTTP local; subclasses implementam handle(method, path, query, headers, body)."""
+    """Local HTTP server; subclasses implement handle(method, path, query, headers, body)."""
 
     def __init__(self) -> None:
         owner = self
@@ -616,17 +616,17 @@ class FakeServer:
         self.server.shutdown()
         self.server.server_close()
 
-    def handle(self, method, path, query, headers, body):  # pragma: no cover - sobrescrito
+    def handle(self, method, path, query, headers, body):  # pragma: no cover - overridden
         return 404, {}
 
 
 class FakeToxiproxy(FakeServer):
-    """Registra toxics criados/removidos, /reset e enabled dos proxies."""
+    """Records toxics created/removed, /reset and the proxies' enabled state."""
 
     def __init__(self, fail_delete: bool = False) -> None:
         self.lock = threading.Lock()
         self.proxies: Dict[str, Dict[str, Any]] = {
-            "frete": {"name": "frete", "listen": "0.0.0.0:28080", "upstream": "frete:8080", "enabled": True,
+            "shipping": {"name": "shipping", "listen": "0.0.0.0:28080", "upstream": "shipping:8080", "enabled": True,
                       "toxics": []}}
         self.created: List[Dict[str, Any]] = []
         self.removed: List[str] = []
@@ -635,11 +635,11 @@ class FakeToxiproxy(FakeServer):
         self.fail_delete = fail_delete
         super().__init__()
 
-    def active(self, proxy: str = "frete") -> List[Dict[str, Any]]:
+    def active(self, proxy: str = "shipping") -> List[Dict[str, Any]]:
         with self.lock:
             return list(self.proxies[proxy]["toxics"])
 
-    def latency_ms(self, proxy: str = "frete") -> float:
+    def latency_ms(self, proxy: str = "shipping") -> float:
         return sum(float(t["attributes"].get("latency", 0)) for t in self.active(proxy) if t["type"] == "latency")
 
     def handle(self, method, path, query, headers, body):
@@ -675,7 +675,7 @@ class FakeToxiproxy(FakeServer):
 
 
 class FakeService(FakeServer):
-    """Serviço testado: lento/instável quando o toxic está ativo; /cobrar conta cobranças."""
+    """Service under test: slow/unstable when the toxic is active; /charge counts charges."""
 
     def __init__(self, toxiproxy: FakeToxiproxy) -> None:
         self.tp = toxiproxy
@@ -686,44 +686,44 @@ class FakeService(FakeServer):
         super().__init__()
 
     def handle(self, method, path, query, headers, body):
-        if path == "/frete":
+        if path == "/shipping":
             time.sleep(self.tp.latency_ms() / 1000.0)
-            return 200, {"frete": 10}
+            return 200, {"shipping": 10}
         if path == "/flaky" and method == "POST":
             key = headers.get("Idempotency-Key", "")
             with self.lock:
                 self.flaky_keys.append(key)
                 first = self.flaky_keys.count(key) == 1
             return (503, {}) if first else (201, {})
-        if path == "/lento":
+        if path == "/slow":
             time.sleep(0.03 + self.tp.latency_ms() / 1000.0)
             return 200, {}
-        if path == "/instavel":
+        if path == "/unstable":
             time.sleep(0.005)
-            return (500, {"erro": "frete fora"}) if self.tp.active() else (200, {})
-        if path == "/sempre500":
+            return (500, {"error": "shipping down"}) if self.tp.active() else (200, {})
+        if path == "/always500":
             return 500, {}
-        if path in ("/cobrar", "/cobrar-idem") and method == "POST":
+        if path in ("/charge", "/charge-idem") and method == "POST":
             key = headers.get("Idempotency-Key")
             with self.lock:
-                if path == "/cobrar-idem" and key:
+                if path == "/charge-idem" and key:
                     if key in self.keys:
-                        return 200, {"cobranca": self.keys[key], "repetida": True}
+                        return 200, {"charge": self.keys[key], "repeated": True}
                     self.charges += 1
                     self.keys[key] = self.charges
                 else:
                     self.charges += 1
                 n = self.charges
             time.sleep(0.002)
-            return 201, {"cobranca": n}
-        if path == "/cobrancas":
+            return 201, {"charge": n}
+        if path == "/charges":
             with self.lock:
-                return 200, {"pedido": {"p-1": {"total": self.charges}}, "itens": [{"total": self.charges}]}
+                return 200, {"order": {"p-1": {"total": self.charges}}, "items": [{"total": self.charges}]}
         return 404, {}
 
 
 class FakeRecorder(FakeServer):
-    """Fake de WireMock (/__admin/mappings) e de Actuator do Chaos Monkey: registra tudo o que recebe."""
+    """Fake of WireMock (/__admin/mappings) and of the Chaos Monkey Actuator: records everything it receives."""
 
     def __init__(self) -> None:
         self.calls: List[Tuple[str, str, Any]] = []
@@ -759,20 +759,20 @@ class TestValidate(unittest.TestCase):
         self.assertEqual(code, 0, out)
         code, out, _ = run(chaos.main, ["scenario", "validate", os.path.join(ASSETS, "flawed_scenario.yaml")])
         self.assertEqual(code, 1)
-        self.assertIn("hipótese sem número", out)
+        self.assertIn("hypothesis without a number", out)
         self.assertIn("abort", out)
-        self.assertIn("sem invariants", out)
-        self.assertIn("tipo de falha desconhecido", out)
+        self.assertIn("without invariants", out)
+        self.assertIn("unknown fault type", out)
         code, _, err = run(chaos.main, ["scenario", "validate", os.path.join(ASSETS, "malformed_scenario.yaml")])
         self.assertEqual(code, 2)
-        self.assertIn("YAML inválido", err)
-        code, _, _ = run(chaos.main, ["scenario", "validate", "/nao/existe.yaml"])
+        self.assertIn("invalid YAML", err)
+        code, _, _ = run(chaos.main, ["scenario", "validate", "/does/not/exist.yaml"])
         self.assertEqual(code, 2)
 
     def test_all_template_scenarios_are_valid(self):
         folder = os.path.join(TEMPLATES, "scenarios")
         if not os.path.isdir(folder):
-            self.skipTest("templates/scenarios ainda não existe")
+            self.skipTest("templates/scenarios does not exist yet")
         files = sorted(f for f in os.listdir(folder) if f.endswith((".yaml", ".yml")))
         self.assertTrue(files)
         for fn in files:
@@ -780,7 +780,7 @@ class TestValidate(unittest.TestCase):
             self.assertEqual(code, 0, f"{fn}: {out}{err}")
 
     def test_command_undo_true_is_valid(self):
-        scn = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "erro < 1%",
+        scn = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "error < 1%",
                "abort": {"max_error_rate": 0.5}, "assertions": {"max_error_rate": 0.01},
                "faults": [{"type": "command", "run": "echo setup", "undo": "true"}]}
         self.assertEqual(chaos.validate(scn), [])
@@ -796,22 +796,22 @@ class TestValidate(unittest.TestCase):
                 "abort": {"max_error_rate": 0.5}, "assertions": {"max_p99_ms": 10}}
         self.assertEqual(chaos.validate(dict(base, maturity="L2")), [])
         self.assertTrue(any("blast_radius" in p for p in chaos.validate(dict(base, maturity="L3"))))
-        self.assertTrue(any("maturity inválida" in p for p in chaos.validate(dict(base, maturity="L9"))))
-        remote = dict(base, maturity="L2", target="https://api.exemplo.com")
-        self.assertTrue(any("fora de localhost" in p for p in chaos.validate(remote)))
+        self.assertTrue(any("invalid maturity" in p for p in chaos.validate(dict(base, maturity="L9"))))
+        remote = dict(base, maturity="L2", target="https://api.example.com")
+        self.assertTrue(any("outside localhost" in p for p in chaos.validate(remote)))
         self.assertEqual(chaos.validate(dict(remote, maturity="L3", blast_radius="staging, 50 req")), [])
 
     def test_fault_and_invariant_shapes(self):
-        scn = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "erro < 1%",
+        scn = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "error < 1%",
                "abort": {"max_error_rate": 0.5},
                "faults": [{"type": "docker", "action": "explode", "container": "c"},
                           {"type": "kafka-publish", "topic": "t", "messages": [], "via": "ssh"}],
-               "invariants": [{"name": "i", "sql": "select 1", "expect": "um"}]}
+               "invariants": [{"name": "i", "sql": "select 1", "expect": "one"}]}
         probs = "\n".join(chaos.validate(scn))
-        self.assertIn("ação docker desconhecida", probs)
-        self.assertIn("via precisa ser", probs)
-        self.assertIn("sem dsn", probs)
-        self.assertIn("precisa ser numérico", probs)
+        self.assertIn("unknown docker action", probs)
+        self.assertIn("via must be", probs)
+        self.assertIn("without dsn", probs)
+        self.assertIn("must be numeric", probs)
 
 
 class TestGuard(unittest.TestCase):
@@ -819,14 +819,14 @@ class TestGuard(unittest.TestCase):
         for u in ("http://localhost:8080", "http://127.0.0.1", "http://[::1]:80", "http://0.0.0.0:1",
                   "http://host.docker.internal:8474", "http://app.localhost"):
             self.assertTrue(chaos.is_local(u), u)
-        for u in ("http://10.0.0.5", "https://api.exemplo.com", "http://localhost.exemplo.com"):
+        for u in ("http://10.0.0.5", "https://api.example.com", "http://localhost.example.com"):
             self.assertFalse(chaos.is_local(u), u)
 
     def test_guard_matrix(self):
         scn = {"maturity": "L2", "target": "http://localhost:8080",
-               "faults": [{"type": "wiremock", "url": "http://wiremock.interno:8080"}],
+               "faults": [{"type": "wiremock", "url": "http://wiremock.internal:8080"}],
                "invariants": [{"http": "GET http://localhost:8080/x"}]}
-        self.assertTrue(any("wiremock.interno" in r for r in chaos.guard(scn, True)))
+        self.assertTrue(any("wiremock.internal" in r for r in chaos.guard(scn, True)))
         scn3 = dict(scn, maturity="L3")
         self.assertTrue(chaos.guard(scn3, False))
         self.assertEqual(chaos.guard(scn3, True), [])
@@ -850,10 +850,10 @@ class TestPureCommands(unittest.TestCase):
         self.assertEqual(dc({"action": "stop", "container": "w", "undo": False})[1], [])
 
     def test_kafka_command(self):
-        f = {"topic": "pagamentos", "broker": "localhost:9092", "via": "kcat", "repeat": 2,
+        f = {"topic": "payments", "broker": "localhost:9092", "via": "kcat", "repeat": 2,
              "messages": [{"key": "c-1", "value": '{"eventId":"e-1"}'}, {"key": "c-2", "value": {"eventId": "e-2"}}]}
         cmd, stdin = chaos.kafka_command(f)
-        self.assertEqual(cmd, ["kcat", "-P", "-b", "localhost:9092", "-t", "pagamentos", "-K", ":"])
+        self.assertEqual(cmd, ["kcat", "-P", "-b", "localhost:9092", "-t", "payments", "-K", ":"])
         self.assertEqual(stdin.splitlines(), ['c-1:{"eventId":"e-1"}', 'c-2:{"eventId": "e-2"}'] * 2)
         cmd, stdin = chaos.kafka_command(dict(f, via="docker:kafka", order="reverse", repeat=1))
         self.assertEqual(cmd[:4], ["docker", "exec", "-i", "kafka"])
@@ -887,8 +887,8 @@ class ChaosRunBase(unittest.TestCase):
             s.stop()
         shutil.rmtree(self.tmp)
 
-    def scenario(self, body: str, name: str = "cenario.yaml") -> str:
-        text = (f"name: teste\nmaturity: L2\ntarget: {self.svc.url}\ntoxiproxy: {self.tp.url}\n"
+    def scenario(self, body: str, name: str = "scenario.yaml") -> str:
+        text = (f"name: test\nmaturity: L2\ntarget: {self.svc.url}\ntoxiproxy: {self.tp.url}\n"
                 + body.replace("{SVC}", self.svc.url).replace("{WM}", self.wm.url))
         path = os.path.join(self.tmp, name)
         write(path, text)
@@ -901,7 +901,7 @@ class ChaosRunBase(unittest.TestCase):
 
 LATENCY_FAULT = """faults:
   - type: toxic
-    proxy: frete
+    proxy: shipping
     toxic: latency
     attributes: {latency: 150}
 """
@@ -909,113 +909,113 @@ LATENCY_FAULT = """faults:
 
 class TestChaosRun(ChaosRunBase):
     def test_confirmed(self):
-        path = self.scenario('hypothesis: "Com o frete a +150 ms, GET /frete responde p99 < 2000 ms"\n'
+        path = self.scenario('hypothesis: "With shipping at +150 ms, GET /shipping responds p99 < 2000 ms"\n'
                              "steady_state: {max_error_rate: 0.01, max_p99_ms: 120}\n"
                              "abort: {max_error_rate: 0.5, max_p99_ms: 10000, min_requests: 5}\n"
                              + LATENCY_FAULT +
-                             "load: {method: GET, path: /frete, requests: 20, concurrency: 10}\n"
+                             "load: {method: GET, path: /shipping, requests: 20, concurrency: 10}\n"
                              "assertions: {max_error_rate: 0.01, max_p99_ms: 2000}\n")
         code, out = self.run_scn(path, "--format", "json")
         self.assertEqual(code, 0, out)
         rep = json.loads(out)
-        self.assertEqual(rep["verdict"], "confirmada")
+        self.assertEqual(rep["verdict"], "confirmed")
         self.assertLess(rep["baseline"]["p99_ms"], 120)
         self.assertGreaterEqual(rep["with_fault"]["p50_ms"], 140)
         self.assertEqual(rep["with_fault"]["status_counts"], {"200": 20})
         self.assertEqual(len(self.tp.created), 1)
-        self.assertEqual(self.tp.removed, ["chaos-teste-0"])
+        self.assertEqual(self.tp.removed, ["chaos-test-0"])
         self.assertEqual(self.tp.active(), [])
         self.assertTrue(rep["faults"][0]["undo_ok"])
 
     def test_refuted_by_assertion(self):
-        path = self.scenario('hypothesis: "p99 < 50 ms mesmo com frete lento"\n'
+        path = self.scenario('hypothesis: "p99 < 50 ms even with slow shipping"\n'
                              "abort: {max_error_rate: 0.5, max_p99_ms: 10000}\n" + LATENCY_FAULT +
-                             "load: {method: GET, path: /frete, requests: 10, concurrency: 10}\n"
+                             "load: {method: GET, path: /shipping, requests: 10, concurrency: 10}\n"
                              "assertions: {max_p99_ms: 50}\n")
         code, out = self.run_scn(path)
         self.assertEqual(code, 1, out)
-        self.assertIn("HIPÓTESE REFUTADA", out)
-        self.assertIn("asserção violada: p99", out)
+        self.assertIn("HYPOTHESIS REFUTED", out)
+        self.assertIn("assertion violated: p99", out)
         self.assertEqual(self.tp.active(), [])
 
     def test_abort_stops_sending(self):
-        path = self.scenario('hypothesis: "erro < 1% com o frete fora"\n'
+        path = self.scenario('hypothesis: "error < 1% with shipping down"\n'
                              "abort: {max_error_rate: 0.5, min_requests: 5}\n" + LATENCY_FAULT +
-                             "load: {method: GET, path: /instavel, requests: 300, concurrency: 4}\n"
+                             "load: {method: GET, path: /unstable, requests: 300, concurrency: 4}\n"
                              "assertions: {max_error_rate: 0.01}\n")
         code, out = self.run_scn(path, "--format", "json")
         self.assertEqual(code, 1, out)
         rep = json.loads(out)
         self.assertTrue(rep["with_fault"]["aborted"])
         self.assertLess(rep["with_fault"]["requests"], 300)
-        self.assertTrue(any(r.startswith("abortado") for r in rep["reasons"]))
+        self.assertTrue(any(r.startswith("aborted") for r in rep["reasons"]))
         self.assertEqual(self.tp.active(), [])
 
     def test_baseline_no_go(self):
-        path = self.scenario('hypothesis: "erro < 1%"\nsteady_state: {max_error_rate: 0.01}\n'
+        path = self.scenario('hypothesis: "error < 1%"\nsteady_state: {max_error_rate: 0.01}\n'
                              "abort: {max_error_rate: 0.9}\n" + LATENCY_FAULT +
-                             "load: {method: GET, path: /sempre500, requests: 5, concurrency: 5}\n"
+                             "load: {method: GET, path: /always500, requests: 5, concurrency: 5}\n"
                              "assertions: {max_error_rate: 0.01}\n")
         code, out = self.run_scn(path)
         self.assertEqual(code, 2, out)
         self.assertIn("NO-GO", out)
-        self.assertIn("baseline fora do steady state", out)
+        self.assertIn("baseline outside the steady state", out)
         self.assertEqual(self.tp.created, [])
         code, out = self.run_scn(path, "--skip-baseline")
-        self.assertEqual(code, 1, out)            # sem baseline: injeta e a asserção reprova
+        self.assertEqual(code, 1, out)            # no baseline: injects and the assertion fails
 
     def test_remote_guard(self):
-        path = os.path.join(self.tmp, "remoto.yaml")
-        write(path, 'name: remoto\nmaturity: L2\ntarget: https://api.exemplo.com\nhypothesis: "p99 < 1 ms"\n'
+        path = os.path.join(self.tmp, "remote.yaml")
+        write(path, 'name: remote\nmaturity: L2\ntarget: https://api.example.com\nhypothesis: "p99 < 1 ms"\n'
                     "abort: {max_error_rate: 0.5}\nassertions: {max_p99_ms: 1}\n"
                     "load: {method: GET, path: /, requests: 1, concurrency: 1}\n")
         code, out = self.run_scn(path)
         self.assertEqual(code, 2, out)
-        self.assertIn("fora de localhost", out)
-        write(path, 'name: remoto\nmaturity: L3\nblast_radius: "staging, 1 req"\ntarget: https://api.exemplo.com\n'
+        self.assertIn("outside localhost", out)
+        write(path, 'name: remote\nmaturity: L3\nblast_radius: "staging, 1 req"\ntarget: https://api.example.com\n'
                     'hypothesis: "p99 < 1 ms"\nabort: {max_error_rate: 0.5}\nassertions: {max_p99_ms: 1}\n')
-        code, out = self.run_scn(path)                   # L3 sem --allow-remote
+        code, out = self.run_scn(path)                   # L3 without --allow-remote
         self.assertEqual(code, 2, out)
         self.assertIn("--allow-remote", out)
         code, out = self.run_scn(path, "--allow-remote", "--dry-run")
         self.assertEqual(code, 0, out)
 
     def test_http_invariant_duplicate_charges(self):
-        body = ('hypothesis: "20 POST iguais com a mesma Idempotency-Key geram 1 cobrança"\n'
+        body = ('hypothesis: "20 identical POSTs with the same Idempotency-Key produce 1 charge"\n'
                 "abort: {max_error_rate: 0.5}\nfaults: []\n"
-                "load:\n  method: POST\n  path: {PATH}\n  body: {pedidoId: p-1, valor: 100}\n"
+                "load:\n  method: POST\n  path: {PATH}\n  body: {orderId: p-1, amount: 100}\n"
                 "  requests: 20\n  concurrency: 10\n  idempotency_key: same\n"
                 "assertions: {max_error_rate: 0.0, expect_status: [200, 201]}\n"
-                "invariants:\n  - name: uma cobrança por pedido\n    http: GET {SVC}/cobrancas\n"
-                "    json_path: pedido.p-1.total\n    expect: 1\n")
-        code, out = self.run_scn(self.scenario(body.replace("{PATH}", "/cobrar")), "--format", "markdown")
+                "invariants:\n  - name: one charge per order\n    http: GET {SVC}/charges\n"
+                "    json_path: order.p-1.total\n    expect: 1\n")
+        code, out = self.run_scn(self.scenario(body.replace("{PATH}", "/charge")), "--format", "markdown")
         self.assertEqual(code, 1, out)
-        self.assertIn("invariante violada", out)
-        self.assertIn("**VIOLADA**", out)
+        self.assertIn("invariant violated", out)
+        self.assertIn("**VIOLATED**", out)
         self.svc.charges = 0
-        code, out = self.run_scn(self.scenario(body.replace("{PATH}", "/cobrar-idem")), "--format", "markdown")
+        code, out = self.run_scn(self.scenario(body.replace("{PATH}", "/charge-idem")), "--format", "markdown")
         self.assertEqual(code, 0, out)
-        self.assertIn("| uma cobrança por pedido | 1 | = 1 | ok |", out)
+        self.assertIn("| one charge per order | 1 | = 1 | ok |", out)
 
     def test_unique_keys_with_client_retries(self):
-        path = self.scenario('hypothesis: "10 POST com chaves distintas = 10 cobranças"\n'
+        path = self.scenario('hypothesis: "10 POSTs with distinct keys = 10 charges"\n'
                              "abort: {max_error_rate: 0.5}\n"
-                             "load: {method: POST, path: /cobrar-idem, body: '{\"pedidoId\": \"p\"}', requests: 10,"
+                             "load: {method: POST, path: /charge-idem, body: '{\"orderId\": \"p\"}', requests: 10,"
                              " concurrency: 5, idempotency_key: unique, retries: 2}\n"
-                             "invariants:\n  - name: dez cobranças\n    http: GET {SVC}/cobrancas\n"
-                             "    json_path: itens.0.total\n    expect_min: 10\n    expect_max: 10\n")
+                             "invariants:\n  - name: ten charges\n    http: GET {SVC}/charges\n"
+                             "    json_path: items.0.total\n    expect_min: 10\n    expect_max: 10\n")
         code, out = self.run_scn(path)
         self.assertEqual(code, 0, out)
 
     def test_command_invariant_and_wiremock(self):
         py = shlex.quote(sys.executable)
-        path = self.scenario('hypothesis: "com cotações em 503 o pedido fica em 1 cobrança"\n'
+        path = self.scenario('hypothesis: "with quotes at 503 the order stays at 1 charge"\n'
                              "abort: {max_error_rate: 0.5}\nhold_s: 0\n"
                              "faults:\n  - type: wiremock\n    url: {WM}\n"
-                             "    mapping: {request: {method: POST, urlPath: /cotacoes}, response: {status: 503}}\n"
-                             "invariants:\n  - name: comando\n"
+                             "    mapping: {request: {method: POST, urlPath: /quotes}, response: {status: 503}}\n"
+                             "invariants:\n  - name: command\n"
                              f"    command: \"{py} -c 'print(1)'\"\n    expect: 1\n"
-                             "  - name: comando falso\n"
+                             "  - name: false command\n"
                              f"    command: \"{py} -c 'print(7)'\"\n    expect_max: 5\n")
         code, out = self.run_scn(path, "--format", "json")
         self.assertEqual(code, 1, out)
@@ -1028,31 +1028,31 @@ class TestChaosRun(ChaosRunBase):
 
     def test_hold_after_load_and_invariant_timeout(self):
         py = shlex.quote(sys.executable)
-        path = self.scenario('hypothesis: "falha segue ativa 0.6 s depois da carga"\nabort: {max_error_rate: 0.9}\n'
+        path = self.scenario('hypothesis: "fault stays active 0.6 s after the load"\nabort: {max_error_rate: 0.9}\n'
                              "hold_after_load_s: 0.6\n"
                              "faults:\n  - type: wiremock\n    url: {WM}\n"
                              "    mapping: {request: {method: POST, urlPath: /x}, response: {status: 503}}\n"
-                             "load: {method: POST, path: /cobrancas, body: {a: 1}, requests: 1, concurrency: 1}\n"
-                             "invariants:\n  - name: demora demais\n"
+                             "load: {method: POST, path: /charges, body: {a: 1}, requests: 1, concurrency: 1}\n"
+                             "invariants:\n  - name: takes too long\n"
                              f"    command: \"{py} -c 'import time; time.sleep(5); print(1)'\"\n"
                              "    timeout_s: 0.5\n    expect: 1\n")
         start = time.perf_counter()
         code, out = self.run_scn(path, "--format", "json", "--skip-baseline")
         self.assertEqual(code, 1, out)
-        self.assertGreaterEqual(time.perf_counter() - start, 1.1)      # 0.6 s segurando + 0.5 s de timeout
+        self.assertGreaterEqual(time.perf_counter() - start, 1.1)      # 0.6 s holding + 0.5 s of timeout
         self.assertIn("TimeoutExpired", json.loads(out)["invariants"][0]["error"])
         self.assertEqual(self.wm.mappings, {})
-        bad = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "erro < 1%",
-               "abort": {"max_error_rate": 0.5}, "hold_after_load_s": "muito",
+        bad = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "error < 1%",
+               "abort": {"max_error_rate": 0.5}, "hold_after_load_s": "a lot",
                "invariants": [{"name": "i", "command": "x", "expect": 1, "timeout_s": "x"}]}
         probs = "\n".join(chaos.validate(bad))
-        self.assertIn("hold_after_load_s precisa ser numérico", probs)
-        self.assertIn("timeout_s precisa ser numérico", probs)
+        self.assertIn("hold_after_load_s must be numeric", probs)
+        self.assertIn("timeout_s must be numeric", probs)
 
     def test_mapping_file_relative_to_scenario(self):
         write(os.path.join(self.tmp, "wiremock", "m.json"),
               json.dumps({"request": {"method": "GET", "url": "/x"}, "response": {"status": 500}}))
-        path = self.scenario('hypothesis: "erro < 1%"\nabort: {max_error_rate: 0.5}\n'
+        path = self.scenario('hypothesis: "error < 1%"\nabort: {max_error_rate: 0.5}\n'
                              "faults:\n  - type: wiremock\n    url: {WM}\n    mapping_file: wiremock/m.json\n"
                              f"invariants:\n  - name: ok\n    command: \"{shlex.quote(sys.executable)} -c 'print(0)'\"\n"
                              "    expect: 0\n")
@@ -1061,7 +1061,7 @@ class TestChaosRun(ChaosRunBase):
         self.assertEqual(self.wm.calls[0][2]["response"]["status"], 500)
 
     def test_unique_key_is_reused_on_client_retry(self):
-        path = self.scenario('hypothesis: "5 POST com retry = 5 cobranças"\nabort: {max_error_rate: 0.9}\n'
+        path = self.scenario('hypothesis: "5 POSTs with retry = 5 charges"\nabort: {max_error_rate: 0.9}\n'
                              "load: {method: POST, path: /flaky, body: {a: 1}, requests: 5, concurrency: 5,"
                              " idempotency_key: unique, retries: 1}\n"
                              "assertions: {max_error_rate: 0.0}\n"
@@ -1072,17 +1072,17 @@ class TestChaosRun(ChaosRunBase):
         rep = json.loads(out)
         self.assertEqual(rep["with_fault"]["attempts"], 10)
         keys = self.svc.flaky_keys
-        self.assertEqual(len(set(keys)), 5)                       # uma chave por requisição lógica
-        self.assertTrue(all(keys.count(k) == 2 for k in keys))    # reenviada igual no retry
+        self.assertEqual(len(set(keys)), 5)                       # one key per logical request
+        self.assertTrue(all(keys.count(k) == 2 for k in keys))    # resent unchanged on retry
 
     def test_wiremock_multi_mapping_file_with_ids(self):
-        write(os.path.join(self.tmp, "wiremock", "mappings", "dois.json"), json.dumps({"mappings": [
+        write(os.path.join(self.tmp, "wiremock", "mappings", "two.json"), json.dumps({"mappings": [
             {"id": "aaaaaaaa-0000-0000-0000-000000000001", "request": {"method": "POST", "urlPath": "/c"},
              "response": {"status": 503}},
             {"request": {"method": "POST", "urlPath": "/c"}, "response": {"status": 200}}]}))
-        path = self.scenario('hypothesis: "erro < 1%"\nabort: {max_error_rate: 0.5}\n'
+        path = self.scenario('hypothesis: "error < 1%"\nabort: {max_error_rate: 0.5}\n'
                              "faults:\n  - type: wiremock\n    url: {WM}\n"
-                             "    mapping_file: wiremock/mappings/dois.json\n"
+                             "    mapping_file: wiremock/mappings/two.json\n"
                              "  - type: command\n    run: \"true\"\n    undo: \"true\"\n"
                              f"invariants:\n  - name: ok\n    command: \"{shlex.quote(sys.executable)} -c 'print(0)'\"\n"
                              "    expect: 0\n")
@@ -1098,19 +1098,19 @@ class TestChaosRun(ChaosRunBase):
 
     def test_toxic_removed_when_load_raises(self):
         path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
-                             "load: {method: GET, path: /frete, requests: 5, concurrency: 1}\n"
+                             "load: {method: GET, path: /shipping, requests: 5, concurrency: 1}\n"
                              "assertions: {max_p99_ms: 2000}\n")
-        with mock.patch.object(chaos, "run_load", side_effect=RuntimeError("gerador explodiu")):
+        with mock.patch.object(chaos, "run_load", side_effect=RuntimeError("generator blew up")):
             code, out = self.run_scn(path)
         self.assertEqual(code, 2, out)
-        self.assertIn("gerador explodiu", out)
+        self.assertIn("generator blew up", out)
         self.assertEqual(len(self.tp.created), 1)
-        self.assertEqual(self.tp.removed, ["chaos-teste-0"])
+        self.assertEqual(self.tp.removed, ["chaos-test-0"])
         self.assertEqual(self.tp.active(), [])
 
     def test_toxic_removed_on_keyboard_interrupt(self):
         path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
-                             "load: {method: GET, path: /frete, requests: 5, concurrency: 1}\n"
+                             "load: {method: GET, path: /shipping, requests: 5, concurrency: 1}\n"
                              "assertions: {max_p99_ms: 2000}\n")
         with mock.patch.object(chaos, "run_load", side_effect=KeyboardInterrupt()):
             code, out = self.run_scn(path)
@@ -1119,33 +1119,33 @@ class TestChaosRun(ChaosRunBase):
         self.assertEqual(self.tp.active(), [])
 
     def test_undo_in_reverse_order_and_injection_failure(self):
-        path = self.scenario('hypothesis: "erro < 1%"\nabort: {max_error_rate: 0.5}\n'
-                             "faults:\n  - type: toxic\n    proxy: frete\n    toxic: latency\n"
-                             "    attributes: {latency: 1}\n  - type: proxy-down\n    proxy: frete\n"
-                             "  - type: toxic\n    proxy: inexistente\n    toxic: latency\n"
+        path = self.scenario('hypothesis: "error < 1%"\nabort: {max_error_rate: 0.5}\n'
+                             "faults:\n  - type: toxic\n    proxy: shipping\n    toxic: latency\n"
+                             "    attributes: {latency: 1}\n  - type: proxy-down\n    proxy: shipping\n"
+                             "  - type: toxic\n    proxy: nonexistent\n    toxic: latency\n"
                              f"invariants:\n  - name: ok\n    command: \"{shlex.quote(sys.executable)} -c 'print(0)'\"\n"
                              "    expect: 0\n")
         code, out = self.run_scn(path, "--no-load")
-        self.assertEqual(code, 2, out)               # o 3º toxic falha ao injetar → erro, mas desfaz os dois
+        self.assertEqual(code, 2, out)               # the 3rd toxic fails to inject → error, but undoes the other two
         self.assertEqual(self.tp.enabled_log, [False, True])
-        self.assertEqual(self.tp.removed, ["chaos-teste-0"])
-        self.assertTrue(self.tp.proxies["frete"]["enabled"])
+        self.assertEqual(self.tp.removed, ["chaos-test-0"])
+        self.assertTrue(self.tp.proxies["shipping"]["enabled"])
 
     def test_undo_failure_is_reported(self):
         self.tp.fail_delete = True
         path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
-                             "load: {method: GET, path: /frete, requests: 3, concurrency: 3}\n"
+                             "load: {method: GET, path: /shipping, requests: 3, concurrency: 3}\n"
                              "assertions: {max_p99_ms: 2000}\n")
         code, out = self.run_scn(path, "--format", "markdown")
         self.assertEqual(code, 2, out)
-        self.assertIn("FALHA AO DESFAZER", out)
-        self.assertIn("**NÃO**", out)
+        self.assertIn("FAILED TO UNDO", out)
+        self.assertIn("**NO**", out)
 
     def test_during_fault_with_delay(self):
         path = self.scenario('hypothesis: "p99 < 5000 ms"\nabort: {max_error_rate: 0.5}\n'
-                             "faults:\n  - type: toxic\n    proxy: frete\n    toxic: latency\n"
+                             "faults:\n  - type: toxic\n    proxy: shipping\n    toxic: latency\n"
                              "    attributes: {latency: 100}\n    when: during\n    delay_s: 0.05\n"
-                             "load: {method: GET, path: /lento, requests: 12, concurrency: 2}\n"
+                             "load: {method: GET, path: /slow, requests: 12, concurrency: 2}\n"
                              "assertions: {max_p99_ms: 5000}\n")
         code, out = self.run_scn(path, "--format", "json")
         self.assertEqual(code, 0, out)
@@ -1155,7 +1155,7 @@ class TestChaosRun(ChaosRunBase):
         self.assertGreater(rep["with_fault"]["max_ms"], 90)
 
     def test_chaos_monkey_enable_and_disable(self):
-        path = self.scenario('hypothesis: "erro < 1%"\nabort: {max_error_rate: 0.5}\n'
+        path = self.scenario('hypothesis: "error < 1%"\nabort: {max_error_rate: 0.5}\n'
                              "faults:\n  - type: chaos-monkey\n    actuator: {WM}/actuator/chaosmonkey\n"
                              "    assaults: {level: 3, latencyActive: true}\n    watchers: {service: true}\n"
                              f"invariants:\n  - name: ok\n    command: \"{shlex.quote(sys.executable)} -c 'print(0)'\"\n"
@@ -1167,7 +1167,7 @@ class TestChaosRun(ChaosRunBase):
         self.assertEqual(self.wm.calls[1][2], {"level": 3, "latencyActive": True})
 
     def test_docker_and_kafka_use_runner(self):
-        path = self.scenario('hypothesis: "erro < 1%"\nabort: {max_error_rate: 0.5}\n'
+        path = self.scenario('hypothesis: "error < 1%"\nabort: {max_error_rate: 0.5}\n'
                              "faults:\n  - type: docker\n    action: stop\n    container: worker\n"
                              "  - type: kafka-publish\n    broker: localhost:9092\n    topic: t\n"
                              "    messages:\n      - {key: k, value: v}\n    repeat: 2\n"
@@ -1191,26 +1191,26 @@ class TestChaosRun(ChaosRunBase):
     def test_dry_run_touches_nothing(self):
         path = self.scenario('hypothesis: "p99 < 2000 ms"\nsteady_state: {max_p99_ms: 100}\n'
                              "abort: {max_error_rate: 0.5}\n" + LATENCY_FAULT +
-                             "load: {method: GET, path: /frete, requests: 5, concurrency: 1}\n"
+                             "load: {method: GET, path: /shipping, requests: 5, concurrency: 1}\n"
                              "assertions: {max_p99_ms: 2000}\n")
         code, out = self.run_scn(path, "--dry-run", "--format", "markdown")
         self.assertEqual(code, 0, out)
-        self.assertIn("## Plano", out)
-        self.assertIn("/proxies/frete/toxics", out)
-        self.assertIn("desfazer falha 1", out)
+        self.assertIn("## Plan", out)
+        self.assertIn("/proxies/shipping/toxics", out)
+        self.assertIn("undo fault 1", out)
         self.assertEqual(self.tp.created, [])
 
     def test_markdown_report_and_output_file(self):
         path = self.scenario('hypothesis: "p99 < 2000 ms"\nsteady_state: {max_p99_ms: 120}\n'
                              "abort: {max_error_rate: 0.5}\n" + LATENCY_FAULT +
-                             "load: {method: GET, path: /frete, requests: 5, concurrency: 5}\n"
+                             "load: {method: GET, path: /shipping, requests: 5, concurrency: 5}\n"
                              "assertions: {max_p99_ms: 2000, max_error_rate: 0.01}\n")
-        out_file = os.path.join(self.tmp, "rel.md")
+        out_file = os.path.join(self.tmp, "report.md")
         code, out = self.run_scn(path, "--format", "markdown", "--output", out_file)
         self.assertEqual(code, 0, out)
         md = read(out_file)
-        for s in ("| Métrica | Antes (baseline) | Depois (com falha) | Limite (asserção) |", "## Falhas injetadas",
-                  "## Veredito", "HIPÓTESE CONFIRMADA", "| p99 |"):
+        for s in ("| Metric | Before (baseline) | After (with fault) | Limit (assertion) |", "## Injected faults",
+                  "## Verdict", "HYPOTHESIS CONFIRMED", "| p99 |"):
             self.assertIn(s, md)
 
     def test_invalid_scenario_run_is_exit_2(self):
@@ -1229,20 +1229,20 @@ class TestToxicCli(unittest.TestCase):
 
     def test_add_list_remove_reset(self):
         base = ["--toxiproxy", self.tp.url]
-        code, out, _ = run(chaos.main, ["toxic", "add", *base, "--proxy", "frete", "--type", "latency",
-                                        "--attr", "latency=500", "--name", "lento"])
+        code, out, _ = run(chaos.main, ["toxic", "add", *base, "--proxy", "shipping", "--type", "latency",
+                                        "--attr", "latency=500", "--name", "slow"])
         self.assertEqual(code, 0, out)
         self.assertEqual(self.tp.created[0]["attributes"], {"latency": 500})
         code, out, _ = run(chaos.main, ["toxic", "list", *base])
-        self.assertIn("toxic lento: latency", out)
-        code, _, _ = run(chaos.main, ["toxic", "remove", *base, "--proxy", "frete", "--name", "lento"])
+        self.assertIn("toxic slow: latency", out)
+        code, _, _ = run(chaos.main, ["toxic", "remove", *base, "--proxy", "shipping", "--name", "slow"])
         self.assertEqual(code, 0)
-        self.assertEqual(self.tp.removed, ["lento"])
+        self.assertEqual(self.tp.removed, ["slow"])
         code, _, _ = run(chaos.main, ["toxic", "reset", *base])
         self.assertEqual((code, self.tp.resets), (0, 1))
-        code, _, err = run(chaos.main, ["toxic", "remove", *base, "--proxy", "frete", "--name", "nada"])
+        code, _, err = run(chaos.main, ["toxic", "remove", *base, "--proxy", "shipping", "--name", "nothing"])
         self.assertEqual(code, 2)
-        code, _, err = run(chaos.main, ["toxic", "list", "--toxiproxy", "http://toxi.exemplo.com:8474"])
+        code, _, err = run(chaos.main, ["toxic", "list", "--toxiproxy", "http://toxi.example.com:8474"])
         self.assertEqual(code, 2)
         self.assertIn("--allow-remote", err)
 

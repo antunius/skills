@@ -1,54 +1,54 @@
-# Assíncrono e batch: filas, workers, cron, pipelines, ML
+# Async and batch: queues, workers, cron, pipelines, ML
 
-Leia nos modos `plan`, `instrument`, `slo`, `alerts` e `audit` quando a `coverage.md` encontrar pontos assíncronos. Aqui a falha costuma ser silenciosa: "o job simplesmente não rodou" não gera erro nenhum. LLM e agentes: `llm.md`.
+Read in the `plan`, `instrument`, `slo`, `alerts` and `audit` modes when `coverage.md` finds asynchronous points. Failure here is usually silent: "the job simply did not run" generates no error at all. LLM and agents: `llm.md`.
 
-## Sumário
-1. O que muda
-2. Filas e streams
-3. Propagação pela mensagem
-4. Latência de ponta a ponta
-5. Retries, DLQ e idempotência
-6. Cron e jobs agendados
-7. Batch e pipelines de dados
-8. Orquestradores
+## Contents
+1. What changes
+2. Queues and streams
+3. Propagation through the message
+4. End-to-end latency
+5. Retries, DLQ and idempotency
+6. Cron and scheduled jobs
+7. Batch and data pipelines
+8. Orchestrators
 9. ML
-10. Serverless e funções curtas
-11. Na matriz de cobertura
+10. Serverless and short functions
+11. In the coverage matrix
 12. Anti-patterns
 
-## 1. O que muda
+## 1. What changes
 
-- **Latência = espera na fila + processamento.** O processamento pode estar rápido enquanto as mensagens esperam horas.
-- **A falha aparece com atraso** — o usuário descobre quando o e-mail não chega.
-- **"Não aconteceu" não gera erro.** Precisa de alerta de ausência.
-- Não há resposta síncrona para medir: o sucesso precisa ser registrado explicitamente.
+- **Latency = wait in the queue + processing.** Processing may be fast while messages wait for hours.
+- **Failure shows up late** — the user finds out when the e-mail does not arrive.
+- **"It did not happen" generates no error.** It needs an absence alert.
+- There is no synchronous response to measure: success has to be recorded explicitly.
 
-## 2. Filas e streams
+## 2. Queues and streams
 
-Vale para Kafka, RabbitMQ, SQS, Pub/Sub, NATS, Redis Streams e similares.
+Applies to Kafka, RabbitMQ, SQS, Pub/Sub, NATS, Redis Streams and similar.
 
-| Lado | Métricas | Nomes (semconv quando houver) |
+| Side | Metrics | Names (semconv when it exists) |
 |---|---|---|
-| Producer | taxa de publicação, erros, duração do envio | `messaging.client.sent.messages`, `messaging.client.operation.duration` |
-| Consumer | duração do processamento, erros, vazão | `messaging.process.duration`, `messaging.client.consumed.messages` |
-| Consumer | reentregas, rebalanceamentos (Kafka) | atributos/counters próprios |
-| Fila | **idade da mensagem mais antiga** (atraso em tempo) | nome do domínio (ex.: `orders.queue.oldest_message.age`, unit `s`) ou métrica do broker |
-| Fila | tamanho (mensagens/offset lag) | complemento, não principal |
-| DLQ | tamanho e **taxa de entrada** | métrica do broker ou counter |
+| Producer | publish rate, errors, send duration | `messaging.client.sent.messages`, `messaging.client.operation.duration` |
+| Consumer | processing duration, errors, throughput | `messaging.process.duration`, `messaging.client.consumed.messages` |
+| Consumer | redeliveries, rebalances (Kafka) | custom attributes/counters |
+| Queue | **age of the oldest message** (lag in time) | domain name (e.g. `orders.queue.oldest_message.age`, unit `s`) or broker metric |
+| Queue | size (messages/offset lag) | complement, not primary |
+| DLQ | size and **inflow rate** | broker metric or counter |
 
-**Atraso pela idade da mensagem mais antiga, não pelo número de mensagens.** 10 mil mensagens podem ser 2 segundos de atraso num consumer rápido ou 3 horas num lento. A idade está em tempo, que é o que o usuário sente e o que o SLO usa. Muitos brokers expõem isso (SQS `ApproximateAgeOfOldestMessage`; Kafka via lag em tempo com exporters de lag); senão, calcule no consumer pela diferença entre agora e o timestamp da mensagem.
+**Lag by the age of the oldest message, not by the number of messages.** 10 thousand messages may be 2 seconds of lag on a fast consumer or 3 hours on a slow one. Age is in time, which is what the user feels and what the SLO uses. Many brokers expose it (SQS `ApproximateAgeOfOldestMessage`; Kafka through time lag with lag exporters); otherwise, compute it in the consumer as the difference between now and the message timestamp.
 
-## 3. Propagação pela mensagem
+## 3. Propagation through the message
 
-- **Publicação:** injete o contexto (`traceparent`, `tracestate`, `baggage`) nos **headers/atributos da mensagem**.
-- **Consumo:** extraia dos headers e crie o span `CONSUMER`/`process`:
-  - mensagem individual: filho do contexto extraído **ou** trace próprio com **link** para o producer. A semconv de mensageria favorece link quando produção e consumo são desacoplados no tempo; muitas instrumentações usam filho. Escolha um e seja consistente no projeto.
-  - **lote:** um span do lote com **um link por mensagem** (um span não pode ter vários pais).
-- **Broker sem headers** (ou mensagem que passa por sistemas que descartam headers): coloque o contexto num envelope no payload — `{"_trace": {"traceparent": "…"}, "data": {…}}`.
-- **Bibliotecas que descartam headers** em retry/reenvio, ou wrappers internos que reconstroem a mensagem: teste a propagação ponta a ponta (span exporter em memória ou stack local).
+- **Publishing:** inject the context (`traceparent`, `tracestate`, `baggage`) into the **message headers/attributes**.
+- **Consuming:** extract it from the headers and create the `CONSUMER`/`process` span:
+  - single message: child of the extracted context **or** its own trace with a **link** to the producer. The messaging semconv favors a link when production and consumption are decoupled in time; many instrumentations use a child. Choose one and be consistent across the project.
+  - **batch:** one span for the batch with **one link per message** (a span cannot have several parents).
+- **Broker without headers** (or a message that goes through systems that drop headers): put the context in an envelope in the payload — `{"_trace": {"traceparent": "…"}, "data": {…}}`.
+- **Libraries that drop headers** on retry/resend, or internal wrappers that rebuild the message: test propagation end to end (in-memory span exporter or local stack).
 
 ```
-# pseudocódigo
+# pseudocode
 # producer
 with tracer.start_span("send orders", kind=PRODUCER) as span:
     headers = {}
@@ -62,83 +62,83 @@ with tracer.start_span("process orders", kind=CONSUMER,
     handle(message)
 ```
 
-## 4. Latência de ponta a ponta
+## 4. End-to-end latency
 
-Tempo entre **publicação** e **fim do processamento**, medido no consumer a partir do timestamp da mensagem (do broker ou gravado pelo producer), registrado em **histograma**. É o **principal SLI de sistemas assíncronos**, junto com a idade da mensagem mais antiga.
+Time between **publishing** and the **end of processing**, measured in the consumer from the message timestamp (from the broker or written by the producer), recorded in a **histogram**. It is the **main SLI of asynchronous systems**, together with the age of the oldest message.
 
-Cuidado com relógios: producer e consumer em máquinas diferentes; diferenças de segundos importam para SLIs de segundos. Prefira o timestamp do broker quando existir.
+Beware of clocks: producer and consumer are on different machines; differences of seconds matter for SLIs measured in seconds. Prefer the broker timestamp when it exists.
 
-## 5. Retries, DLQ e idempotência
+## 5. Retries, DLQ and idempotency
 
-- **Número da tentativa** como atributo do span (`messaging.delivery.attempt` ou equivalente do domínio) e métrica de reentregas.
-- **Mensagens envenenadas** (falham sempre): detecte por número de tentativas e mande para DLQ em vez de reprocessar para sempre.
-- **DLQ com alerta** (`alerting.md`): taxa de entrada > 0 → ticket; volume alto → page.
-- **Reprocessamento da DLQ** (redrive): instrumentado como qualquer consumo, com atributo indicando reprocessamento.
-- **Processamento duplicado:** filas "at least once" entregam duplicado; conte deduplicações (chave de idempotência já vista) para detectar problema no producer ou no ack.
+- **Attempt number** as a span attribute (`messaging.delivery.attempt` or the domain equivalent) and a redelivery metric.
+- **Poison messages** (always fail): detect them by number of attempts and send them to the DLQ instead of reprocessing forever.
+- **DLQ with an alert** (`alerting.md`): inflow rate > 0 → ticket; high volume → page.
+- **DLQ reprocessing** (redrive): instrumented like any consumption, with an attribute indicating reprocessing.
+- **Duplicate processing:** "at least once" queues deliver duplicates; count deduplications (idempotency key already seen) to detect a problem in the producer or in the ack.
 
-## 6. Cron e jobs agendados
+## 6. Cron and scheduled jobs
 
-Padrão — **gauge com o horário do último sucesso** + alerta de ausência:
+Standard — **gauge with the time of the last success** + absence alert:
 
 ```
-# pseudocódigo, ao final de uma execução bem-sucedida
+# pseudocode, at the end of a successful run
 last_success.set(now_unix_seconds(), {"job.name": "nightly-report"})
-# alerta: agora − last_success > intervalo × N  (ex.: job diário → 26h)
+# alert: now − last_success > interval × N  (e.g. daily job → 26h)
 ```
 
-- Funciona porque o alerta dispara pela **ausência** de sucesso — cobre job que não rodou, travou, falhou ou foi removido do agendador.
-- **Serviço externo de heartbeat** (Healthchecks.io, Cronitor ou similar) só quando o job não alcança o backend de métricas.
-- Por execução: **duração** (histograma) e **resultado** (counter com `outcome=success|failure`).
-- **Execuções sobrepostas** (nova começa antes da anterior terminar) e **execuções perdidas**: métrica/atributo + log.
-- **Trace novo por execução**, com `job.name` e o agendamento como atributos.
-- Para jobs curtos, **flush/shutdown** da telemetria antes de sair (seção 7).
+- It works because the alert fires on the **absence** of success — it covers a job that did not run, hung, failed or was removed from the scheduler.
+- **External heartbeat service** (Healthchecks.io, Cronitor or similar) only when the job cannot reach the metrics backend.
+- Per run: **duration** (histogram) and **result** (counter with `outcome=success|failure`).
+- **Overlapping runs** (a new one starts before the previous one ends) and **missed runs**: metric/attribute + log.
+- **New trace per run**, with `job.name` and the schedule as attributes.
+- For short jobs, **flush/shutdown** the telemetry before exiting (section 7).
 
-## 7. Batch e pipelines de dados
+## 7. Batch and data pipelines
 
-SLIs típicos:
+Typical SLIs:
 
-| SLI | Pergunta | Medida |
+| SLI | Question | Measure |
 |---|---|---|
-| **Freshness** | o dado está atualizado? | idade do dado mais recente na tabela/destino |
-| **Completude** | processou tudo? | registros processados ÷ registros esperados |
-| **Correção** | o dado está certo? | taxa de falha nas checagens de qualidade (nulos, duplicados, faixas) |
-| **Duração vs janela** | terminou a tempo? | duração vs janela disponível |
+| **Freshness** | is the data up to date? | age of the most recent data in the table/destination |
+| **Completeness** | was everything processed? | records processed ÷ records expected |
+| **Correctness** | is the data right? | failure rate of the quality checks (nulls, duplicates, ranges) |
+| **Duration vs window** | did it finish in time? | duration vs available window |
 
-- **Span por etapa** (extrair, transformar, carregar) dentro do trace da execução.
-- **Counters** de registros processados e com falha, por etapa e motivo (limitado).
-- **Armadilha:** processos curtos (CLI, batch, cron, serverless) **precisam enviar a telemetria antes de sair** — chame `forceFlush()`/`shutdown()` dos providers no fim e no handler de sinal/exceção. Sem isso, o processo termina com spans e métricas no buffer e nada chega. Métricas por push OTLP (não scrape — o processo morre antes do próximo scrape).
+- **Span per step** (extract, transform, load) inside the run's trace.
+- **Counters** of records processed and failed, per step and (limited) reason.
+- **Pitfall:** short-lived processes (CLI, batch, cron, serverless) **must send their telemetry before exiting** — call `forceFlush()`/`shutdown()` on the providers at the end and in the signal/exception handler. Without it, the process ends with spans and metrics in the buffer and nothing arrives. Metrics through OTLP push (not scrape — the process dies before the next scrape).
 
-## 8. Orquestradores
+## 8. Orchestrators
 
 Airflow, Temporal, Step Functions, Argo Workflows, Dagster, Prefect:
 
-- Use as **métricas nativas** do orquestrador (sucesso/falha por tarefa, duração, fila de tarefas).
-- **Span por tarefa**, com o ID da execução como atributo.
-- Workflows longos (horas/dias): traces divididos por etapa e ligados por **links**, não um trace gigante (`tracing.md`).
-- Alerta de ausência para workflows agendados (seção 6).
+- Use the orchestrator's **native metrics** (success/failure per task, duration, task queue).
+- **Span per task**, with the run ID as an attribute.
+- Long workflows (hours/days): traces split per step and connected by **links**, not one giant trace (`tracing.md`).
+- Absence alert for scheduled workflows (section 6).
 
 ## 9. ML
 
-- **Treino:** duração, falhas, uso de recursos (GPU/CPU/memória), custo; versão dos dados e do código como atributos do trace/execução.
-- **Serving:** trate como um serviço comum (RED, SLO de latência), com **versão do modelo** como atributo limitado.
-- **Drift** como métrica: distribuição das predições (histograma), estatísticas das features de entrada (média, nulos, valores fora da faixa) comparadas com o treino.
-- **Qualidade com rótulo atrasado:** a métrica de acerto só existe quando o resultado real chega (dias depois) — calcule em job separado e acompanhe por versão do modelo.
-- Ferramentas de MLOps (MLflow, W&B, feature stores) estão fora do escopo.
+- **Training:** duration, failures, resource usage (GPU/CPU/memory), cost; data and code versions as attributes of the trace/run.
+- **Serving:** treat it as an ordinary service (RED, latency SLO), with the **model version** as a limited attribute.
+- **Drift** as a metric: distribution of the predictions (histogram), statistics of the input features (mean, nulls, out-of-range values) compared with training.
+- **Quality with delayed labels:** the accuracy metric only exists when the real outcome arrives (days later) — compute it in a separate job and track it per model version.
+- MLOps tools (MLflow, W&B, feature stores) are out of scope.
 
-## 10. Serverless e funções curtas
+## 10. Serverless and short functions
 
-- **Flush ao final** de cada invocação (ou extensão/layer do fornecedor que faz isso).
-- **Cold start** como atributo do span (`faas.coldstart`) e métrica.
-- **Concorrência e throttling** pelas métricas da plataforma.
-- Trace propagado pelo evento de origem (fila, HTTP) como nas seções 3 e 4.
+- **Flush at the end** of each invocation (or a vendor extension/layer that does it).
+- **Cold start** as a span attribute (`faas.coldstart`) and a metric.
+- **Concurrency and throttling** through the platform metrics.
+- Trace propagated through the source event (queue, HTTP) as in sections 3 and 4.
 
-## 11. Na matriz de cobertura
+## 11. In the coverage matrix
 
-- **Inbound:** consumer de fila, cron/agendador, gatilho de workflow.
-- **Outbound:** producer de fila.
+- **Inbound:** queue consumer, cron/scheduler, workflow trigger.
+- **Outbound:** queue producer.
 
-Cada um precisa das colunas de `coverage.md`: métrica, span, propagação, log correlacionado, erro classificado, SLO, alerta (incluindo o de ausência).
+Each one needs the `coverage.md` columns: metric, span, propagation, correlated log, classified error, SLO, alert (including the absence one).
 
 ## 12. Anti-patterns
 
-Detalhe em `anti-patterns.md`: `ASY-01` (só tamanho da fila, sem idade), `ASY-02` (processo curto sem flush), `ASY-03` (DLQ sem alerta), `ASY-04` (consumer sem ligação com o producer), `ALR-06` (job que não rodou sem alerta de ausência), `LOG-05` (batch acompanhado só por logs de sucesso).
+Details in `anti-patterns.md`: `ASY-01` (queue size only, no age), `ASY-02` (short-lived process without a flush), `ASY-03` (DLQ without an alert), `ASY-04` (consumer not connected to the producer), `ALR-06` (job that did not run without an absence alert), `LOG-05` (batch tracked only by success logs).

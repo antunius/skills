@@ -1,73 +1,73 @@
 # New Relic
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11 (de memória do produto; confira "OpenTelemetry and New Relic" na documentação).
+- **Checked in:** 2026-11 (from product knowledge; check "OpenTelemetry and New Relic" in the documentation).
 - **Docs:** https://docs.newrelic.com/docs/opentelemetry/ · https://docs.newrelic.com/docs/service-level-management/
 
-## 1. Detectar
+## 1. Detect
 
-`newrelic.yml`/`newrelic.js`/`newrelic.ini`, `NEW_RELIC_LICENSE_KEY`, agentes `newrelic*`, Terraform `newrelic_*`, endpoint `otlp.nr-data.net`.
+`newrelic.yml`/`newrelic.js`/`newrelic.ini`, `NEW_RELIC_LICENSE_KEY`, `newrelic*` agents, Terraform `newrelic_*`, endpoint `otlp.nr-data.net`.
 
-## 2. Envio
+## 2. Sending
 
-- **OTLP nativo:** `https://otlp.nr-data.net` (US) / `otlp.eu01.nr-data.net` (EU), portas 4317/4318/443, header `api-key: <license key>`. Direto do SDK ou via Collector (`otlphttp`).
-- **Agentes proprietários** (APM): se o projeto já usa, mantenha; não rode agente e SDK OTel instrumentando o mesmo código.
+- **Native OTLP:** `https://otlp.nr-data.net` (US) / `otlp.eu01.nr-data.net` (EU), ports 4317/4318/443, header `api-key: <license key>`. Straight from the SDK or through the Collector (`otlphttp`).
+- **Proprietary agents** (APM): if the project already uses them, keep them; do not run the agent and the OTel SDK instrumenting the same code.
 
-## 3. Peculiaridades do modelo de dados
+## 3. Data model peculiarities
 
-- **Temporality:** prefere **delta** (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`).
-- Métricas viram o tipo `Metric` (consultáveis por NRQL com nome e atributos OTel); spans viram `Span`; logs `Log`.
-- `service.name` define a entidade; `deployment.environment.name` e `service.version` como atributos.
-- Limites de atributos (quantidade e tamanho) e de cardinalidade por métrica — confira os limites atuais.
+- **Temporality:** prefers **delta** (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`).
+- Metrics become the `Metric` type (queryable through NRQL with the OTel name and attributes); spans become `Span`; logs `Log`.
+- `service.name` defines the entity; `deployment.environment.name` and `service.version` as attributes.
+- Limits on attributes (count and size) and on cardinality per metric — check the current limits.
 
-## 4. Receitas de query (NRQL)
+## 4. Query recipes (NRQL)
 
 ```sql
--- 1. Taxa de requisições por rota
+-- 1. Request rate per route
 SELECT rate(count(http.server.request.duration), 1 minute) FROM Metric
 WHERE service.name = 'checkout' FACET http.route TIMESERIES
 
--- 2. Taxa de erro por error.type
+-- 2. Error rate by error.type
 SELECT filter(count(http.server.request.duration), WHERE error.type IS NOT NULL)
-       / count(http.server.request.duration) * 100 AS 'erro %'
+       / count(http.server.request.duration) * 100 AS 'error %'
 FROM Metric WHERE service.name = 'checkout' TIMESERIES
 
 -- 3. p99
 SELECT percentile(http.server.request.duration, 95, 99) FROM Metric WHERE service.name = 'checkout' TIMESERIES
 
--- 6. Rotas mais lentas
+-- 6. Slowest routes
 SELECT percentile(http.server.request.duration, 95) FROM Metric WHERE service.name = 'checkout'
 FACET http.route LIMIT 10
 
--- 7. Cardinalidade
+-- 7. Cardinality
 SELECT cardinality(http.server.request.duration) FROM Metric FACET metricName SINCE 1 day ago
 
--- 8. Logs de um trace
+-- 8. Logs of a trace
 SELECT * FROM Log WHERE trace.id = '4bf92f35…'
 
--- 9. Traces por atributo
+-- 9. Traces by attribute
 SELECT * FROM Span WHERE service.name = 'checkout' AND http.route = '/checkout' AND otel.status_code = 'ERROR'
 ```
 
-SLI e burn rate: pelo recurso de Service Levels (seção 5). Exemplar → trace: a partir do gráfico, "View traces" no período/atributo.
+SLI and burn rate: through the Service Levels feature (section 5). Exemplar → trace: from the chart, "View traces" for the period/attribute.
 
-## 5. SLO e alertas
+## 5. SLO and alerts
 
-- **Service Levels (SLM):** SLI definido por NRQL de eventos válidos e bons; janelas 1/7/28 dias; traduza o `slo.yaml` diretamente (28d disponível).
-- **Alertas:** condições NRQL com política de notificação; alertas de burn rate sobre o SLI; "loss of signal" para ausência. Runbook URL é campo próprio da condição.
-- **Como aplicar:** Terraform `newrelic_service_level`, `newrelic_nrql_alert_condition`, `newrelic_alert_policy`.
+- **Service Levels (SLM):** SLI defined by NRQL for valid and good events; 1/7/28-day windows; translate `slo.yaml` directly (28d available).
+- **Alerts:** NRQL conditions with a notification policy; burn rate alerts on the SLI; "loss of signal" for absence. The runbook URL is a dedicated field of the condition.
+- **How to apply:** Terraform `newrelic_service_level`, `newrelic_nrql_alert_condition`, `newrelic_alert_policy`.
 
 ## 6. Dashboards
 
-JSON de dashboard (export/import) ou Terraform `newrelic_one_dashboard`; widgets NRQL; variáveis de template.
+Dashboard JSON (export/import) or Terraform `newrelic_one_dashboard`; NRQL widgets; template variables.
 
-## 7. Custo e uso
+## 7. Cost and usage
 
-Cobrança principalmente por **GB ingerido** (todos os sinais) e por usuários. Consulte `NrConsumption`/`NrMTDConsumption` para o consumo por fonte. Confira a página de preços.
+Billed mainly by **GB ingested** (all signals) and by users. Query `NrConsumption`/`NrMTDConsumption` for consumption per source. Check the pricing page.
 
-## 8. Limites e armadilhas
+## 8. Limits and pitfalls
 
-- Temporality cumulativa enviada sem configuração → interpretação incorreta de counters.
-- Atributos de alta cardinalidade em métricas batem em limites de cardinalidade (dados descartados).
-- Agente APM + SDK OTel no mesmo serviço → entidades e spans duplicados.
+- Cumulative temporality sent without configuration → counters interpreted incorrectly.
+- High-cardinality attributes on metrics hit cardinality limits (dropped data).
+- APM agent + OTel SDK in the same service → duplicated entities and spans.

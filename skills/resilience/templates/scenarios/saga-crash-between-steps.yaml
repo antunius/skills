@@ -1,0 +1,50 @@
+# The app itself dies (SIGKILL) with orders in the middle of the flow: some have already reserved, others already charged.
+# Domain: references/faults/consistency.md ("Failure in the middle of a flow across services")
+# Without protection: there is no record of where each order stopped; or, in a consumer, redelivery charges again.
+# With protection: saga with state in the database; on return, the lease expires and each step is repeated with the SAME key.
+# Prerequisite: app in a container (chaos-app, see the commented "app" service in compose) and
+# wiremock/mappings/saga-partners-ok.json loaded beforehand.
+name: saga-crash-between-steps
+description: "The app gets SIGKILL 1 s after the load starts and comes back; every accepted order reaches a final state"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With the app killed (KILL) in the middle of 300 orders, within 120 s of coming back 0 accepted orders are in an intermediate state and 0 have more than one charge key"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 1.0                              # the app goes down by design: the client sees connection refused
+  max_p99_ms: 30000
+  min_requests: 20
+faults:
+  - type: docker
+    action: kill
+    container: chaos-app                           # ADJUST
+    signal: KILL
+    when: during
+    delay_s: 1                                     # ADJUST: it must go down with the load still running
+    undo: true                                     # docker start at the end
+load:
+  method: POST
+  path: /orders                                    # ADJUST
+  headers: {Content-Type: application/json}
+  body: {customerId: c-saga-2, sku: SKU-1, quantity: 1, amount: 100}   # ADJUST
+  requests: 300
+  concurrency: 5
+  client_timeout_s: 5
+  retries: 0
+  idempotency_key: unique
+invariants:
+  # 120 s = app startup + lease (60 s) + queue. Without the wait the test fails a saga that simply has not finished yet.
+  - name: no accepted order in an intermediate state (business)
+    command: "sleep 120; psql postgresql://app:app@localhost:5432/app -tAc \"select count(*) from orders where status not in ('CONFIRMED', 'CANCELLED') and created_at > now() - interval '10 minutes'\""   # ADJUST
+    timeout_s: 180
+    expect: 0
+  - name: no order without a saga (both are born in the same transaction)
+    sql: "select count(*) from orders p where p.created_at > now() - interval '10 minutes' and not exists (select 1 from saga s where s.type = 'order' and s.business_key = cast(p.id as varchar))"   # ADJUST
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: at most 1 charge per order (query the payment service's database)
+    sql: "select coalesce(max(c), 0) from (select count(*) c from charge group by order_id) t"   # ADJUST: payment dsn
+    dsn: postgresql://app:app@localhost:5432/app
+    expect_max: 1

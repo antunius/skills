@@ -1,0 +1,34 @@
+# Cache (Redis) down. Domain: references/faults/cache.md
+# Without protection: each read waits for Lettuce's default timeout (60 s) or throws an exception and returns 500.
+# With protection: short timeout on the cache (200 ms) and cache-aside falling back to the origin (database/API).
+name: redis-down
+description: "Redis proxy disabled; reads must fall back to the origin with acceptable latency"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With Redis down, GET /products/42 has error < 1% and p99 < 800 ms fetching from the origin, and liveness stays 200"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 200                                  # ADJUST
+abort:
+  max_error_rate: 0.5
+  max_p99_ms: 10000
+  min_requests: 20
+faults:
+  - type: proxy-down
+    proxy: redis
+load:
+  method: GET
+  path: /products/42                               # ADJUST: read that goes through the cache
+  requests: 300
+  concurrency: 20
+  client_timeout_s: 5
+  retries: 0
+assertions:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # Redis timeout (200 ms) + query at the origin
+  expect_status: [200]
+invariants:
+  - name: liveness stays UP with Redis down
+    command: "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health/liveness"
+    expect: 200

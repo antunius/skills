@@ -1,0 +1,45 @@
+# Overload with a retry storm: slow dependency + clients that redo on error. Domain: references/faults/overload.md
+# Without protection: each layer retries, calls to shipping multiply, thread queues grow
+# and the slowness becomes a cascade (the whole service stops responding, even endpoints that do not use shipping).
+# With protection: retry in ONE layer with jitter, circuit breaker, bulkhead, rate limiter and load shedding
+# (reject early with 503/429 + Retry-After).
+name: overload-retry-storm
+description: "Shipping at 2 s, 100 concurrent clients with a 2 s timeout and 2 retries each; the service must reject early and not multiply calls"
+maturity: L2
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With shipping at 2000 ms and 100 clients redoing up to 2 times, POST /checkout responds with p99 < 2500 ms, only 200/201/429/503, calls to shipping <= 1.5x the number of checkouts (1500) and liveness stays 200"
+toxiproxy: http://localhost:8474
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # ADJUST
+abort:
+  max_error_rate: 0.6
+  max_p99_ms: 15000
+  min_requests: 50
+faults:
+  - type: toxic
+    proxy: shipping
+    toxic: latency
+    attributes: {latency: 2000, jitter: 300}
+load:
+  method: POST
+  path: /checkout                                  # ADJUST
+  headers: {Content-Type: application/json}
+  body: {customerId: c-1, items: [{sku: SKU-1, quantity: 1}], zip: "01001000"}   # ADJUST
+  requests: 1000
+  concurrency: 100
+  client_timeout_s: 2
+  retries: 2                                       # the client also redoes: that is what creates the storm
+  idempotency_key: unique
+assertions:
+  max_error_rate: 0.05                             # error = 5xx other than 503, client timeout or exception
+  max_p99_ms: 2500
+  expect_status: [200, 201, 429, 503]
+invariants:
+  - name: calls to shipping did not multiply (<= 1.5x the 1000 checkouts)
+    http: "GET http://localhost:8080/actuator/metrics/http.client.requests?tag=uri:/quotes"   # ADJUST: uri of the shipping client; reset it by restarting the app between runs
+    json_path: measurements.0.value
+    expect_max: 1500
+  - name: liveness stays UP under overload
+    command: "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health/liveness"
+    expect: 200

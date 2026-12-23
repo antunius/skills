@@ -1,38 +1,38 @@
-# Entrada do scripts/gen_dashboard.py — dashboard padrão de serviço no Grafana (Prometheus/Mimir).
-# Copie para observability/dashboards/<serviço>.dashboard.yaml e ajuste. Referência: references/dashboards.md
+# Input of scripts/gen_dashboard.py — default service dashboard in Grafana (Prometheus/Mimir).
+# Copy to observability/dashboards/<service>.dashboard.yaml and adjust. Reference: references/dashboards.md
 #
 #   python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml
-#   → observability/dashboards/grafana/checkout-overview.json  (carregue via provisioning ou grafana_apply.py)
-#   python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --check   # CI: JSON em dia?
+#   → observability/dashboards/grafana/checkout-overview.json  (load through provisioning or grafana_apply.py)
+#   python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --check   # CI: is the JSON up to date?
 #
-# Preencha a partir da coverage.md (dependências) e dos SLOs em observability/slo/.
-# Nomes de métrica e label já traduzidos para o Prometheus (http.server.request.duration →
-# http_server_request_duration_seconds; ver references/backends/prometheus-grafana.md, seção 3).
+# Fill in from coverage.md (dependencies) and the SLOs in observability/slo/.
+# Metric and label names already translated to Prometheus (http.server.request.duration →
+# http_server_request_duration_seconds; see references/backends/prometheus-grafana.md, section 3).
 
 service: checkout
-uid: checkout-overview          # opcional (padrão <service>-overview). Fixo: alertas referenciam em __dashboardUid__
-title: Checkout — visão geral   # opcional
+uid: checkout-overview          # optional (default <service>-overview). Fixed: alerts reference it in __dashboardUid__
+title: Checkout — overview      # optional
 owner: team-payments
-question: O serviço está saudável? Se não, onde?
-audience: plantão
+question: Is the service healthy? If not, where?
+audience: on-call
 
 datasource: {type: prometheus, uid: prometheus}
 
-selector: job="checkout"                     # labels que identificam o serviço em todas as queries
-env_label: deployment_environment_name       # vira a variável $env; nunca misture ambientes no mesmo gráfico
-environments: [production, staging]          # o primeiro é o padrão
-version_label: service_version               # opcional: variável $version (só se o label for promovido)
+selector: job="checkout"                     # labels that identify the service in every query
+env_label: deployment_environment_name       # becomes the $env variable; never mix environments in the same graph
+environments: [production, staging]          # the first one is the default
+version_label: service_version               # optional: $version variable (only if the label is promoted)
 
 inbound:
-  metric: http_server_request_duration_seconds   # histograma de entrada (base, sem _bucket/_count)
+  metric: http_server_request_duration_seconds   # inbound histogram (base name, without _bucket/_count)
   route_label: http_route
-  latency_threshold: 1                           # s — limite do SLO de latência; vira linha no gráfico
+  latency_threshold: 1                           # s — latency SLO threshold; becomes a line in the graph
 
-slos:                                            # OpenSLO (templates/slo.yaml), relativos a este arquivo
+slos:                                            # OpenSLO (templates/slo.yaml), relative to this file
   - ../slo/checkout.yaml
 
-# Uma linha por dependência de saída da coverage.md; críticas primeiro.
-# kind: http | db | messaging (define a métrica semconv) — ou informe metric: <base do histograma>.
+# One entry per outbound dependency in coverage.md; critical ones first.
+# kind: http | db | messaging (sets the semconv metric) — or give metric: <histogram base name>.
 dependencies:
   - name: Stripe API
     kind: http
@@ -47,46 +47,46 @@ dependencies:
     critical: true
     match: messaging_destination_name="orders",messaging_operation_type="send"
 
-# Painéis livres (mesmo formato em saturation e panels). {{selector}} vira selector + $env (+ $version).
-#   title, unit e description (o que observar) obrigatórios; viz: timeseries | stat | gauge | table
-#   expr: <PromQL>  ou  queries: [{expr: ..., legend: ...}];  thresholds: [{value: 0.8, color: red}];  width: 1–24
-# Exemplos de saturação para Kubernetes (cAdvisor) e pool de conexões (semconv) — ajuste aos seus labels.
+# Free panels (same format in saturation and panels). {{selector}} becomes selector + $env (+ $version).
+#   title, unit and description (what to look for) required; viz: timeseries | stat | gauge | table
+#   expr: <PromQL>  or  queries: [{expr: ..., legend: ...}];  thresholds: [{value: 0.8, color: red}];  width: 1–24
+# Saturation examples for Kubernetes (cAdvisor) and connection pool (semconv) — adjust to your labels.
 saturation:
-  - title: CPU por pod
+  - title: CPU per pod
     unit: percentunit
-    description: Perto de 100% do limite = throttling; a latência sobe junto.
+    description: Close to 100% of the limit = throttling; latency rises with it.
     expr: >-
       sum by (pod) (rate(container_cpu_usage_seconds_total{container="checkout",namespace="$env"}[$__rate_interval]))
       / sum by (pod) (kube_pod_container_resource_limits{container="checkout",namespace="$env",resource="cpu"})
     thresholds: [{value: 0.8, color: orange}, {value: 0.95, color: red}]
-  - title: Memória por pod
+  - title: Memory per pod
     unit: bytes
-    description: Subindo sem cair entre deploys = vazamento.
+    description: Rising without falling between deploys = leak.
     expr: sum by (pod) (container_memory_working_set_bytes{container="checkout",namespace="$env"})
     legend: "{{pod}}"
-  - title: Pool de conexões do banco
+  - title: Database connection pool
     unit: short
-    description: Em uso encostando no máximo, com espera > 0 sustentada = pool pequeno ou query lenta.
+    description: Usage close to the maximum, with sustained wait > 0 = small pool or slow query.
     queries:
       - expr: sum(db_client_connection_count{ {{selector}},db_client_connection_state="used"})
-        legend: em uso
+        legend: in use
       - expr: sum(db_client_connection_max{ {{selector}} })
-        legend: máximo
+        legend: maximum
 
-# Links do topo do dashboard (traces, logs, runbooks, coverage).
+# Links at the top of the dashboard (traces, logs, runbooks, coverage).
 links:
-  - title: Traces com erro
+  - title: Traces with errors
     url: /explore?left={"datasource":"tempo","queries":[{"queryType":"traceql","query":"{resource.service.name=\"checkout\" && status=error}"}]}
-  - title: Logs do serviço
+  - title: Service logs
     url: /explore?left={"datasource":"loki","queries":[{"expr":"{service_name=\"checkout\"}"}]}
   - title: Runbooks
     url: https://git.example.com/checkout/tree/main/observability/runbooks
-  - title: Negócio — checkout                # dashboard de negócio da jornada (separado; DSH-06)
+  - title: Business — checkout               # the journey's business dashboard (separate; DSH-06)
     url: /d/checkout-business
 
-# Painéis específicos TÉCNICOS (mesmo formato de saturation); entram numa faixa própria.
-# Métricas de negócio (pedidos, conversão, receita, recusas, logins) não entram aqui: vão para o dashboard
-# de negócio da jornada (references/dashboards.md §7). O gerador avisa DSH-06 quando um painel usa métrica que
-# não parece técnica; se ela for técnica (ex.: métrica interna de cache), declare o prefixo abaixo.
-technical_prefixes: []          # opcional: prefixos extras tratados como técnicos, ex.: [cache_, worker_]
+# Specific TECHNICAL panels (same format as saturation); they go in their own row.
+# Business metrics (orders, conversion, revenue, declines, logins) do not go here: they go in the journey's
+# business dashboard (references/dashboards.md §7). The generator warns DSH-06 when a panel uses a metric that
+# does not look technical; if it is technical (e.g. an internal cache metric), declare the prefix below.
+technical_prefixes: []          # optional: extra prefixes treated as technical, e.g. [cache_, worker_]
 panels: []

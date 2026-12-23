@@ -1,0 +1,52 @@
+{
+  "mappings": [
+    {
+      "id": "7f3c2a10-0002-4c3e-9a51-000000000001",
+      "name": "shipping-503-intermittent-failure",
+      "priority": 1,
+      "scenarioName": "shipping-intermittent",
+      "requiredScenarioState": "Started",
+      "newScenarioState": "failed",
+      "request": {
+        "method": "POST",
+        "urlPath": "/quotes"
+      },
+      "response": {
+        "status": 503,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "error": "service_unavailable"
+        }
+      },
+      "metadata": {
+        "description": "Alternates 503 and 200 on each call (stateful scenario). Two stubs: load both and delete both by id."
+      }
+    },
+    {
+      "id": "7f3c2a10-0002-4c3e-9a51-000000000002",
+      "name": "shipping-503-intermittent-success",
+      "priority": 1,
+      "scenarioName": "shipping-intermittent",
+      "requiredScenarioState": "failed",
+      "newScenarioState": "Started",
+      "request": {
+        "method": "POST",
+        "urlPath": "/quotes"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "amount": 25.90,
+          "deliveryDays": 3,
+          "serviceLevel": "STANDARD",
+          "carrier": "Example Carrier"
+        }
+      }
+    }
+  ]
+}

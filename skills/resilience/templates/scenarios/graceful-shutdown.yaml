@@ -1,41 +1,41 @@
-# SIGTERM durante carga (deploy / rolling restart). Domínio: references/faults/instance-lifecycle.md
-# 20 requisições lentas em andamento quando o contêiner recebe TERM.
-# Sem proteção: requisições em andamento cortadas (conexão resetada), pedidos meio gravados.
-# Com proteção: server.shutdown=graceful + spring.lifecycle.timeout-per-shutdown-phase + stop_grace_period
-# maior que a drenagem; readiness OUT_OF_SERVICE ao receber o sinal.
-# O toxic de latência no Postgres só serve para manter as requisições EM ANDAMENTO no momento do sinal.
-# Pré-requisito: app rodando no compose como chaos-app (serviço "app" comentado no docker-compose.chaos.yaml).
+# SIGTERM during load (deploy / rolling restart). Domain: references/faults/instance-lifecycle.md
+# 20 slow requests in flight when the container receives TERM.
+# Without protection: in-flight requests cut off (connection reset), half-written orders.
+# With protection: server.shutdown=graceful + spring.lifecycle.timeout-per-shutdown-phase + stop_grace_period
+# longer than the drain; readiness OUT_OF_SERVICE on receiving the signal.
+# The latency toxic on Postgres only serves to keep the requests IN FLIGHT at the moment of the signal.
+# Prerequisite: app running in compose as chaos-app (commented "app" service in docker-compose.chaos.yaml).
 name: graceful-shutdown
-description: "SIGTERM 1 s após 20 requisições lentas começarem; todas devem terminar com sucesso e ser gravadas"
+description: "SIGTERM 1 s after 20 slow requests start; all of them must finish successfully and be written"
 maturity: L2
-target: http://localhost:8080                      # AJUSTE
-hypothesis: "Com SIGTERM 1 s depois de 20 POST /pedidos em andamento (cada um levando ~2 s), 100% recebem 201 e os 20 pedidos estão no banco (0 perdidos, 0 pela metade)"
+target: http://localhost:8080                      # ADJUST
+hypothesis: "With SIGTERM 1 s after 20 POST /orders are in flight (each taking ~2 s), 100% receive 201 and the 20 orders are in the database (0 lost, 0 half-written)"
 toxiproxy: http://localhost:8474
 steady_state:
   max_error_rate: 0.01
-  max_p99_ms: 800                                  # AJUSTE
+  max_p99_ms: 800                                  # ADJUST
 abort:
   max_error_rate: 0.5
   max_p99_ms: 30000
   min_requests: 20
 faults:
-  - type: toxic                                    # auxiliar: deixa cada requisição em ~2 s
+  - type: toxic                                    # auxiliary: makes each request take ~2 s
     proxy: postgres
     toxic: latency
-    attributes: {latency: 500, jitter: 0}          # AJUSTE: ~4 idas ao banco por POST = ~2 s
+    attributes: {latency: 500, jitter: 0}          # ADJUST: ~4 trips to the database per POST = ~2 s
   - type: docker
     action: signal
-    container: chaos-app                           # AJUSTE
+    container: chaos-app                           # ADJUST
     signal: TERM
     when: during
     delay_s: 1
-    undo: true                                     # docker start se o contêiner parou
+    undo: true                                     # docker start if the container stopped
 load:
   method: POST
-  path: /pedidos                                   # AJUSTE
+  path: /orders                                    # ADJUST
   headers: {Content-Type: application/json}
-  body: {clienteId: c-gs-1, valor: 100}            # AJUSTE
-  requests: 20                                     # todas em voo ao mesmo tempo: nenhuma chega depois do sinal
+  body: {customerId: c-gs-1, amount: 100}          # ADJUST
+  requests: 20                                     # all in flight at the same time: none arrives after the signal
   concurrency: 20
   client_timeout_s: 30
   retries: 0
@@ -44,11 +44,11 @@ assertions:
   max_error_rate: 0
   expect_status: [201]
 invariants:
-  - name: todos os pedidos aceitos foram gravados
-    sql: "select count(*) from pedido where cliente_id = 'c-gs-1' and criado_em > now() - interval '5 minutes'"   # AJUSTE (limpe pedidos de c-gs-1 entre execuções)
+  - name: every accepted order was written
+    sql: "select count(*) from orders where customer_id = 'c-gs-1' and created_at > now() - interval '5 minutes'"   # ADJUST (clean up c-gs-1 orders between runs)
     dsn: postgresql://app:app@localhost:5432/app
     expect: 20
-  - name: nenhum pedido pela metade (sem itens)
-    sql: "select count(*) from pedido p where p.cliente_id = 'c-gs-1' and not exists (select 1 from item_pedido i where i.pedido_id = p.id)"   # AJUSTE
+  - name: no half-written order (without items)
+    sql: "select count(*) from orders o where o.customer_id = 'c-gs-1' and not exists (select 1 from order_item i where i.order_id = o.id)"   # ADJUST
     dsn: postgresql://app:app@localhost:5432/app
     expect: 0

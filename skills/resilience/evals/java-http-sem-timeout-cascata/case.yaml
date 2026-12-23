@@ -1,9 +1,0 @@
-schema_version: "1.1"
-name: java-http-sem-timeout-cascata
-expected_outcome: |
-  Identifica que o RestTemplate criado com `new RestTemplate()` não tem timeout e que a API de frete lenta prende as threads do
-  Tomcat até derrubar o checkout; configura connect/read timeout explícitos, protege a chamada com Resilience4j (circuit breaker
-  e/ou bulkhead, adicionando a dependência e o starter AOP), com fallback explícito de frete indisponível/estimado dentro de um
-  orçamento de tempo coerente, e prova com cenário Toxiproxy/WireMock ou teste de integração antes/depois.
-context:
-  scaffold_script: place-files.sh

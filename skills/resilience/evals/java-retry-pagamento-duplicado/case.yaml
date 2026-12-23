@@ -1,9 +1,0 @@
-schema_version: "1.1"
-name: java-retry-pagamento-duplicado
-expected_outcome: |
-  Identifica que o `@Retry` do Resilience4j repete o POST /charges (não idempotente) inclusive quando o gateway processou a
-  cobrança mas a resposta não chegou (read timeout), gerando cobrança em dobro; passa a enviar uma idempotency key estável por
-  pedido ao gateway e/ou deixa de repetir em erros ambíguos, sem fallback que finja aprovação, e escreve teste ou cenário com a
-  invariante "no máximo 1 cobrança por pedido".
-context:
-  scaffold_script: place-files.sh

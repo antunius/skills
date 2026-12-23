@@ -1,69 +1,69 @@
 # Datadog
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11 (de memória do produto; detalhes de ingestão OTel mudam com frequência — confira a documentação "OpenTelemetry in Datadog").
+- **Checked in:** 2026-11 (from product knowledge; OTel ingestion details change often — check the "OpenTelemetry in Datadog" documentation).
 - **Docs:** https://docs.datadoghq.com/opentelemetry/ · https://docs.datadoghq.com/service_management/service_level_objectives/
 
-## 1. Detectar
+## 1. Detect
 
-`datadog.yaml`, `DD_API_KEY`/`DD_SITE`/`DD_SERVICE`/`DD_ENV`/`DD_VERSION`, bibliotecas `dd-trace*`/`ddtrace`, Helm `datadog`, Terraform `datadog_*`, `datadogexporter` em config do Collector.
+`datadog.yaml`, `DD_API_KEY`/`DD_SITE`/`DD_SERVICE`/`DD_ENV`/`DD_VERSION`, `dd-trace*`/`ddtrace` libraries, Helm `datadog`, Terraform `datadog_*`, `datadogexporter` in the Collector config.
 
-## 2. Envio
+## 2. Sending
 
-| Caminho | Quando |
+| Path | When |
 |---|---|
-| **SDK OTel → Datadog Agent com ingestão OTLP** (`otlp_config` no Agent, portas 4317/4318) | Agent já instalado; quer manter OTel no código |
-| **SDK OTel → Collector com `datadog` exporter** (contrib) ou a distribuição de Collector da Datadog (DDOT) | pipeline OTel completo, vários backends |
-| **`dd-trace` (bibliotecas proprietárias)** | projeto já usa; recursos específicos (profiling, ASM) |
+| **OTel SDK → Datadog Agent with OTLP ingestion** (`otlp_config` in the Agent, ports 4317/4318) | Agent already installed; you want to keep OTel in the code |
+| **OTel SDK → Collector with the `datadog` exporter** (contrib) or Datadog's Collector distribution (DDOT) | full OTel pipeline, several backends |
+| **`dd-trace` (proprietary libraries)** | the project already uses it; specific features (profiling, ASM) |
 
-**Coexistência:** nunca `dd-trace` e SDK OTel instrumentando as mesmas bibliotecas (spans duplicados). `dd-trace` tem modo de API OTel (o código usa API OTel, o `dd-trace` implementa) — opção de migração gradual.
+**Coexistence:** never `dd-trace` and the OTel SDK instrumenting the same libraries (duplicated spans). `dd-trace` has an OTel API mode (the code uses the OTel API, `dd-trace` implements it) — an option for gradual migration.
 
-**Para não ficar preso:** código com API OTel + semconv; Datadog como destino.
+**To avoid lock-in:** code with the OTel API + semconv; Datadog as the destination.
 
-## 3. Peculiaridades do modelo de dados
+## 3. Data model peculiarities
 
-- **Unified service tagging:** `service.name` → `service`, `deployment.environment.name` → `env`, `service.version` → `version`. Defina os três sempre.
-- **Temporality:** prefira **delta** para métricas OTel enviadas ao Datadog.
-- **Histogramas:** OTel histogram → **distribution** (percentis calculados no servidor, agregáveis); confira o modo de mapeamento (distributions vs counters por bucket) no exporter.
-- **Nomes:** métricas OTel mantêm o nome com pontos; spans HTTP viram operação + recurso (`http.route`).
-- Correlação logs ↔ traces: `dd.trace_id`/`trace_id` no log; o Datadog aceita o ID OTel (128 bits) — confira a conversão na versão do pipeline.
+- **Unified service tagging:** `service.name` → `service`, `deployment.environment.name` → `env`, `service.version` → `version`. Always set all three.
+- **Temporality:** prefer **delta** for OTel metrics sent to Datadog.
+- **Histograms:** OTel histogram → **distribution** (percentiles computed on the server, aggregatable); check the mapping mode (distributions vs counters per bucket) in the exporter.
+- **Names:** OTel metrics keep the dotted name; HTTP spans become operation + resource (`http.route`).
+- Logs ↔ traces correlation: `dd.trace_id`/`trace_id` in the log; Datadog accepts the OTel ID (128 bits) — check the conversion in your pipeline version.
 
-## 4. Receitas de query
+## 4. Query recipes
 
-| Pergunta | Query (Datadog) |
+| Question | Query (Datadog) |
 |---|---|
-| Taxa de requisições | `sum:http.server.request.duration.count{service:checkout} by {http.route}.as_rate()` (ou métricas `trace.*` do APM) |
-| Taxa de erro por `error.type` | `sum:http.server.request.duration.count{service:checkout,!error.type:none} by {error.type}.as_count() / sum:http.server.request.duration.count{service:checkout}.as_count()` |
+| Request rate | `sum:http.server.request.duration.count{service:checkout} by {http.route}.as_rate()` (or the APM `trace.*` metrics) |
+| Error rate by `error.type` | `sum:http.server.request.duration.count{service:checkout,!error.type:none} by {error.type}.as_count() / sum:http.server.request.duration.count{service:checkout}.as_count()` |
 | p99 | `p99:http.server.request.duration{service:checkout}` (distribution) |
-| SLI | SLO baseado em métrica (bons/total) ou em monitor (seção 5) |
-| Burn rate | alerta de burn rate nativo do SLO |
-| Rotas mais lentas | `top(p95:http.server.request.duration{service:checkout} by {http.route}, 10, 'mean', 'desc')` |
-| Cardinalidade | **Metrics Summary** / "Usage" (custom metrics por métrica e tags) |
-| Logs de um trace | `trace_id:<id>` no Log Explorer; ou aba Logs no trace |
-| Traces por atributo | Trace Explorer: `service:checkout @http.route:/checkout status:error` |
-| Exemplar → trace | gráficos de métricas APM levam ao trace; para métricas OTel, use Trace Explorer pelo período |
+| SLI | SLO based on a metric (good/total) or on a monitor (section 5) |
+| Burn rate | the SLO's native burn rate alert |
+| Slowest routes | `top(p95:http.server.request.duration{service:checkout} by {http.route}, 10, 'mean', 'desc')` |
+| Cardinality | **Metrics Summary** / "Usage" (custom metrics by metric and tags) |
+| Logs of a trace | `trace_id:<id>` in the Log Explorer; or the Logs tab in the trace |
+| Traces by attribute | Trace Explorer: `service:checkout @http.route:/checkout status:error` |
+| Exemplar → trace | APM metric charts lead to the trace; for OTel metrics, use the Trace Explorer for the period |
 
-(Os nomes exatos das métricas dependem do mapeamento OTel → Datadog configurado — confira no Metrics Explorer.)
+(The exact metric names depend on the OTel → Datadog mapping configured — check in the Metrics Explorer.)
 
-## 5. SLO e alertas
+## 5. SLO and alerts
 
-- **SLOs nativos:** baseados em métrica (bons ÷ total), em monitor, ou time-slice. Traduza o `slo.yaml`: `good`/`total` → numerador/denominador; janela 28d → use 30d (as janelas nativas são 7/30/90 dias) e registre a diferença.
-- **Burn rate:** alerta de burn rate nativo do SLO (configure as janelas longa/curta de `alerting.md`).
-- **Monitors:** metric, APM, log, composite; `notify_no_data` para ausência; `{{#is_alert}}` e link de runbook na mensagem; tags `team:` e `service:` para roteamento.
-- **Como aplicar:** Terraform `datadog_service_level_objective`, `datadog_monitor`, `datadog_dashboard_json`. API direta não está na v1 da skill.
+- **Native SLOs:** based on a metric (good ÷ total), on a monitor, or time-slice. Translate `slo.yaml`: `good`/`total` → numerator/denominator; 28d window → use 30d (the native windows are 7/30/90 days) and record the difference.
+- **Burn rate:** the SLO's native burn rate alert (configure the long/short windows from `alerting.md`).
+- **Monitors:** metric, APM, log, composite; `notify_no_data` for absence; `{{#is_alert}}` and the runbook link in the message; `team:` and `service:` tags for routing.
+- **How to apply:** Terraform `datadog_service_level_objective`, `datadog_monitor`, `datadog_dashboard_json`. The direct API is not in v1 of the skill.
 
 ## 6. Dashboards
 
-JSON de dashboard (export/import) ou Terraform `datadog_dashboard_json`. Template variables `service`, `env`, `version`. Marcações de deploy automáticas com `version`.
+Dashboard JSON (export/import) or Terraform `datadog_dashboard_json`. Template variables `service`, `env`, `version`. Automatic deploy annotations with `version`.
 
-## 7. Custo e uso
+## 7. Cost and usage
 
-Cobrança por host/container (infra/APM), **custom metrics por combinação única de métrica + tags**, spans indexados/ingeridos, logs ingeridos e indexados. Página **Usage** e **Metrics without Limits** (escolher quais tags indexar) para controlar cardinalidade. Confira a página de preços.
+Billed by host/container (infra/APM), **custom metrics per unique combination of metric + tags**, indexed/ingested spans, ingested and indexed logs. **Usage** page and **Metrics without Limits** (choose which tags to index) to control cardinality. Check the pricing page.
 
-## 8. Limites e armadilhas
+## 8. Limits and pitfalls
 
-- Tags de alta cardinalidade em métricas custom → fatura.
-- `env` ausente → dados misturados entre ambientes.
-- Dois pipelines (Agent com dd-trace + Collector OTel) enviando a mesma telemetria.
-- Retenção de spans: só os indexados ficam pesquisáveis por longo prazo (retention filters).
+- High-cardinality tags on custom metrics → the bill.
+- Missing `env` → data mixed across environments.
+- Two pipelines (Agent with dd-trace + OTel Collector) sending the same telemetry.
+- Span retention: only the indexed ones remain searchable long term (retention filters).

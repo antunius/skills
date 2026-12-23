@@ -1,4 +1,4 @@
-package com.exemplo.app.outbox; // AJUSTE
+package com.example.app.outbox; // ADJUST
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -14,25 +14,25 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Publica o outbox no Kafka (polling). Requer @EnableScheduling.
+ * Publishes the outbox to Kafka (polling). Requires @EnableScheduling.
  *
- * - "for update skip locked": várias instâncias rodam o relay sem pegar a mesma linha.
- * - Marca published_at só DEPOIS do ack do broker; crash entre o ack e o commit = publica de novo
- *   (at-least-once). Por isso o consumidor precisa ser idempotente (inbox por event_id).
- * - Chave da mensagem = aggregate_id: eventos do mesmo agregado vão para a mesma partição.
- * - Ordem por agregado com várias instâncias: skip locked pode publicar o evento 2 antes do 1 do mesmo
- *   agregado. Se a ordem importa, rode o relay numa instância só (ShedLock/líder) ou versione o evento
- *   e descarte o obsoleto no consumidor.
- * - Producer: acks=all, enable.idempotence=true, max.block.ms/delivery.timeout.ms curtos (broker fora
- *   não pode prender o relay por minutos).
- * Alternativas sem polling: Debezium (CDC) com outbox event router, ou Spring Modulith.
+ * - "for update skip locked": several instances run the relay without picking the same row.
+ * - Sets published_at only AFTER the broker's ack; a crash between the ack and the commit = publishes again
+ *   (at-least-once). That is why the consumer must be idempotent (inbox by event_id).
+ * - Message key = aggregate_id: events of the same aggregate go to the same partition.
+ * - Ordering per aggregate with several instances: skip locked may publish event 2 before event 1 of the same
+ *   aggregate. If ordering matters, run the relay in a single instance (ShedLock/leader) or version the event
+ *   and discard the obsolete one in the consumer.
+ * - Producer: acks=all, enable.idempotence=true, short max.block.ms/delivery.timeout.ms (a broker that is down
+ *   must not hold the relay for minutes).
+ * Alternatives without polling: Debezium (CDC) with the outbox event router, or Spring Modulith.
  */
 @Component
 public class OutboxRelay {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxRelay.class);
-    private static final int LOTE = 100;
-    private static final int MAX_LOTES_POR_CICLO = 50;
+    private static final int BATCH_SIZE = 100;
+    private static final int MAX_BATCHES_PER_CYCLE = 50;
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
@@ -41,23 +41,23 @@ public class OutboxRelay {
     public OutboxRelay(JdbcTemplate jdbc, PlatformTransactionManager txManager, KafkaTemplate<String, String> kafka) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(txManager);
-        this.tx.setTimeout(30); // s: um lote não segura os locks para sempre
+        this.tx.setTimeout(30); // s: a batch does not hold the locks forever
         this.kafka = kafka;
     }
 
     @Scheduled(fixedDelayString = "${outbox.relay.interval-ms:500}")
-    public void publicarPendentes() {
-        for (int i = 0; i < MAX_LOTES_POR_CICLO; i++) {
-            Integer publicados = tx.execute(status -> publicarLote());
-            if (publicados == null || publicados < LOTE) {
-                return; // drenou (ou parou num erro): espera o próximo ciclo
+    public void publishPending() {
+        for (int i = 0; i < MAX_BATCHES_PER_CYCLE; i++) {
+            Integer published = tx.execute(status -> publishBatch());
+            if (published == null || published < BATCH_SIZE) {
+                return; // drained (or stopped on an error): waits for the next cycle
             }
         }
     }
 
-    /** Um lote numa transação: trava as linhas, publica uma a uma esperando o ack e marca como publicadas. */
-    private int publicarLote() {
-        List<Pendente> pendentes = jdbc.query("""
+    /** One batch in one transaction: locks the rows, publishes one by one waiting for the ack and marks them as published. */
+    private int publishBatch() {
+        List<Pending> pending = jdbc.query("""
                 select id, event_id, aggregate_type, aggregate_id, event_type, payload::text as payload
                   from outbox
                  where published_at is null
@@ -65,58 +65,58 @@ public class OutboxRelay {
                  limit ?
                    for update skip locked
                 """,
-                (rs, n) -> new Pendente(rs.getLong("id"), rs.getString("event_id"), rs.getString("aggregate_type"),
+                (rs, n) -> new Pending(rs.getLong("id"), rs.getString("event_id"), rs.getString("aggregate_type"),
                         rs.getString("aggregate_id"), rs.getString("event_type"), rs.getString("payload")),
-                LOTE);
+                BATCH_SIZE);
 
-        int publicados = 0;
-        for (Pendente p : pendentes) {
+        int published = 0;
+        for (Pending p : pending) {
             try {
-                var record = new ProducerRecord<String, String>(topico(p), p.aggregateId(), p.payload());
+                var record = new ProducerRecord<String, String>(topic(p), p.aggregateId(), p.payload());
                 record.headers().add("eventId", p.eventId().getBytes(StandardCharsets.UTF_8));
                 record.headers().add("eventType", p.eventType().getBytes(StandardCharsets.UTF_8));
-                kafka.send(record).get(10, TimeUnit.SECONDS); // espera o ack: sem ack, não marca
+                kafka.send(record).get(10, TimeUnit.SECONDS); // waits for the ack: no ack, no mark
                 jdbc.update("update outbox set published_at = now(), attempts = attempts + 1, last_error = null where id = ?",
                         p.id());
-                publicados++;
+                published++;
             } catch (Exception e) {
                 if (e instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                 }
-                // para o lote aqui para não publicar eventos seguintes do mesmo agregado fora de ordem;
-                // os já publicados neste lote ficam marcados (commit da transação)
-                log.warn("falha ao publicar outbox id={} eventType={}: {}", p.id(), p.eventType(), e.toString());
+                // stops the batch here so as not to publish later events of the same aggregate out of order;
+                // those already published in this batch stay marked (transaction commit)
+                log.warn("failed to publish outbox id={} eventType={}: {}", p.id(), p.eventType(), e.toString());
                 jdbc.update("update outbox set attempts = attempts + 1, last_error = ? where id = ?",
-                        truncar(e.toString()), p.id());
+                        truncate(e.toString()), p.id());
                 return -1;
             }
         }
-        return publicados;
+        return published;
     }
 
-    /** Limpeza: publicados há mais de 7 dias, em lotes. */
+    /** Cleanup: published more than 7 days ago, in batches. */
     @Scheduled(cron = "${outbox.cleanup-cron:0 0 3 * * *}")
-    public void limparPublicados() {
-        int removidos;
+    public void cleanUpPublished() {
+        int removed;
         do {
-            removidos = jdbc.update("""
+            removed = jdbc.update("""
                     delete from outbox
                      where id in (select id from outbox
                                    where published_at < now() - interval '7 days'
                                    limit 1000)
                     """);
-        } while (removidos == 1000);
-        log.info("outbox: limpeza concluída");
+        } while (removed == 1000);
+        log.info("outbox: cleanup finished");
     }
 
-    private static String topico(Pendente p) {
-        return p.aggregateType() + ".eventos"; // AJUSTE: convenção de tópicos do projeto (pedido -> pedido.eventos)
+    private static String topic(Pending p) {
+        return p.aggregateType() + ".events"; // ADJUST: the project's topic convention (order -> order.events)
     }
 
-    private static String truncar(String s) {
+    private static String truncate(String s) {
         return s.length() <= 1000 ? s : s.substring(0, 1000);
     }
 
-    private record Pendente(long id, String eventId, String aggregateType, String aggregateId,
-                            String eventType, String payload) {}
+    private record Pending(long id, String eventId, String aggregateType, String aggregateId,
+                           String eventType, String payload) {}
 }

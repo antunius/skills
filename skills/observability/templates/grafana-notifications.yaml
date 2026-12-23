@@ -1,14 +1,14 @@
-# Contact points, templates de mensagem e notification policy do Grafana (provisioning por arquivo).
-# Copie para observability/alerts/grafana/notifications.yaml.
-# Passo a passo: references/backends/prometheus-grafana.md, passos 4 e 4b.
+# Grafana contact points, message templates and notification policy (file provisioning).
+# Copy to observability/alerts/grafana/notifications.yaml.
+# Step by step: references/backends/prometheus-grafana.md, steps 4 and 4b.
 #
-# SEGREDOS: nunca no arquivo. As URLs/chaves vêm de variáveis de ambiente do Grafana ($VAR),
-# que o Grafana interpola ao carregar o provisioning (e o grafana_apply.py ao enviar pela API).
+# SECRETS: never in the file. URLs/keys come from Grafana environment variables ($VAR),
+# which Grafana interpolates when loading the provisioning (and grafana_apply.py when sending through the API).
 #
-# ATENÇÃO: "policies" SUBSTITUI a árvore inteira de notification policies da organização.
-# Se outros times mantêm rotas, centralize a árvore num único arquivo dono ou remova a seção
-# "policies" e gerencie só as suas rotas de forma coordenada.
-# O grafana_apply.py só aplica "policies" com --include-policies.
+# WARNING: "policies" REPLACES the organization's whole notification policy tree.
+# If other teams maintain routes, centralize the tree in a single file with one owner or remove the
+# "policies" section and manage only your own routes in a coordinated way.
+# grafana_apply.py only applies "policies" with --include-policies.
 
 apiVersion: 1
 
@@ -20,13 +20,13 @@ templates:
       {{ define "obs.message" }}{{ range .Alerts }}
       **{{ .Annotations.summary }}**
       {{ if .Annotations.description }}{{ .Annotations.description }}{{ end }}
-      Severidade: {{ .Labels.severity }} · Time: {{ .Labels.team }} · Ambiente: {{ .Labels.env }}
+      Severity: {{ .Labels.severity }} · Team: {{ .Labels.team }} · Environment: {{ .Labels.env }}
       {{ if .Annotations.runbook_url }}Runbook: {{ .Annotations.runbook_url }}{{ end }}
       {{ if .DashboardURL }}Dashboard: {{ .DashboardURL }}{{ end }}
       {{ end }}{{ end }}
 
 contactPoints:
-  # Plantão: ferramenta que acorda alguém (page).
+  # On-call: the tool that wakes someone up (page).
   - orgId: 1
     name: payments-oncall
     receivers:
@@ -36,8 +36,8 @@ contactPoints:
           integrationKey: $PAGERDUTY_PAYMENTS_KEY
           summary: '{{ template "obs.title" . }}'
 
-  # Microsoft Teams via Workflows (Power Automate). Os Office 365 Connectors
-  # (webhook.office.com) foram aposentados — não use essas URLs.
+  # Microsoft Teams through Workflows (Power Automate). The Office 365 Connectors
+  # (webhook.office.com) have been retired — do not use those URLs.
   - orgId: 1
     name: payments-teams
     receivers:
@@ -48,7 +48,7 @@ contactPoints:
           title: '{{ template "obs.title" . }}'
           message: '{{ template "obs.message" . }}'
 
-  # Destino padrão obrigatório da árvore.
+  # Mandatory default destination of the tree.
   - orgId: 1
     name: default-email
     receivers:
@@ -57,7 +57,7 @@ contactPoints:
         settings:
           addresses: alerts@example.com
 
-  # Dead man's switch para o alerta Watchdog (ex.: Healthchecks, PagerDuty heartbeat).
+  # Dead man's switch for the Watchdog alert (e.g. Healthchecks, PagerDuty heartbeat).
   - orgId: 1
     name: watchdog-heartbeat
     receivers:
@@ -77,7 +77,7 @@ policies:
       - receiver: watchdog-heartbeat
         object_matchers: [["alertname", "=", "Watchdog"]]
         repeat_interval: 1m
-      # page: plantão + cópia no Teams (continue: true faz a próxima rota também casar)
+      # page: on-call + copy in Teams (continue: true lets the next route match too)
       - receiver: payments-oncall
         object_matchers: [["team", "=", "payments"], ["severity", "=", "page"]]
         continue: true

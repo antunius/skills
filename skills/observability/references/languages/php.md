@@ -1,26 +1,26 @@
 # PHP
 
-Frameworks foco: Laravel, Symfony.
+Focus frameworks: Laravel, Symfony.
 
-## 0. Cabeçalho
+## 0. Header
 
-- **Verificado em:** 2026-11, contra opentelemetry.io/docs/languages/php.
-- **Versões:** `open-telemetry/sdk` e `open-telemetry/exporter-otlp` 1.x; extensão PECL `opentelemetry` (necessária para auto-instrumentação, PHP 8+); pacotes `open-telemetry/opentelemetry-auto-*` por framework/biblioteca. Confira no Packagist e PECL.
+- **Checked in:** 2026-11, against opentelemetry.io/docs/languages/php.
+- **Versions:** `open-telemetry/sdk` and `open-telemetry/exporter-otlp` 1.x; `opentelemetry` PECL extension (required for auto-instrumentation, PHP 8+); `open-telemetry/opentelemetry-auto-*` packages per framework/library. Check on Packagist and PECL.
 - **Docs:** https://opentelemetry.io/docs/languages/php/ · https://opentelemetry.io/docs/zero-code/php/
 
-## 1. Detectar
+## 1. Detect
 
-- **Manifestos:** `composer.json`, `composer.lock`; `php.ini`/Dockerfile para extensões.
-- **Instrumentação existente:** `open-telemetry/*`, `promphp/prometheus_client_php`, `datadog/dd-trace` (extensão `ddtrace`), `newrelic` (extensão), `sentry/sentry-laravel`.
-- **Entradas:** `routes/web.php`/`routes/api.php` (Laravel), `#[Route]` (Symfony), filas Laravel (`ShouldQueue`), Symfony Messenger handlers, `Kernel::schedule` / `schedule:run`, comandos Artisan/Console.
-- **Saídas:** Guzzle / PSR-18, `Http::` (Laravel), PDO/Eloquent/Doctrine, Redis (`phpredis`, `predis`), producers de fila, AWS SDK, clientes de LLM.
+- **Manifests:** `composer.json`, `composer.lock`; `php.ini`/Dockerfile for extensions.
+- **Existing instrumentation:** `open-telemetry/*`, `promphp/prometheus_client_php`, `datadog/dd-trace` (`ddtrace` extension), `newrelic` (extension), `sentry/sentry-laravel`.
+- **Entries:** `routes/web.php`/`routes/api.php` (Laravel), `#[Route]` (Symfony), Laravel queues (`ShouldQueue`), Symfony Messenger handlers, `Kernel::schedule` / `schedule:run`, Artisan/Console commands.
+- **Exits:** Guzzle / PSR-18, `Http::` (Laravel), PDO/Eloquent/Doctrine, Redis (`phpredis`, `predis`), queue producers, AWS SDK, LLM clients.
 
 ## 2. Setup
 
-**Auto-instrumentação (extensão + pacotes):**
+**Auto-instrumentation (extension + packages):**
 
 ```bash
-pecl install opentelemetry          # e habilite extension=opentelemetry no php.ini
+pecl install opentelemetry          # and enable extension=opentelemetry in php.ini
 composer require open-telemetry/sdk open-telemetry/exporter-otlp \
   open-telemetry/opentelemetry-auto-laravel open-telemetry/opentelemetry-auto-psr18 \
   open-telemetry/opentelemetry-auto-pdo
@@ -33,36 +33,36 @@ OTEL_SERVICE_NAME=checkout
 OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=production,service.version=1.42.0
 OTEL_TRACES_EXPORTER=otlp
 OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318     # Collector local/sidecar
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318     # local/sidecar Collector
 OTEL_PROPAGATORS=tracecontext,baggage
 ```
 
 ## 3. Resource attributes
 
-Por variável de ambiente (lidas pelo autoload do SDK).
+Through environment variables (read by the SDK autoload).
 
-## 4. Auto-instrumentação
+## 4. Auto-instrumentation
 
-| Tipo | Pacote `opentelemetry-auto-*` | Observação |
+| Type | `opentelemetry-auto-*` package | Note |
 |---|---|---|
-| Servidor | `laravel`, `symfony`, `slim` | rota template do framework |
-| Cliente HTTP | `psr18`, `guzzle`, `curl` (confira) | propaga para todo destino |
-| Banco | `pdo`, `doctrine` (confira) | |
-| Filas | Laravel queue (no pacote laravel), Symfony Messenger (confira) | |
+| Server | `laravel`, `symfony`, `slim` | the framework's route template |
+| HTTP client | `psr18`, `guzzle`, `curl` (check) | propagates to every destination |
+| Database | `pdo`, `doctrine` (check) | |
+| Queues | Laravel queue (in the laravel package), Symfony Messenger (check) | |
 
-## 5. Métricas
+## 5. Metrics
 
-**Armadilha principal do PHP:** em PHP-FPM cada requisição é um processo/contexto curto. Métricas cumulativas por processo zeram a cada requisição. Opções:
+**PHP's main pitfall:** in PHP-FPM each request is a short-lived process/context. Cumulative per-process metrics reset on every request. Options:
 
-- exportar com **temporality delta** (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`) para um Collector que converte para cumulativo (`deltatocumulative` processor) quando o backend é Prometheus;
-- ou **métricas derivadas de spans** no Collector (`spanmetrics`) para RED — muitas vezes o caminho mais simples em PHP;
-- `promphp/prometheus_client_php` com storage compartilhado (Redis/APCu) se o projeto já usa.
+- export with **delta temporality** (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`) to a Collector that converts to cumulative (`deltatocumulative` processor) when the backend is Prometheus;
+- or **metrics derived from spans** in the Collector (`spanmetrics`) for RED — often the simplest path in PHP;
+- `promphp/prometheus_client_php` with shared storage (Redis/APCu) if the project already uses it.
 
 ```php
 $meter = \OpenTelemetry\API\Globals::meterProvider()->getMeter('checkout');
 $orders = $meter->createCounter('checkout.orders.created', '{order}');
-$duration = $meter->createHistogram('checkout.payment.duration', 's', 'Tempo para autorizar o pagamento',
-    ['ExplicitBucketBoundaries' => [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]]);  // advice: confira a forma na versão
+$duration = $meter->createHistogram('checkout.payment.duration', 's', 'Time to authorize the payment',
+    ['ExplicitBucketBoundaries' => [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]]);  // advice: check the form in your version
 $orders->add(1, ['checkout.payment.method' => 'pix']);
 ```
 
@@ -88,41 +88,41 @@ try {
 }
 ```
 
-**Propagação manual (fila):** `TraceContextPropagator::getInstance()->inject($headers)` no producer; `->extract($headers)` no consumer, e `->addLink(Span::fromContext($ctx)->getContext())` ao criar o span de consumo.
+**Manual propagation (queue):** `TraceContextPropagator::getInstance()->inject($headers)` in the producer; `->extract($headers)` in the consumer, and `->addLink(Span::fromContext($ctx)->getContext())` when creating the consumption span.
 
 ## 7. Logs
 
-Monolog com `JsonFormatter` no stdout; processor que adiciona `trace_id`/`span_id` do span atual (`Span::getCurrent()->getContext()->getTraceId()`), ou o handler Monolog do OTel (`open-telemetry/opentelemetry-logger-monolog`) para envio por OTLP.
+Monolog with `JsonFormatter` on stdout; a processor that adds `trace_id`/`span_id` from the current span (`Span::getCurrent()->getContext()->getTraceId()`), or OTel's Monolog handler (`open-telemetry/opentelemetry-logger-monolog`) to send through OTLP.
 
-## 8. Erros
+## 8. Errors
 
-- Laravel: `Handler::report()`/`withExceptions` — registre no span atual e logue uma vez.
-- Symfony: listener de `kernel.exception`.
+- Laravel: `Handler::report()`/`withExceptions` — record on the current span and log once.
+- Symfony: `kernel.exception` listener.
 - `error.type` = `get_class($e)`.
 
-## 9. Convivência
+## 9. Coexistence
 
-Extensão `ddtrace` ou `newrelic` + `opentelemetry` instrumentando o mesmo código: evite; escolha uma.
+`ddtrace` or `newrelic` extension + `opentelemetry` instrumenting the same code: avoid it; choose one.
 
-## 10. Desligar com segurança
+## 10. Shutting down safely
 
-O SDK exporta no fim da requisição (shutdown registrado pelo autoload). Para não adicionar latência à resposta, use **Collector local** (sidecar/host) com `http/protobuf`, e `fastcgi_finish_request()` quando disponível. Workers longos (Octane, RoadRunner, filas): o processo vive muito — trate como serviço comum, com flush periódico e no shutdown.
+The SDK exports at the end of the request (shutdown registered by the autoload). To avoid adding latency to the response, use a **local Collector** (sidecar/host) with `http/protobuf`, and `fastcgi_finish_request()` when available. Long-running workers (Octane, RoadRunner, queues): the process lives a long time — treat it as an ordinary service, with a flush periodically and on shutdown.
 
-## 11. Testes
+## 11. Tests
 
-`OpenTelemetry\SDK\Trace\SpanExporter\InMemoryExporter` com `SimpleSpanProcessor`; verifique `$exporter->getSpans()`.
+`OpenTelemetry\SDK\Trace\SpanExporter\InMemoryExporter` with `SimpleSpanProcessor`; check `$exporter->getSpans()`.
 
-## 12. Armadilhas
+## 12. Pitfalls
 
-- Exportar direto para um backend remoto em cada requisição FPM → latência e falhas; use Collector local.
-- Métricas cumulativas em FPM (seção 5).
-- Esquecer `$scope->detach()` vaza contexto entre spans.
-- Extensão não habilitada no CLI (`php -m`) → workers de fila sem instrumentação.
+- Exporting straight to a remote backend on every FPM request → latency and failures; use a local Collector.
+- Cumulative metrics in FPM (section 5).
+- Forgetting `$scope->detach()` leaks context between spans.
+- Extension not enabled in the CLI (`php -m`) → queue workers without instrumentation.
 
-## 13. Verificar localmente
+## 13. Verify locally
 
-Para uma métrica específica, siga os seis passos de `metrics.md` §12 (existe → nome/tipo/unidade → distribuição → tags → valor anda → chega no backend); os comandos abaixo cobrem os passos 1–5.
+For one specific metric, follow the six steps in `metrics.md` §12 (exists → name/type/unit → distribution → tags → value moves → reaches the backend); the commands below cover steps 1–5.
 
 ```bash
-OTEL_TRACES_EXPORTER=console php artisan serve     # ou php -S com OTEL_PHP_AUTOLOAD_ENABLED=true
+OTEL_TRACES_EXPORTER=console php artisan serve     # or php -S with OTEL_PHP_AUTOLOAD_ENABLED=true
 ```

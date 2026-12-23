@@ -1,99 +1,99 @@
-# Padrões de resiliência — quando usar, quando NÃO usar, anti-padrão
+# Resilience patterns — when to use, when NOT to use, anti-pattern
 
-Escolha o padrão pelo **sintoma observado no experimento**, não pela lista. Padrão aplicado sem necessidade adiciona latência, estado e modo de falha novo.
+Choose the pattern by the **symptom observed in the experiment**, not from the list. A pattern applied without need adds latency, state and a new failure mode.
 
-## Mapa sintoma → padrão
+## Symptom → pattern map
 
-| Sintoma | Padrão principal | Complementos |
+| Symptom | Main pattern | Complements |
 |---|---|---|
-| Threads presas esperando dependência lenta | Timeout | Bulkhead, Circuit breaker |
-| Falha transitória (blip, 503 ocasional, deadlock) | Retry com backoff + jitter | Idempotência obrigatória |
-| Dependência degradada por minutos derrubando quem chama | Circuit breaker | Fallback, Bulkhead |
-| Uma dependência lenta esgota pool de todo o serviço | Bulkhead | Timeout |
-| Cliente/dependência sobrecarregados | Rate limiter / Load shedding | Backpressure, Retry budget |
-| Efeito duplicado após retry/duplo clique | Idempotency key | Unique constraint |
-| Mensagem processada duas vezes | Idempotent consumer (inbox) | Upsert, versão do agregado |
-| Banco e evento divergem | Transactional outbox | Idempotent consumer do lado de lá |
-| Fluxo entre serviços para no meio | Saga com compensação | Estados explícitos, timeout de saga |
-| Reentrega repete chamadas remotas apesar da inbox | Saga iniciada na transação da inbox | Idempotency key por passo |
-| Lote refeito repete os primeiros itens | Progresso + chave por item | DLT por item |
-| Atualização concorrente perdida / oversell | Optimistic lock / update condicional | Retry do conflito |
-| Requisição perdida em deploy | Graceful shutdown + readiness | Idempotência para o retry do cliente |
-| Poison message trava a partição | DLT + retry topic | Alerta de DLT não vazia |
+| Threads stuck waiting for a slow dependency | Timeout | Bulkhead, Circuit breaker |
+| Transient failure (blip, occasional 503, deadlock) | Retry with backoff + jitter | Idempotency mandatory |
+| Dependency degraded for minutes taking its caller down | Circuit breaker | Fallback, Bulkhead |
+| One slow dependency exhausts the whole service's pool | Bulkhead | Timeout |
+| Overloaded client/dependency | Rate limiter / Load shedding | Backpressure, Retry budget |
+| Duplicate effect after a retry/double click | Idempotency key | Unique constraint |
+| Message processed twice | Idempotent consumer (inbox) | Upsert, aggregate version |
+| Database and event diverge | Transactional outbox | Idempotent consumer on the other side |
+| Flow across services stops midway | Saga with compensation | Explicit states, saga timeout |
+| Redelivery repeats remote calls despite the inbox | Saga started in the inbox transaction | Idempotency key per step |
+| Redone batch repeats the first items | Progress + key per item | DLT per item |
+| Lost concurrent update / oversell | Optimistic lock / conditional update | Retry on conflict |
+| Request lost on deploy | Graceful shutdown + readiness | Idempotency for the client's retry |
+| Poison message blocks the partition | DLT + retry topic | Alert on non-empty DLT |
 
-## Catálogo
+## Catalog
 
 ### Timeout
-- **Use:** em toda chamada de I/O, sem exceção. Connect curto (≈ 0,5–2 s), read pelo p99 saudável da dependência × 2–3.
-- **Não use:** timeout maior que o de quem chama (o trabalho continua depois que ninguém espera).
-- **Anti-padrão:** um timeout global gigante "para não dar erro"; timeout só de connect e não de read; `TimeLimiter` do Resilience4j em chamada bloqueante achando que cancela a thread (ele só para de esperar — o I/O continua; o timeout real é no cliente HTTP/driver).
+- **Use:** on every I/O call, without exception. Short connect (≈ 0.5–2 s), read from the dependency's healthy p99 × 2–3.
+- **Do not use:** a timeout longer than the caller's (the work goes on after nobody is waiting).
+- **Anti-pattern:** one giant global timeout "so it does not fail"; a connect timeout only, without read; Resilience4j's `TimeLimiter` on a blocking call believing it cancels the thread (it only stops waiting — the I/O goes on; the real timeout is in the HTTP client/driver).
 
-### Retry com backoff exponencial + jitter
-- **Use:** falhas transitórias (connect refused, 502/503/504, reset, deadlock/serialization failure) em operação **idempotente**.
-- **Não use:** em 4xx (exceto 408/429), em erro de negócio, em operação com efeito sem idempotency key, quando a dependência está fora por minutos (aí é circuit breaker).
-- **Anti-padrão:** retry em todas as camadas (multiplicação exponencial); sem jitter (todos os clientes voltam juntos = retry storm); retry dentro de transação aberta segurando lock; `retryExceptions` vazio (tenta em tudo, inclusive NPE).
+### Retry with exponential backoff + jitter
+- **Use:** transient failures (connect refused, 502/503/504, reset, deadlock/serialization failure) in an **idempotent** operation.
+- **Do not use:** on 4xx (except 408/429), on a business error, on an operation with an effect and no idempotency key, when the dependency is down for minutes (that is circuit breaker territory).
+- **Anti-pattern:** retry in every layer (exponential multiplication); no jitter (all clients come back together = retry storm); retry inside an open transaction holding a lock; empty `retryExceptions` (retries on everything, NPE included).
 
 ### Circuit breaker
-- **Use:** dependência que degrada por períodos; quer falhar rápido e dar fôlego para ela voltar. Configure por taxa de falha **e** de chamadas lentas (`slowCallRateThreshold`).
-- **Não use:** em chamada cujo erro é de negócio (`ignoreExceptions` para 4xx/validação); com volume tão baixo que `minimumNumberOfCalls` nunca é atingido (não abre nunca).
-- **Anti-padrão:** CB sem métrica/alerta (aberto e ninguém sabe); um CB para várias dependências diferentes (uma lenta abre para todas); fallback que esconde que o CB está aberto em fluxo crítico.
+- **Use:** a dependency that degrades for periods; you want to fail fast and give it room to come back. Configure by failure rate **and** slow call rate (`slowCallRateThreshold`).
+- **Do not use:** on a call whose error is a business one (`ignoreExceptions` for 4xx/validation); with volume so low that `minimumNumberOfCalls` is never reached (it never opens).
+- **Anti-pattern:** a CB without a metric/alert (open and nobody knows); one CB for several different dependencies (one slow one opens it for all); a fallback that hides that the CB is open in a critical flow.
 
 ### Bulkhead
-- **Use:** isolar dependências para que uma lenta não consuma todas as threads/conexões. Semáforo (padrão) para chamadas síncronas; thread pool para isolar de verdade.
-- **Não use:** com limite maior que o pool real (Tomcat 200, Hikari 10 → bulkhead 50 no banco não protege nada).
-- **Anti-padrão:** bulkhead sem timeout (as vagas ficam presas do mesmo jeito); `maxWaitDuration` longo.
+- **Use:** isolating dependencies so that a slow one does not consume all the threads/connections. Semaphore (default) for synchronous calls; thread pool for real isolation.
+- **Do not use:** with a limit larger than the real pool (Tomcat 200, Hikari 10 → a bulkhead of 50 on the database protects nothing).
+- **Anti-pattern:** bulkhead without a timeout (the slots get stuck all the same); long `maxWaitDuration`.
 
 ### Rate limiter / Load shedding / Backpressure
-- **Use:** proteger dependência com cota (rate limiter no cliente), proteger o próprio serviço rejeitando cedo com 503/429 quando saturado (load shedding), reduzir consumo quando o downstream não acompanha (backpressure: pausar consumer, limitar `max.poll.records`, filas limitadas).
-- **Não use:** fila ilimitada "para não perder nada" (vira memória infinita e latência infinita).
-- **Anti-padrão:** rejeitar depois de já ter feito o trabalho caro; 503 sem `Retry-After`.
+- **Use:** protecting a dependency with a quota (rate limiter on the client), protecting the service itself by rejecting early with 503/429 when saturated (load shedding), reducing consumption when the downstream cannot keep up (backpressure: pause the consumer, limit `max.poll.records`, bounded queues).
+- **Do not use:** an unbounded queue "so nothing is lost" (it becomes infinite memory and infinite latency).
+- **Anti-pattern:** rejecting after the expensive work has already been done; 503 without `Retry-After`.
 
-### Fallback / degradação
-- **Use:** quando existe resposta degradada **aceitável para o negócio**: frete estimado, recomendações genéricas, dado em cache marcado como stale, pedido aceito como `PENDENTE` para processar depois.
-- **Não use:** para pagamento, saldo, estoque ou autorização — fingir sucesso cria inconsistência pior que o erro.
-- **Anti-padrão:** fallback que retorna `null`/lista vazia silenciosamente; fallback que chama outra dependência igualmente frágil; fallback capturando `Throwable` (esconde bugs).
+### Fallback / degradation
+- **Use:** when there is a degraded response **acceptable to the business**: estimated shipping, generic recommendations, cached data marked as stale, order accepted as `PENDING` to be processed later.
+- **Do not use:** for payment, balance, stock or authorization — faking success creates an inconsistency worse than the error.
+- **Anti-pattern:** a fallback that silently returns `null`/an empty list; a fallback that calls another equally fragile dependency; a fallback catching `Throwable` (hides bugs).
 
 ### Idempotency key (API)
-- **Use:** todo POST/PATCH com efeito que o cliente pode repetir (pagamento, pedido, transferência). O cliente gera a chave; o servidor guarda chave + hash do payload + status + resposta.
-- **Não use:** como substituto de unique constraint de negócio — são complementares.
-- **Anti-padrão:** `if (!repo.existsByKey(k)) save(...)` sem unique constraint (race); guardar a chave mas não a resposta (o retry não recebe o mesmo resultado); aceitar a mesma chave com payload diferente; chave sem TTL.
+- **Use:** every POST/PATCH with an effect that the client may repeat (payment, order, transfer). The client generates the key; the server stores key + payload hash + status + response.
+- **Do not use:** as a substitute for a business unique constraint — they are complementary.
+- **Anti-pattern:** `if (!repo.existsByKey(k)) save(...)` without a unique constraint (race); storing the key but not the response (the retry does not get the same result); accepting the same key with a different payload; a key without a TTL.
 
 ### Idempotent consumer (inbox)
-- **Use:** todo consumer com efeito. Tabela `processed_messages(event_id unique)` gravada **na mesma transação** do efeito; ou efeito naturalmente idempotente (upsert por chave, `set status = X where status = Y`).
-- **Não use:** dedupe só em memória/cache (reinício ou rebalance perde).
-- **Anti-padrão:** comitar o offset antes do efeito (perde mensagem); efeito antes e marca de processado em outra transação (duplica); `saldo = saldo + valor` sem dedupe.
+- **Use:** every consumer with an effect. Table `processed_messages(event_id unique)` written **in the same transaction** as the effect; or a naturally idempotent effect (upsert by key, `set status = X where status = Y`).
+- **Do not use:** dedupe only in memory/cache (a restart or rebalance loses it).
+- **Anti-pattern:** committing the offset before the effect (loses the message); effect first and the processed mark in another transaction (duplicates); `balance = balance + amount` without dedupe.
 
 ### Transactional outbox
-- **Use:** quando a mudança de estado e a publicação do evento precisam acontecer juntas. Grava o evento numa tabela `outbox` na mesma transação; um relay (poller ou CDC/Debezium) publica e marca.
-- **Não use:** para evento puramente interno do processo (use `@TransactionalEventListener(AFTER_COMMIT)` se perder em crash for aceitável).
-- **Anti-padrão:** relay sem idempotência do lado consumidor (o relay publica pelo menos uma vez); outbox sem limpeza; `kafkaTemplate.send` dentro de `@Transactional` achando que é atômico com o banco.
+- **Use:** when the state change and the event publication must happen together. Writes the event to an `outbox` table in the same transaction; a relay (poller or CDC/Debezium) publishes and marks it.
+- **Do not use:** for an event purely internal to the process (use `@TransactionalEventListener(AFTER_COMMIT)` if losing it in a crash is acceptable).
+- **Anti-pattern:** a relay without idempotency on the consumer side (the relay publishes at least once); an outbox without cleanup; `kafkaTemplate.send` inside `@Transactional` believing it is atomic with the database.
 
 ### Saga
-- **Use:** fluxo de negócio que atravessa serviços sem transação distribuída. Orquestrada (um coordenador com estado) quando o fluxo é complexo; coreografada (eventos) quando é curto.
-- **Não use:** quando dá para manter o fluxo num serviço/transação só; para um único efeito remoto (outbox ou `PENDENTE` + chave basta); para passo acessório como e-mail (outbox). Dezenas de passos, espera humana ou de dias: motor de workflow (Temporal, Camunda).
-- **Como:** compensáveis → ponto sem volta → repetíveis. Decisão por passo em `faults/consistency.md`; código em `templates/patterns/saga/`.
-- **Anti-padrão:** `try/catch` com `compensar()` em memória; tratar timeout como "não aconteceu"; compensação não idempotente; sem timeout (saga parada para sempre em `AGUARDANDO_PAGAMENTO`); estados implícitos (booleans espalhados).
+- **Use:** a business flow that crosses services without a distributed transaction. Orchestrated (a coordinator with state) when the flow is complex; choreographed (events) when it is short.
+- **Do not use:** when the flow can be kept in a single service/transaction; for a single remote effect (outbox or `PENDING` + key is enough); for an accessory step such as e-mail (outbox). Dozens of steps, human waits or waits of days: a workflow engine (Temporal, Camunda).
+- **How:** compensable → point of no return → retriable. Per-step decision in `faults/consistency.md`; code in `templates/patterns/saga/`.
+- **Anti-pattern:** `try/catch` with an in-memory `compensate()`; treating a timeout as "it did not happen"; non-idempotent compensation; no timeout (saga stuck forever in `AWAITING_PAYMENT`); implicit states (booleans scattered around).
 
-### Optimistic lock / update condicional
-- **Use:** read-modify-write concorrente: `@Version` na entidade + retry do `OptimisticLockingFailureException`, ou update condicional atômico (`update estoque set qtd = qtd - :n where id = :id and qtd >= :n`, checando linhas afetadas).
-- **Não use:** lock pessimista por padrão (segura conexão e cria deadlock); `synchronized` (não vale com 2 instâncias).
-- **Anti-padrão:** `findById` → `setQtd(getQtd() - n)` → `save` sem versão; `@Version` sem tratar o conflito (vira 500).
+### Optimistic lock / conditional update
+- **Use:** concurrent read-modify-write: `@Version` on the entity + retry on `OptimisticLockingFailureException`, or an atomic conditional update (`update stock set qty = qty - :n where id = :id and qty >= :n`, checking affected rows).
+- **Do not use:** pessimistic lock by default (holds a connection and creates deadlocks); `synchronized` (does not work with 2 instances).
+- **Anti-pattern:** `findById` → `setQty(getQty() - n)` → `save` without a version; `@Version` without handling the conflict (becomes a 500).
 
 ### Graceful shutdown + probes
-- **Use:** `server.shutdown=graceful` + `spring.lifecycle.timeout-per-shutdown-phase`; readiness fica `OUT_OF_SERVICE` ao receber SIGTERM; `preStop` curto para o balanceador tirar o pod; liveness só com o estado interno da app.
-- **Anti-padrão:** liveness checando banco/Redis/Kafka (dependência cai → todos os pods reiniciam em loop); `terminationGracePeriodSeconds` menor que o tempo de drenagem.
+- **Use:** `server.shutdown=graceful` + `spring.lifecycle.timeout-per-shutdown-phase`; readiness becomes `OUT_OF_SERVICE` on receiving SIGTERM; short `preStop` for the load balancer to remove the pod; liveness with the app's internal state only.
+- **Anti-pattern:** liveness checking database/Redis/Kafka (the dependency goes down → every pod restarts in a loop); `terminationGracePeriodSeconds` shorter than the drain time.
 
 ### DLT + retry topic
-- **Use:** mensagem que falha repetidamente não pode bloquear a partição: `DefaultErrorHandler` com `DeadLetterPublishingRecoverer` ou `@RetryableTopic`; exceções não recuperáveis (desserialização, validação) direto para DLT.
-- **Anti-padrão:** retry infinito na mesma mensagem (partição parada, lag crescendo); DLT sem alerta e sem processo de reprocessamento.
+- **Use:** a message that fails repeatedly must not block the partition: `DefaultErrorHandler` with `DeadLetterPublishingRecoverer` or `@RetryableTopic`; non-recoverable exceptions (deserialization, validation) straight to the DLT.
+- **Anti-pattern:** infinite retry on the same message (partition stopped, lag growing); a DLT without an alert and without a reprocessing procedure.
 
 ### Cache stale / tolerant reader / contract test
-- **Stale-while-error:** servir o último valor bom quando a origem falha, marcado como stale e com idade máxima.
-- **Tolerant reader:** ignore campos desconhecidos (`FAIL_ON_UNKNOWN_PROPERTIES=false`, padrão no Spring Boot), trate enum desconhecido; **contract test** (Spring Cloud Contract/Pact) pega quebra antes do deploy.
+- **Stale-while-error:** serve the last good value when the origin fails, marked as stale and with a maximum age.
+- **Tolerant reader:** ignore unknown fields (`FAIL_ON_UNKNOWN_PROPERTIES=false`, default in Spring Boot), handle unknown enums; a **contract test** (Spring Cloud Contract/Pact) catches a break before the deploy.
 
-## Composição (ordem importa)
+## Composition (order matters)
 
-Ordem dos aspects do Resilience4j no Spring Boot (de fora para dentro): **Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( chamada ) ) ) ) )**. Consequências:
-- Cada tentativa do retry passa pelo CB: com o CB aberto, o retry recebe `CallNotPermittedException` — inclua-a em `ignoreExceptions` do retry para não tentar de novo contra o circuito aberto.
-- O fallback do método é aplicado na camada mais externa que o declara.
-- Orçamento de tempo: `maxAttempts × timeout + soma dos backoffs < timeout de quem chama`.
+Order of the Resilience4j aspects in Spring Boot (from outside in): **Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( call ) ) ) ) )**. Consequences:
+- Each retry attempt goes through the CB: with the CB open, the retry receives `CallNotPermittedException` — include it in the retry's `ignoreExceptions` so as not to try again against the open circuit.
+- The method's fallback is applied at the outermost layer that declares it.
+- Time budget: `maxAttempts × timeout + sum of the backoffs < caller's timeout`.

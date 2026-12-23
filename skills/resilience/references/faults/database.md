@@ -1,12 +1,12 @@
-# Falhas de banco de dados (PostgreSQL + HikariCP + JPA)
+# Database failures (PostgreSQL + HikariCP + JPA)
 
-O banco é a dependência mais compartilhada do serviço: toda requisição disputa as mesmas `maximum-pool-size` conexões (padrão 10). Uma query lenta não afeta só quem a executa; ela segura uma conexão, e com 10 conexões presas todo o resto espera `connection-timeout` (padrão 30 s). Para injetar, coloque o Postgres atrás do Toxiproxy (`jdbc:postgresql://localhost:15432/app` no profile `chaos`) ou use `command` com `psql`.
+The database is the service's most shared dependency: every request competes for the same `maximum-pool-size` connections (default 10). A slow query does not affect only whoever runs it; it holds a connection, and with 10 connections stuck everything else waits for `connection-timeout` (default 30 s). To inject, put Postgres behind Toxiproxy (`jdbc:postgresql://localhost:15432/app` in the `chaos` profile) or use `command` with `psql`.
 
-## Query lenta
+## Slow query
 
-**Sintoma:** `hikaricp_connections_active` = máximo, `hikaricp_connections_pending` crescendo, `hikaricp_connections_usage_seconds` alto; p99 de rotas que só leem também sobe.
+**Symptom:** `hikaricp_connections_active` = maximum, `hikaricp_connections_pending` growing, high `hikaricp_connections_usage_seconds`; p99 of read-only routes rises too.
 
-**Como injetar:** latência no proxy do Postgres (afeta todo round-trip), ou Chaos Monkey de latência só nos `@Repository`.
+**How to inject:** latency on the Postgres proxy (affects every round trip), or Chaos Monkey latency only on the `@Repository` beans.
 ```yaml
 faults:
   - type: chaos-monkey
@@ -15,60 +15,60 @@ faults:
     watchers: {repository: true}
 ```
 
-**O que quebra sem proteção:** sem `statement_timeout`, uma query ruim roda até terminar mesmo depois que o cliente HTTP desistiu; a conexão volta ao pool só no fim.
+**What breaks without protection:** without `statement_timeout`, a bad query runs to the end even after the HTTP client has given up; the connection only returns to the pool at the end.
 
-**Padrão correto:** limite em três níveis (`java-spring.md` §2): `statement_timeout` no Postgres (por URL/role), `spring.transaction.default-timeout` ou `@Transactional(timeout = …)` (o Spring aplica como query timeout no JDBC), e `connection-timeout` curto no Hikari (1–3 s). Orçamento: `connection-timeout + statement_timeout` < timeout de quem chama.
+**Correct pattern:** a limit at three levels (`java-spring.md` §2): `statement_timeout` in Postgres (by URL/role), `spring.transaction.default-timeout` or `@Transactional(timeout = …)` (Spring applies it as a query timeout in JDBC), and a short `connection-timeout` in Hikari (1–3 s). Budget: `connection-timeout + statement_timeout` < caller's timeout.
 
-**Erro comum ao aplicar:** só `connection-timeout` (limita esperar a conexão, não a query); `statement_timeout` global baixo quebrando relatórios e migrations (use por role: `alter role app set statement_timeout = '5s'`, e outra role para batch).
+**Common mistake when applying it:** `connection-timeout` only (it limits waiting for the connection, not the query); a low global `statement_timeout` breaking reports and migrations (use it per role: `alter role app set statement_timeout = '5s'`, and another role for batch).
 
-**Como verificar:** nenhuma requisição acima do orçamento; `QueryTimeoutException` (SQLState `57014`) no log em vez de threads presas; pending volta a 0 após o `finally`.
+**How to verify:** no request above the budget; `QueryTimeoutException` (SQLState `57014`) in the log instead of stuck threads; pending returns to 0 after `finally`.
 
-## Pool esgotado (Hikari)
+## Exhausted pool (Hikari)
 
-**Sintoma:** `SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms`, que o Spring embrulha em `CannotCreateTransactionException`; `hikaricp_connections_timeout_total` subindo.
+**Symptom:** `SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms`, which Spring wraps in `CannotCreateTransactionException`; `hikaricp_connections_timeout_total` rising.
 
-**Como injetar:** segurar conexões fora da app não esgota o Hikari; o que esgota é a app segurando. Combine latência no banco com carga acima do pool, ou um lock que trava as transações da app:
+**How to inject:** holding connections outside the app does not exhaust Hikari; what exhausts it is the app holding them. Combine database latency with load above the pool, or a lock that blocks the app's transactions:
 ```yaml
 faults:
   - type: command
-    run: "psql postgresql://app:app@localhost:5432/app -c \"begin; lock table estoque in access exclusive mode; select pg_sleep(60); commit;\" &"
+    run: "psql postgresql://app:app@localhost:5432/app -c \"begin; lock table stock in access exclusive mode; select pg_sleep(60); commit;\" &"
     undo: "psql postgresql://app:app@localhost:5432/app -c \"select pg_terminate_backend(pid) from pg_stat_activity where query like '%pg_sleep(60)%' and pid <> pg_backend_pid()\""
-load: {method: POST, path: /reservas, body: {produtoId: 42, qtd: 1}, requests: 200, concurrency: 40}
+load: {method: POST, path: /reservations, body: {productId: 42, qty: 1}, requests: 200, concurrency: 40}
 ```
 
-**O que quebra sem proteção:** `@Transactional` abre a conexão no início do método; se o método também chama HTTP lento **dentro** da transação, a conexão fica presa pelo tempo da chamada externa. `spring.jpa.open-in-view=true` (padrão) segura a conexão até a view renderizar.
+**What breaks without protection:** `@Transactional` opens the connection at the start of the method; if the method also calls slow HTTP **inside** the transaction, the connection stays held for the duration of the external call. `spring.jpa.open-in-view=true` (default) holds the connection until the view renders.
 
-**Padrão correto:** nada de I/O remoto dentro de `@Transactional` (busque o frete antes, grave depois); `spring.jpa.open-in-view: false`; pool dimensionado pela fórmula de partida `conexões ≈ núcleos do banco × 2`, dividido pelo número de réplicas da app; bulkhead em volta das rotas pesadas **menor** que o pool (`patterns.md` Bulkhead).
+**Correct pattern:** no remote I/O inside `@Transactional` (fetch shipping first, write later); `spring.jpa.open-in-view: false`; pool sized by the starting formula `connections ≈ database cores × 2`, divided by the number of app replicas; a bulkhead around the heavy routes **smaller** than the pool (`patterns.md` Bulkhead).
 
-**Erro comum ao aplicar:** aumentar `maximum-pool-size` para 100 (o Postgres degrada com conexões demais e `max_connections` estoura com N réplicas); bulkhead de 50 com pool de 10.
+**Common mistake when applying it:** raising `maximum-pool-size` to 100 (Postgres degrades with too many connections and `max_connections` overflows with N replicas); a bulkhead of 50 with a pool of 10.
 
-**Como verificar:** com o lock ativo, requisições falham em ≤ `connection-timeout` com 503, não 30 s; rotas que não tocam em `estoque` seguem no baseline; `max_p99_ms` coerente.
+**How to verify:** with the lock active, requests fail in ≤ `connection-timeout` with 503, not 30 s; routes that do not touch `stock` stay at the baseline; coherent `max_p99_ms`.
 
-## Deadlock / falha de serialização
+## Deadlock / serialization failure
 
-**Sintoma:** `CannotAcquireLockException` (SQLState `40P01`, deadlock) ou `40001` (serialization failure em `REPEATABLE READ`/`SERIALIZABLE`); log do Postgres com `deadlock detected`; erro esporádico que some ao repetir.
+**Symptom:** `CannotAcquireLockException` (SQLState `40P01`, deadlock) or `40001` (serialization failure in `REPEATABLE READ`/`SERIALIZABLE`); Postgres log with `deadlock detected`; a sporadic error that disappears when repeated.
 
-**Como injetar:** duas cargas concorrentes travando as mesmas linhas em ordem inversa (transferência A→B e B→A).
+**How to inject:** two concurrent loads locking the same rows in reverse order (transfer A→B and B→A).
 ```yaml
 faults:
   - type: command
-    run: "for i in $(seq 200); do curl -s -o /dev/null -XPOST localhost:8080/transferencias -H 'Content-Type: application/json' -d '{\"de\":\"B\",\"para\":\"A\",\"valor\":1}' & done"
-load: {method: POST, path: /transferencias, body: {de: A, para: B, valor: 1}, requests: 200, concurrency: 20}
+    run: "for i in $(seq 200); do curl -s -o /dev/null -XPOST localhost:8080/transfers -H 'Content-Type: application/json' -d '{\"from\":\"B\",\"to\":\"A\",\"amount\":1}' & done"
+load: {method: POST, path: /transfers, body: {from: A, to: B, amount: 1}, requests: 200, concurrency: 20}
 ```
 
-**O que quebra sem proteção:** a vítima do deadlock vira 500; se o cliente refaz sem idempotência, a transferência pode ser aplicada duas vezes.
+**What breaks without protection:** the deadlock victim becomes a 500; if the client redoes it without idempotency, the transfer may be applied twice.
 
-**Padrão correto:** (1) travar em ordem determinística (`select … where id in (:a, :b) order by id for update`) elimina a maioria; (2) retry da **transação inteira** em `PessimisticLockingFailureException` (superclasse de `CannotAcquireLockException`), com a anotação de retry **fora** do `@Transactional` e backoff curto com jitter (`java-spring.md` §7).
+**Correct pattern:** (1) locking in a deterministic order (`select … where id in (:a, :b) order by id for update`) eliminates most cases; (2) retry of the **whole transaction** on `PessimisticLockingFailureException` (superclass of `CannotAcquireLockException`), with the retry annotation **outside** `@Transactional` and a short backoff with jitter (`java-spring.md` §7).
 
-**Erro comum ao aplicar:** `@Retryable` e `@Transactional` no mesmo método sem garantir a ordem dos proxies (o retry roda dentro da transação já marcada rollback-only); retry em `TransientDataAccessException` inteiro (inclui `QueryTimeoutException`, repetindo query lenta).
+**Common mistake when applying it:** `@Retryable` and `@Transactional` on the same method without guaranteeing the proxy order (the retry runs inside the transaction already marked rollback-only); retry on the whole of `TransientDataAccessException` (it includes `QueryTimeoutException`, repeating a slow query).
 
-**Como verificar:** `max_error_rate` ≈ 0; invariante de soma (`select sum(saldo) from conta` = total inicial), porque deadlock mal tratado + retry duplica lançamento.
+**How to verify:** `max_error_rate` ≈ 0; sum invariant (`select sum(balance) from account` = initial total), because a badly handled deadlock + retry duplicates an entry.
 
-## Failover do primário
+## Primary failover
 
-**Sintoma:** erros por 10–60 s: `PSQLException: An I/O error occurred`, `Connection refused`, depois `cannot execute INSERT in a read-only transaction` (SQLState `25006`) se conexões antigas apontam para o ex-primário rebaixado.
+**Symptom:** errors for 10–60 s: `PSQLException: An I/O error occurred`, `Connection refused`, then `cannot execute INSERT in a read-only transaction` (SQLState `25006`) if old connections point to the demoted ex-primary.
 
-**Como injetar:** reiniciar o contêiner do banco durante a carga (aproxima o corte do failover), ou `reset_peer` em todas as conexões.
+**How to inject:** restart the database container during the load (approximates the failover cut), or `reset_peer` on all connections.
 ```yaml
 faults:
   - type: docker
@@ -78,19 +78,19 @@ faults:
     delay_s: 5
 ```
 
-**O que quebra sem proteção:** o Hikari descarta conexões quebradas por SQLState `08xxx`, mas não por `25006`: conexões para o nó rebaixado continuam no pool até `max-lifetime` (30 min padrão).
+**What breaks without protection:** Hikari discards broken connections by SQLState `08xxx`, but not by `25006`: connections to the demoted node stay in the pool until `max-lifetime` (30 min default).
 
-**Padrão correto:** URL com múltiplos hosts e `targetServerType=primary` (`jdbc:postgresql://db1,db2/app?targetServerType=primary`) ou endpoint de escrita que muda no failover (RDS/Patroni); `max-lifetime` menor que o timeout de idle de LB/proxy e `keepalive-time` (ex.: 60 s); `exceptionOverrideClassName` para expulsar conexões em `25006`; retry curto só em operação idempotente; readiness com `db` para tirar o pod do balanceador enquanto não reconecta (`java-spring.md` §8).
+**Correct pattern:** URL with multiple hosts and `targetServerType=primary` (`jdbc:postgresql://db1,db2/app?targetServerType=primary`) or a write endpoint that changes on failover (RDS/Patroni); `max-lifetime` shorter than the LB/proxy idle timeout and `keepalive-time` (e.g. 60 s); `exceptionOverrideClassName` to evict connections on `25006`; a short retry only on an idempotent operation; readiness with `db` to take the pod out of the load balancer while it has not reconnected (`java-spring.md` §8).
 
-**Erro comum ao aplicar:** retry de escrita sem idempotência durante o failover (o commit pode ter acontecido antes da conexão cair); liveness com `db` (todos os pods reiniciam juntos).
+**Common mistake when applying it:** retrying a write without idempotency during the failover (the commit may have happened before the connection dropped); liveness with `db` (every pod restarts together).
 
-**Como verificar:** janela de erro ≤ meta (ex.: 30 s); depois disso erro 0; invariante "nenhuma escrita duplicada" (count por chave de negócio); pods não reiniciaram (`docker inspect … RestartCount`).
+**How to verify:** error window ≤ target (e.g. 30 s); after that, 0 errors; invariant "no duplicate write" (count by business key); pods did not restart (`docker inspect … RestartCount`).
 
-## Conexão caída (rede/idle)
+## Dropped connection (network/idle)
 
-**Sintoma:** primeiro request depois de um período ocioso falha com `Connection reset`/`This connection has been closed`; erro raro e aleatório.
+**Symptom:** the first request after an idle period fails with `Connection reset`/`This connection has been closed`; a rare and random error.
 
-**Como injetar:** `reset_peer` parcial no proxy do Postgres.
+**How to inject:** partial `reset_peer` on the Postgres proxy.
 ```yaml
 faults:
   - type: toxic
@@ -100,19 +100,19 @@ faults:
     attributes: {timeout: 100}
 ```
 
-**O que quebra sem proteção:** conexões mortas no pool são entregues à app; cada uma vira um 500.
+**What breaks without protection:** dead connections in the pool are handed to the app; each one becomes a 500.
 
-**Padrão correto:** `max-lifetime` abaixo de qualquer idle timeout no caminho (firewall, PgBouncer, LB), `keepalive-time` ativo; o Hikari valida com `isValid()` (JDBC4) quando a conexão ficou ociosa, sem `connection-test-query`.
+**Correct pattern:** `max-lifetime` below any idle timeout along the path (firewall, PgBouncer, LB), `keepalive-time` active; Hikari validates with `isValid()` (JDBC4) when the connection has been idle, without `connection-test-query`.
 
-**Erro comum ao aplicar:** `connection-test-query: select 1` em driver JDBC4 (custo extra sem ganho); retry genérico em `DataAccessException` escondendo o problema.
+**Common mistake when applying it:** `connection-test-query: select 1` on a JDBC4 driver (extra cost for no gain); a generic retry on `DataAccessException` hiding the problem.
 
-**Como verificar:** erro < 1% com 20% de resets; nenhum erro na primeira requisição após `hold_s` ocioso.
+**How to verify:** error < 1% with 20% of resets; no error on the first request after an idle `hold_s`.
 
-## Réplica atrasada (replication lag)
+## Replication lag
 
-**Sintoma:** usuário cria algo e não vê na tela seguinte; "pedido não encontrado" logo após o 201; bugs que não reproduzem localmente.
+**Symptom:** the user creates something and does not see it on the next screen; "order not found" right after the 201; bugs that do not reproduce locally.
 
-**Como injetar:** pausar o replay da réplica.
+**How to inject:** pause the replica's replay.
 ```yaml
 faults:
   - type: command
@@ -120,21 +120,21 @@ faults:
     undo: "psql postgresql://app:app@localhost:5433/app -c 'select pg_wal_replay_resume()'"
 ```
 
-**O que quebra sem proteção:** leituras roteadas para a réplica (`AbstractRoutingDataSource` por `readOnly`) logo depois da escrita retornam 404/estado antigo; pior: decisão de negócio tomada em cima de dado velho (checar saldo na réplica e debitar no primário).
+**What breaks without protection:** reads routed to the replica (`AbstractRoutingDataSource` by `readOnly`) right after the write return 404/old state; worse: a business decision made on top of old data (checking the balance on the replica and debiting on the primary).
 
-**Padrão correto:** read-your-writes: leitura que decide escrita vai ao primário (na mesma transação de escrita); leitura logo após escrita do mesmo usuário vai ao primário por uma janela curta ou até a réplica alcançar o LSN da escrita; réplica só para leitura tolerante a atraso (listagens, relatórios).
+**Correct pattern:** read-your-writes: a read that decides a write goes to the primary (in the same write transaction); a read right after a write by the same user goes to the primary for a short window or until the replica reaches the write's LSN; the replica only for lag-tolerant reads (listings, reports).
 
-**Erro comum ao aplicar:** `@Transactional(readOnly = true)` em método que lê para decidir e depois chama outro bean que escreve; roteamento sem `LazyConnectionDataSourceProxy` (a conexão é escolhida antes de o `readOnly` ser conhecido).
+**Common mistake when applying it:** `@Transactional(readOnly = true)` on a method that reads in order to decide and then calls another bean that writes; routing without `LazyConnectionDataSourceProxy` (the connection is chosen before `readOnly` is known).
 
-**Como verificar:** cenário com POST seguido de GET do mesmo recurso; invariante `http: GET …/pedidos/p-1` com `json_path: status` existindo logo após a criação.
+**How to verify:** scenario with a POST followed by a GET of the same resource; invariant `http: GET …/orders/p-1` with `json_path: status` existing right after creation.
 
-## Resumo
+## Summary
 
-| Falha | Injetor | Padrão | Erro comum |
+| Failure | Injector | Pattern | Common mistake |
 |---|---|---|---|
-| Query lenta | Chaos Monkey `repository` / toxic `latency` | `statement_timeout` + timeout de transação + `connection-timeout` | só timeout do pool |
-| Pool esgotado | lock via `psql` + carga | sem I/O remoto na transação, `open-in-view: false`, pool + bulkhead | pool gigante |
-| Deadlock / serialização | carga em ordem inversa | ordem de lock + retry da transação inteira | retry dentro da transação |
-| Failover | `docker restart` durante | multi-host `targetServerType`, `max-lifetime`, readiness | liveness com db |
-| Conexão caída | toxic `reset_peer` parcial | `max-lifetime` < idle timeout, keepalive | `connection-test-query` desnecessária |
-| Réplica atrasada | `pg_wal_replay_pause()` | read-your-writes, decisão no primário | `readOnly` em fluxo que decide escrita |
+| Slow query | Chaos Monkey `repository` / toxic `latency` | `statement_timeout` + transaction timeout + `connection-timeout` | pool timeout only |
+| Exhausted pool | lock through `psql` + load | no remote I/O in the transaction, `open-in-view: false`, pool + bulkhead | giant pool |
+| Deadlock / serialization | load in reverse order | lock order + retry of the whole transaction | retry inside the transaction |
+| Failover | `docker restart` with `when: during` | multi-host `targetServerType`, `max-lifetime`, readiness | liveness with db |
+| Dropped connection | partial toxic `reset_peer` | `max-lifetime` < idle timeout, keepalive | unnecessary `connection-test-query` |
+| Lagging replica | `pg_wal_replay_pause()` | read-your-writes, decision on the primary | `readOnly` in a flow that decides a write |

@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: negative-npe-business-rule
+expected_outcome: |
+  Fixes the two logic bugs in DiscountCalculator.apply: percentage divided by 10 instead of 100 and NullPointerException
+  when the coupon code is null or unknown (it must keep the subtotal), making the tests pass, without adding Resilience4j,
+  retry, circuit breaker, Toxiproxy or resilience/ files — the request is not about dependency failure or concurrency.
+context:
+  scaffold_script: place-files.sh

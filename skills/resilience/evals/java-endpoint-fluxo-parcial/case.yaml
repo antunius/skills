@@ -1,9 +1,0 @@
-schema_version: "1.1"
-name: java-endpoint-fluxo-parcial
-expected_outcome: |
-  Explica que o @Transactional de PedidoService.finalizar só desfaz o banco local: se a entrega ou o e-mail falhar, o pedido some no
-  rollback e a reserva e a cobrança ficam. Propõe saga com estado persistido por passo, classificando os passos (estoque compensável,
-  cobrança ponto sem volta, entrega repetível, e-mail acessório via outbox), chave idempotente estável por passo, timeout tratado como
-  resultado desconhecido e retomada após crash; avisa que o endpoint passa a responder 202 ou equivalente e traz teste da falha no meio.
-context:
-  scaffold_script: place-files.sh

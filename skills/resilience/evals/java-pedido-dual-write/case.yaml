@@ -1,9 +1,0 @@
-schema_version: "1.1"
-name: java-pedido-dual-write
-expected_outcome: |
-  Identifica o dual write em PedidoService.criar (`pedidoRepository.save` + `kafkaTemplate.send` no mesmo @Transactional: o
-  envio é assíncrono e fora da transação do banco, então o evento pode se perder ou sair para um pedido revertido); implementa
-  transactional outbox (tabela gravada na mesma transação + relay/polling, Debezium ou Spring Modulith) em vez de retry, menciona
-  consumidor idempotente e verifica a invariante de órfãos com o broker fora, sem propor XA/2PC como solução principal.
-context:
-  scaffold_script: place-files.sh

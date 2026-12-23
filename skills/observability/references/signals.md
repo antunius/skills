@@ -1,105 +1,105 @@
-# Sinais: qual usar para cada pergunta
+# Signals: which one to use for each question
 
-Leia no início do modo `plan` e sempre que estiver em dúvida entre métrica, log, trace ou profile.
+Read at the start of the `plan` mode and whenever you are in doubt between metric, log, trace or profile.
 
-## Sumário
-1. O que é cada sinal
-2. Monitoramento vs observabilidade
-3. Métodos: RED, USE, Golden Signals
-4. Tabela de decisão
-5. Tabela de custo
-6. Correlação entre sinais
-7. Derivar em vez de duplicar
+## Contents
+1. What each signal is
+2. Monitoring vs observability
+3. Methods: RED, USE, Golden Signals
+4. Decision table
+5. Cost table
+6. Correlation between signals
+7. Derive instead of duplicating
 8. Profiles
-9. Logs de auditoria
+9. Audit logs
 10. Anti-patterns
 
-## 1. O que é cada sinal
+## 1. What each signal is
 
-**Métrica** — um número agregado ao longo do tempo (contagem, soma, distribuição). Barata por evento porque não guarda eventos individuais, só agregados. É a base dos alertas e dos SLOs. Não responde "qual requisição?" — responde "quantas, quão rápido, com que taxa de erro".
+**Metric** — a number aggregated over time (count, sum, distribution). Cheap per event because it does not store individual events, only aggregates. It is the basis of alerts and SLOs. It does not answer "which request?" — it answers "how many, how fast, with what error rate".
 
-**Log / evento** — o registro de um acontecimento discreto com contexto (campos). Responde "o que aconteceu aqui, com que dados". Caro em volume; ótimo para detalhes que não cabem em métrica.
+**Log / event** — the record of a discrete occurrence with context (fields). Answers "what happened here, with what data". Expensive in volume; great for details that do not fit in a metric.
 
-**Trace** — a árvore de spans de uma operação atravessando serviços: mostra a ordem, as dependências e quanto cada parte gastou do tempo total. Responde "onde foi o tempo?" e "qual serviço falhou primeiro?".
+**Trace** — the tree of spans of an operation crossing services: shows the order, the dependencies and how much of the total time each part spent. Answers "where did the time go?" and "which service failed first?".
 
-**Profile** — amostras de onde o código gasta CPU, memória, locks. Responde "qual função?" quando o trace já disse "qual serviço".
+**Profile** — samples of where the code spends CPU, memory, locks. Answers "which function?" when the trace has already said "which service".
 
-**Wide event** — um evento rico por unidade de trabalho (requisição, job), com dezenas de campos de alta cardinalidade. Permite fatiar por qualquer dimensão depois. Na prática, um span bem atributado ou uma canonical log line por requisição.
+**Wide event** — one rich event per unit of work (request, job), with dozens of high-cardinality fields. Lets you slice by any dimension later. In practice, a well-attributed span or one canonical log line per request.
 
-## 2. Monitoramento vs observabilidade
+## 2. Monitoring vs observability
 
-- **Monitoramento** responde perguntas que já sabemos fazer: "a taxa de erro passou de 1%?". Vive em métricas, dashboards e alertas.
-- **Observabilidade** permite investigar perguntas que ninguém previu: "por que só clientes do plano X na região Y estão lentos desde ontem?". Exige eventos com contexto rico (traces, wide events) e a capacidade de fatiar por atributos arbitrários.
+- **Monitoring** answers questions we already know how to ask: "did the error rate go above 1%?". It lives in metrics, dashboards and alerts.
+- **Observability** lets you investigate questions nobody foresaw: "why have only plan X customers in region Y been slow since yesterday?". It requires events with rich context (traces, wide events) and the ability to slice by arbitrary attributes.
 
-Você precisa dos dois: monitoramento detecta, observabilidade explica.
+You need both: monitoring detects, observability explains.
 
-## 3. Métodos
+## 3. Methods
 
-| Método | Para | Sinais |
+| Method | For | Signals |
 |---|---|---|
-| **RED** | serviços (algo que recebe trabalho) | **R**ate (requisições/s), **E**rrors (taxa de erro), **D**uration (distribuição de latência) |
-| **USE** | recursos (algo que é consumido) | **U**tilization (% ocupado), **S**aturation (fila/espera), **E**rrors |
-| **Golden Signals** | visão unificada | latência, tráfego, erros, saturação |
+| **RED** | services (something that receives work) | **R**ate (requests/s), **E**rrors (error rate), **D**uration (latency distribution) |
+| **USE** | resources (something that is consumed) | **U**tilization (% busy), **S**aturation (queue/wait), **E**rrors |
+| **Golden Signals** | unified view | latency, traffic, errors, saturation |
 
-Aplicações:
+Applications:
 
-- **API HTTP** — RED na entrada (`http.server.request.duration` com `http.route` e `error.type` dá os três de uma vez) e RED de cada dependência de saída. USE do pool de conexões e do event loop/threads.
-- **Worker de fila** — RED do processamento por mensagem, mais saturação: **idade da mensagem mais antiga** e latência de ponta a ponta (ver `async-and-batch.md`).
-- **Banco de dados** — USE: conexões em uso vs máximo (utilização), espera por conexão/locks (saturação), erros; do lado do cliente, RED de `db.client.operation.duration` por operação.
+- **HTTP API** — RED on entry (`http.server.request.duration` with `http.route` and `error.type` gives all three at once) and RED for each outbound dependency. USE for the connection pool and the event loop/threads.
+- **Queue worker** — RED of the processing per message, plus saturation: **age of the oldest message** and end-to-end latency (see `async-and-batch.md`).
+- **Database** — USE: connections in use vs maximum (utilization), wait for connections/locks (saturation), errors; on the client side, RED of `db.client.operation.duration` per operation.
 
-## 4. Tabela de decisão
+## 4. Decision table
 
-| Pergunta | Sinal | Por quê |
+| Question | Signal | Why |
 |---|---|---|
-| A taxa de erro subiu? | métrica | agregado barato, alertável |
-| A latência p99 está dentro do SLO? | métrica (histograma) | percentis exigem distribuição |
-| Quantos pedidos por minuto? | métrica de negócio | contagem agregada |
-| Por que o pedido 123 falhou? | trace + log | precisa do caso individual |
-| Em qual serviço está a lentidão? | trace | decomposição do tempo entre serviços |
-| Qual função consome CPU? | profile | resolução de código |
-| Quais clientes foram afetados? | trace/wide event (`tenant.id`, `user.id`) | alta cardinalidade não cabe em métrica |
-| O job noturno rodou? | métrica (gauge de último sucesso) | ausência precisa de alerta, log não alerta |
-| O que mudou desde ontem? | métrica com marcação de deploy + traces por versão | comparar antes/depois |
-| Essa query SQL está lenta para quem? | trace (span de banco) | contexto da chamada |
-| A fila está acumulando? | métrica (idade da mais antiga) | saturação |
-| Quem acessou o dado X? | log de auditoria (fora da telemetria) | ver seção 9 |
+| Did the error rate go up? | metric | cheap aggregate, alertable |
+| Is p99 latency within the SLO? | metric (histogram) | percentiles require a distribution |
+| How many orders per minute? | business metric | aggregate count |
+| Why did order 123 fail? | trace + log | needs the individual case |
+| Which service is the slowness in? | trace | breakdown of time across services |
+| Which function consumes CPU? | profile | code resolution |
+| Which customers were affected? | trace/wide event (`tenant.id`, `user.id`) | high cardinality does not fit in a metric |
+| Did the nightly job run? | metric (last-success gauge) | absence needs an alert, a log does not alert |
+| What changed since yesterday? | metric with deploy annotation + traces by version | compare before/after |
+| Who is this SQL query slow for? | trace (database span) | context of the call |
+| Is the queue piling up? | metric (age of the oldest) | saturation |
+| Who accessed data X? | audit log (outside telemetry) | see section 9 |
 
-## 5. Tabela de custo
+## 5. Cost table
 
-| Sinal | Custo por evento | Tolera alta cardinalidade? | Retenção típica | Consulta | Serve para alertar? |
+| Signal | Cost per event | Tolerates high cardinality? | Typical retention | Query | Good for alerting? |
 |---|---|---|---|---|---|
-| Métrica | muito baixo (agregado) | **não** | meses/anos (com downsampling) | muito rápida | **sim** |
-| Log | médio a alto (bytes) | sim | dias a semanas | média | com ressalvas (prefira métrica) |
-| Trace | alto (spans × atributos) | sim | dias | média | indiretamente (via métricas derivadas) |
-| Profile | médio (contínuo) | — | dias | média | raramente |
+| Metric | very low (aggregate) | **no** | months/years (with downsampling) | very fast | **yes** |
+| Log | medium to high (bytes) | yes | days to weeks | medium | with caveats (prefer a metric) |
+| Trace | high (spans × attributes) | yes | days | medium | indirectly (through derived metrics) |
+| Profile | medium (continuous) | — | days | medium | rarely |
 
-## 6. Correlação entre sinais
+## 6. Correlation between signals
 
-Sinais isolados obrigam a investigar em três ferramentas sem ligação. Ligue-os:
+Isolated signals force you to investigate in three disconnected tools. Connect them:
 
-- **Mesmos resource attributes em tudo** — `service.name`, `service.version`, `deployment.environment.name`, `service.instance.id`. É o que permite filtrar métricas, logs e traces do mesmo serviço e versão.
-- **`trace_id` e `span_id` em todo log** emitido dentro de um span (via log bridge, nunca à mão).
-- **Exemplars** nos histogramas: um ponto da métrica aponta para um trace real daquela faixa de latência.
-- **Mesmos nomes de atributos** (`http.route`, `error.type`) em métricas, spans e logs — ver `attributes.md`.
+- **Same resource attributes everywhere** — `service.name`, `service.version`, `deployment.environment.name`, `service.instance.id`. This is what lets you filter metrics, logs and traces of the same service and version.
+- **`trace_id` and `span_id` in every log** emitted inside a span (through the log bridge, never by hand).
+- **Exemplars** on histograms: a point in the metric references a real trace from that latency range.
+- **Same attribute names** (`http.route`, `error.type`) on metrics, spans and logs — see `attributes.md`.
 
-## 7. Derivar em vez de duplicar
+## 7. Derive instead of duplicating
 
-Se os spans já existem e não há métrica nativa, gere as métricas RED a partir deles com o connector `spanmetrics` do Collector (ver `collector.md`), em vez de instrumentar a mesma coisa duas vezes. Atenção: calcule antes da amostragem, senão as taxas saem erradas.
+If the spans already exist and there is no native metric, generate the RED metrics from them with the Collector's `spanmetrics` connector (see `collector.md`), instead of instrumenting the same thing twice. Beware: compute them before sampling, otherwise the rates come out wrong.
 
-Prefira métrica nativa quando a biblioteca já emite (`http.server.request.duration`): é mais barata e não depende do pipeline de traces.
+Prefer the native metric when the library already emits it (`http.server.request.duration`): it is cheaper and does not depend on the traces pipeline.
 
 ## 8. Profiles
 
-Use quando o trace já apontou o serviço e a operação, mas não explica o porquê (CPU alta, GC, contenção de lock, alocação). Ferramentas neutras: `pprof` (Go e outros), async-profiler (JVM), py-spy (Python), Pyroscope e Parca (profiling contínuo). O sinal de profiles do OTel ainda está amadurecendo — não o torne requisito; use a ferramenta nativa e, quando possível, ligue o profile ao span (alguns backends fazem isso por labels de span).
+Use when the trace has already pointed to the service and the operation but does not explain why (high CPU, GC, lock contention, allocation). Neutral tools: `pprof` (Go and others), async-profiler (JVM), py-spy (Python), Pyroscope and Parca (continuous profiling). The OTel profiles signal is still maturing — do not make it a requirement; use the native tool and, when possible, connect the profile to the span (some backends do this through span labels).
 
-## 9. Logs de auditoria
+## 9. Audit logs
 
-"Quem fez o quê, quando" para compliance não é telemetria operacional: tem retenção, imutabilidade e controle de acesso próprios. Mantenha separado do pipeline de logs operacionais (que é amostrado, redigido e descartado em dias). Esta skill só aponta essa separação; não projeta o sistema de auditoria.
+"Who did what, when" for compliance is not operational telemetry: it has its own retention, immutability and access control. Keep it separate from the operational log pipeline (which is sampled, redacted and discarded within days). This skill only points out that separation; it does not design the audit system.
 
 ## 10. Anti-patterns
 
-Detalhe e correção em `anti-patterns.md`:
-- contar eventos com grep nos logs em vez de counter (`LOG-05`);
-- labels de alta cardinalidade em métricas para fazer papel de trace (`MET-01`);
-- 100% dos traces sem amostragem (`TRC-04`);
-- o mesmo evento logado em várias linhas (`LOG-06`).
+Details and fixes in `anti-patterns.md`:
+- counting events by grepping logs instead of using a counter (`LOG-05`);
+- high-cardinality labels on metrics to play the role of a trace (`MET-01`);
+- 100% of traces without sampling (`TRC-04`);
+- the same event logged across several lines (`LOG-06`).

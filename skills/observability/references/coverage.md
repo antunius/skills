@@ -1,121 +1,121 @@
-# Cobertura: pontos de entrada e saída
+# Coverage: entry and exit points
 
-Primeiro artefato dos modos `plan` e `audit`. Garante que todo ponto por onde o trabalho entra (inbound) ou sai (outbound) do serviço está coberto, e mostra as lacunas numa matriz salva em `observability/coverage.md` (template `templates/coverage.md`).
+First artifact of the `plan` and `audit` modes. It ensures that every point where work comes into (inbound) or leaves (outbound) the service is covered, and shows the gaps in a matrix saved to `observability/coverage.md` (template `templates/coverage.md`).
 
-## Sumário
-1. Inventário inbound
-2. Inventário outbound
-3. Mínimo obrigatório por ponto
-4. Atributos por protocolo e por sinal
-5. Matriz de cobertura
-6. Como achar os pontos no código
-7. Auto-instrumentação vs manual
-8. Dependências críticas vs não críticas
+## Contents
+1. Inbound inventory
+2. Outbound inventory
+3. Mandatory minimum per point
+4. Attributes per protocol and per signal
+5. Coverage matrix
+6. How to find the points in the code
+7. Auto-instrumentation vs manual
+8. Critical vs non-critical dependencies
 
-## 1. Inventário inbound
+## 1. Inbound inventory
 
-Tudo que **inicia** trabalho no serviço:
+Everything that **starts** work in the service:
 
-- servidor HTTP (REST, GraphQL, webhooks recebidos);
-- servidor gRPC;
-- WebSocket / SSE (conexão e mensagens);
-- consumer de fila ou stream (Kafka, RabbitMQ, SQS, Pub/Sub, NATS, Redis Streams);
-- cron, scheduler, jobs agendados;
-- CLI e jobs batch disparados manualmente ou por orquestrador.
+- HTTP server (REST, GraphQL, received webhooks);
+- gRPC server;
+- WebSocket / SSE (connection and messages);
+- queue or stream consumer (Kafka, RabbitMQ, SQS, Pub/Sub, NATS, Redis Streams);
+- cron, scheduler, scheduled jobs;
+- CLI and batch jobs triggered manually or by an orchestrator.
 
-## 2. Inventário outbound
+## 2. Outbound inventory
 
-Tudo que o serviço **chama**:
+Everything the service **calls**:
 
-- cliente HTTP/gRPC para serviços internos;
-- banco de dados (SQL, NoSQL) e cache (Redis, Memcached);
-- producer de fila ou stream;
-- storage de objetos (S3, GCS, Blob);
-- APIs de terceiros (pagamento, e-mail, SMS, mapas, antifraude);
-- provedores de LLM;
-- serviços de autenticação/identidade, DNS, feature flags.
+- HTTP/gRPC client to internal services;
+- database (SQL, NoSQL) and cache (Redis, Memcached);
+- queue or stream producer;
+- object storage (S3, GCS, Blob);
+- third-party APIs (payment, e-mail, SMS, maps, anti-fraud);
+- LLM providers;
+- authentication/identity services, DNS, feature flags.
 
-## 3. Mínimo obrigatório por ponto
+## 3. Mandatory minimum per point
 
-Para cada linha do inventário:
+For each row of the inventory:
 
-1. **Métrica de duração (histograma) com `error.type`** — sozinha dá taxa, erros e duração (RED).
-2. **Span do tipo correto** — `SERVER` ou `CONSUMER` na entrada; `CLIENT` ou `PRODUCER` na saída.
-3. **Contexto propagado** — extraído na entrada, injetado na saída (HTTP headers, metadata gRPC, headers da mensagem).
-4. **Log de erro correlacionado** — com `trace_id`, uma vez, na borda (`errors.md`).
-5. **Classificação de erro definida** — o que é erro neste ponto, por protocolo e lado (`errors.md`).
+1. **Duration metric (histogram) with `error.type`** — by itself it gives rate, errors and duration (RED).
+2. **Span of the correct kind** — `SERVER` or `CONSUMER` on entry; `CLIENT` or `PRODUCER` on exit.
+3. **Propagated context** — extracted on entry, injected on exit (HTTP headers, gRPC metadata, message headers).
+4. **Correlated error log** — with `trace_id`, once, at the edge (`errors.md`).
+5. **Error classification defined** — what counts as an error at this point, by protocol and side (`errors.md`).
 
-## 4. Atributos por protocolo e por sinal
+## 4. Attributes per protocol and per signal
 
-Nomes da semconv do OpenTelemetry. ✅ = sim, ❌ = nunca, "redigido" = só depois de remover segredos.
+OpenTelemetry semconv names. ✅ = yes, ❌ = never, "redacted" = only after removing secrets.
 
-### HTTP — inbound (servidor)
+### HTTP — inbound (server)
 
-Métrica: `http.server.request.duration` (unit `s`). Nome do span: `{método} {rota}` — ex.: `GET /users/{id}` — nunca a URL.
+Metric: `http.server.request.duration` (unit `s`). Span name: `{method} {route}` — e.g. `GET /users/{id}` — never the URL.
 
-| Atributo | Métrica | Span | Log (wide event) | Observação |
+| Attribute | Metric | Span | Log (wide event) | Note |
 |---|:-:|:-:|:-:|---|
-| `http.request.method` | ✅ | ✅ | ✅ | método fora do padrão vira `_OTHER` |
-| `http.route` | ✅ | ✅ | ✅ | template (`/users/{id}`), nunca o path cru |
-| `http.response.status_code` | ✅ | ✅ | ✅ | código cru (`404`), sem converter para classe |
-| `error.type` | ✅ | ✅ | ✅ | só quando é erro (`errors.md`) |
+| `http.request.method` | ✅ | ✅ | ✅ | a non-standard method becomes `_OTHER` |
+| `http.route` | ✅ | ✅ | ✅ | template (`/users/{id}`), never the raw path |
+| `http.response.status_code` | ✅ | ✅ | ✅ | raw code (`404`), not converted to a class |
+| `error.type` | ✅ | ✅ | ✅ | only when it is an error (`errors.md`) |
 | `url.scheme`, `network.protocol.version` | ✅ | ✅ | — | |
-| `url.path` | ❌ | ✅ | ✅ | alta cardinalidade |
-| `url.query` | ❌ | ✅ redigido | ✅ redigido | parâmetros sensíveis viram `REDACTED` |
-| `client.address`, `user_agent.original` | ❌ | ✅ | ✅ | IP pode ser dado pessoal |
-| `http.request.body.size`, `http.response.body.size` | opcional | ✅ | ✅ | |
-| headers | ❌ | opt-in, allowlist | opt-in, allowlist | nunca `Authorization` ou `Cookie` |
+| `url.path` | ❌ | ✅ | ✅ | high cardinality |
+| `url.query` | ❌ | ✅ redacted | ✅ redacted | sensitive parameters become `REDACTED` |
+| `client.address`, `user_agent.original` | ❌ | ✅ | ✅ | an IP may be personal data |
+| `http.request.body.size`, `http.response.body.size` | optional | ✅ | ✅ | |
+| headers | ❌ | opt-in, allowlist | opt-in, allowlist | never `Authorization` or `Cookie` |
 
-### HTTP — outbound (cliente)
+### HTTP — outbound (client)
 
-Métrica: `http.client.request.duration` (unit `s`). Nome do span: `{método}` ou `{método} {url.template}` quando houver template — ex.: `POST /v1/charges/{id}`.
+Metric: `http.client.request.duration` (unit `s`). Span name: `{method}` or `{method} {url.template}` when there is a template — e.g. `POST /v1/charges/{id}`.
 
-| Atributo | Métrica | Span | Log | Observação |
+| Attribute | Metric | Span | Log | Note |
 |---|:-:|:-:|:-:|---|
 | `http.request.method` | ✅ | ✅ | ✅ | |
-| `server.address`, `server.port` | ✅ | ✅ | ✅ | identifica a dependência |
-| `http.response.status_code` | ✅ | ✅ | ✅ | aqui **4xx também é erro** |
-| `error.type` | ✅ | ✅ | ✅ | inclui `timeout` e erros de conexão sem status |
-| `url.template` | ✅ se conhecido | ✅ | ✅ | ex.: `/v1/charges/{id}` |
-| `url.full` | ❌ | ✅ redigido | ✅ redigido | remova `user:senha@` e tokens da query |
+| `server.address`, `server.port` | ✅ | ✅ | ✅ | identifies the dependency |
+| `http.response.status_code` | ✅ | ✅ | ✅ | here **4xx is an error too** |
+| `error.type` | ✅ | ✅ | ✅ | includes `timeout` and connection errors without a status |
+| `url.template` | ✅ if known | ✅ | ✅ | e.g. `/v1/charges/{id}` |
+| `url.full` | ❌ | ✅ redacted | ✅ redacted | remove `user:password@` and tokens from the query |
 | `http.request.resend_count` | ❌ | ✅ | ✅ | retries (`errors.md`) |
 
 ### gRPC
 
-Métricas: `rpc.server.duration` / `rpc.client.duration` (a semconv de RPC está em revisão — confira a versão do SDK). Span: `{rpc.service}/{rpc.method}`.
+Metrics: `rpc.server.duration` / `rpc.client.duration` (the RPC semconv is under review — check the SDK version). Span: `{rpc.service}/{rpc.method}`.
 
-| Atributo | Métrica | Span | Log |
+| Attribute | Metric | Span | Log |
 |---|:-:|:-:|:-:|
 | `rpc.system` (`grpc`) | ✅ | ✅ | ✅ |
 | `rpc.service`, `rpc.method` | ✅ | ✅ | ✅ |
 | `rpc.grpc.status_code` | ✅ | ✅ | ✅ |
 | `error.type` | ✅ | ✅ | ✅ |
-| `server.address` (cliente) | ✅ | ✅ | ✅ |
-| mensagens/payload | ❌ | opt-in | ❌ |
+| `server.address` (client) | ✅ | ✅ | ✅ |
+| messages/payload | ❌ | opt-in | ❌ |
 
-### Banco de dados (cliente)
+### Database (client)
 
-Métrica: `db.client.operation.duration`. Span: `{db.operation.name} {db.collection.name}` — ex.: `SELECT orders`.
+Metric: `db.client.operation.duration`. Span: `{db.operation.name} {db.collection.name}` — e.g. `SELECT orders`.
 
-| Atributo | Métrica | Span | Log | Observação |
+| Attribute | Metric | Span | Log | Note |
 |---|:-:|:-:|:-:|---|
 | `db.system.name` | ✅ | ✅ | ✅ | `postgresql`, `redis`… |
-| `db.namespace` | ✅ | ✅ | ✅ | nome do banco |
+| `db.namespace` | ✅ | ✅ | ✅ | database name |
 | `db.operation.name` | ✅ | ✅ | ✅ | `SELECT`, `GET` |
-| `db.collection.name` | ✅ | ✅ | ✅ | tabela/coleção |
+| `db.collection.name` | ✅ | ✅ | ✅ | table/collection |
 | `server.address` | ✅ | ✅ | ✅ | |
 | `error.type` | ✅ | ✅ | ✅ | |
-| `db.query.text` | ❌ | ✅ **parametrizada, sem valores** | ❌ | nunca com literais (PII) |
+| `db.query.text` | ❌ | ✅ **parameterized, no values** | ❌ | never with literals (PII) |
 | `db.response.returned_rows` | ❌ | ✅ | ✅ | |
 
-### Mensageria
+### Messaging
 
-Métricas: `messaging.client.operation.duration`, `messaging.process.duration`, `messaging.client.sent.messages`, `messaging.client.consumed.messages`. Span: `{operação} {destino}` — ex.: `send orders`, `process orders`.
+Metrics: `messaging.client.operation.duration`, `messaging.process.duration`, `messaging.client.sent.messages`, `messaging.client.consumed.messages`. Span: `{operation} {destination}` — e.g. `send orders`, `process orders`.
 
-| Atributo | Métrica | Span | Log | Observação |
+| Attribute | Metric | Span | Log | Note |
 |---|:-:|:-:|:-:|---|
 | `messaging.system` | ✅ | ✅ | ✅ | `kafka`, `rabbitmq`, `aws_sqs` |
-| `messaging.destination.name` | ✅ | ✅ | ✅ | template se tiver parte dinâmica |
+| `messaging.destination.name` | ✅ | ✅ | ✅ | template if it has a dynamic part |
 | `messaging.operation.type` | ✅ | ✅ | ✅ | `send`, `receive`, `process`, `settle` |
 | `messaging.consumer.group.name` | ✅ | ✅ | ✅ | inbound |
 | `error.type` | ✅ | ✅ | ✅ | |
@@ -124,65 +124,65 @@ Métricas: `messaging.client.operation.duration`, `messaging.process.duration`, 
 
 ### LLM
 
-Métricas: `gen_ai.client.operation.duration`, `gen_ai.client.token.usage`. Detalhe em `llm.md`.
+Metrics: `gen_ai.client.operation.duration`, `gen_ai.client.token.usage`. Details in `llm.md`.
 
-| Atributo | Métrica | Span | Log | Observação |
+| Attribute | Metric | Span | Log | Note |
 |---|:-:|:-:|:-:|---|
 | `gen_ai.provider.name` | ✅ | ✅ | ✅ | |
 | `gen_ai.request.model` / `gen_ai.response.model` | ✅ | ✅ | ✅ | |
 | `gen_ai.operation.name` | ✅ | ✅ | ✅ | `chat`, `embeddings` |
-| `gen_ai.token.type` | ✅ (na métrica de tokens) | — | — | `input`/`output` |
+| `gen_ai.token.type` | ✅ (on the token metric) | — | — | `input`/`output` |
 | `gen_ai.usage.input_tokens`/`output_tokens` | — | ✅ | ✅ | |
-| `error.type` | ✅ | ✅ | ✅ | inclui 429 |
-| prompt e resposta | ❌ | opt-in, redigido | opt-in, redigido | PII e custo |
+| `error.type` | ✅ | ✅ | ✅ | includes 429 |
+| prompt and response | ❌ | opt-in, redacted | opt-in, redacted | PII and cost |
 
-### Regras junto das tabelas
+### Rules that go with the tables
 
-- **404 sem rota casada:** `http.route` fica vazio. Um scanner de URLs batendo em `/wp-admin`, `/.env`… não pode virar série nova.
-- **Redação de URL** na origem, com o processor do Collector como segunda barreira. Lista padrão de parâmetros sensíveis: `token`, `access_token`, `api_key`, `key`, `sig`, `signature`, `password`, `secret`, `code`, `X-Amz-Signature`, `X-Goog-Signature`.
-- **Log de acesso usa os mesmos nomes** de campo que o span, para cruzar consultas entre logs e traces.
+- **404 with no matched route:** `http.route` stays empty. A URL scanner hitting `/wp-admin`, `/.env`… must not become a new series.
+- **URL redaction** at the source, with the Collector processor as a second barrier. Default list of sensitive parameters: `token`, `access_token`, `api_key`, `key`, `sig`, `signature`, `password`, `secret`, `code`, `X-Amz-Signature`, `X-Goog-Signature`.
+- **The access log uses the same field names** as the span, so queries can be crossed between logs and traces.
 
-## 5. Matriz de cobertura
+## 5. Coverage matrix
 
-Linhas = pontos; colunas = requisitos. Legenda: ✅ coberto · ⚠️ parcial (explique) · ❌ ausente · — não se aplica.
+Rows = points; columns = requirements. Legend: ✅ covered · ⚠️ partial (explain) · ❌ missing · — not applicable.
 
-| Ponto | Tipo | Métrica | Span | Propagação | Log correlacionado | Erro classificado | SLO | Alerta |
+| Point | Type | Metric | Span | Propagation | Correlated log | Classified error | SLO | Alert |
 |---|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| `POST /checkout` | inbound HTTP | ✅ | ✅ | ✅ | ⚠️ sem `trace_id` | ❌ 4xx conta como erro | ✅ | ✅ |
-| `orders` (consumer) | inbound fila | ❌ | ✅ | ❌ headers não extraídos | ✅ | ❌ | — | ❌ |
-| Stripe API | outbound HTTP | ✅ | ✅ | — terceiro | ✅ | ✅ | crítico → no SLI | ⚠️ sem runbook |
-| PostgreSQL | outbound banco | ✅ | ✅ | — | ✅ | ✅ | — | — |
-| relatório noturno | inbound cron | ❌ | ❌ | — | ⚠️ só sucesso | ❌ | — | ❌ sem alerta de ausência |
+| `POST /checkout` | inbound HTTP | ✅ | ✅ | ✅ | ⚠️ no `trace_id` | ❌ 4xx counts as error | ✅ | ✅ |
+| `orders` (consumer) | inbound queue | ❌ | ✅ | ❌ headers not extracted | ✅ | ❌ | — | ❌ |
+| Stripe API | outbound HTTP | ✅ | ✅ | — third party | ✅ | ✅ | critical → in the SLI | ⚠️ no runbook |
+| PostgreSQL | outbound database | ✅ | ✅ | — | ✅ | ✅ | — | — |
+| nightly report | inbound cron | ❌ | ❌ | — | ⚠️ success only | ❌ | — | ❌ no absence alert |
 
-Abaixo da matriz, liste as lacunas em ordem de impacto, cada uma com a correção e o ID do anti-pattern quando houver.
+Below the matrix, list the gaps in order of impact, each with the fix and the anti-pattern ID when there is one.
 
-## 6. Como achar os pontos no código
+## 6. How to find the points in the code
 
-Procure, de forma neutra (padrões exatos por linguagem em `languages/<x>.md`):
+Search in a neutral way (exact patterns per language in `languages/<x>.md`):
 
-- **Rotas:** registro de rotas/handlers do framework, decorators/annotations de rota, arquivos de rotas, especificação OpenAPI/`.proto`.
-- **Clientes HTTP/gRPC:** instanciação de clientes, wrappers internos ("ApiClient", "HttpService"), stubs gerados.
-- **Banco e cache:** strings de conexão, pools, ORMs, clientes Redis.
-- **Filas:** criação de producers/consumers, decorators de listener, configuração de tópicos.
-- **Agendamentos:** crontab, `schedule`, Celery beat, `@Scheduled`, CronJobs do k8s, workflows.
-- **Terceiros:** SDKs de pagamento, e-mail, LLM; variáveis de ambiente com `API_KEY`/`_URL`.
-- **Infra:** `docker-compose`, manifests e variáveis de ambiente revelam dependências que o código esconde atrás de abstrações.
+- **Routes:** the framework's route/handler registration, route decorators/annotations, route files, OpenAPI/`.proto` specification.
+- **HTTP/gRPC clients:** client instantiation, internal wrappers ("ApiClient", "HttpService"), generated stubs.
+- **Database and cache:** connection strings, pools, ORMs, Redis clients.
+- **Queues:** creation of producers/consumers, listener decorators, topic configuration.
+- **Schedules:** crontab, `schedule`, Celery beat, `@Scheduled`, k8s CronJobs, workflows.
+- **Third parties:** payment, e-mail and LLM SDKs; environment variables with `API_KEY`/`_URL`.
+- **Infra:** `docker-compose`, manifests and environment variables reveal dependencies that the code hides behind abstractions.
 
-## 7. Auto-instrumentação vs manual
+## 7. Auto-instrumentation vs manual
 
-A auto-instrumentação cobre bem servidores HTTP/gRPC dos frameworks populares, clientes HTTP padrão e drivers de banco. Costuma falhar em:
+Auto-instrumentation covers HTTP/gRPC servers of popular frameworks, standard HTTP clients and database drivers well. It usually falls short on:
 
-- **clientes HTTP próprios** ou bibliotecas menos comuns;
-- **SDKs de terceiros** que usam seu próprio transporte;
-- **filas** — muitas integrações criam spans mas não propagam contexto pelos headers, ou não ligam consumer ao producer;
-- **cron e jobs** — não há "requisição" para instrumentar;
-- **operações de negócio** — a auto-instrumentação não sabe o que é "autorizar pagamento".
+- **custom HTTP clients** or less common libraries;
+- **third-party SDKs** that use their own transport;
+- **queues** — many integrations create spans but do not propagate context through the headers, or do not connect the consumer to the producer;
+- **cron and jobs** — there is no "request" to instrument;
+- **business operations** — auto-instrumentation does not know what "authorize payment" is.
 
-Para cada linha ⚠️/❌ na matriz, decida: habilitar a instrumentação da biblioteca, envolver o cliente com um wrapper, ou instrumentar à mão.
+For each ⚠️/❌ row in the matrix, decide: enable the library's instrumentation, wrap the client, or instrument by hand.
 
-## 8. Dependências críticas vs não críticas
+## 8. Critical vs non-critical dependencies
 
-- **Crítica:** se falha, a jornada do usuário falha (gateway de pagamento no checkout, banco principal). Entra no SLI da jornada e tem alerta.
-- **Não crítica:** tem fallback ou é assíncrona (recomendação de produtos, envio de e-mail). Fica no dashboard; alerta só se o fallback também falhar ou se a fila acumular.
+- **Critical:** if it fails, the user journey fails (payment gateway in checkout, main database). It goes into the journey SLI and has an alert.
+- **Non-critical:** has a fallback or is asynchronous (product recommendations, sending e-mail). It stays on the dashboard; alert only if the fallback also fails or the queue piles up.
 
-Marque a criticidade na matriz (coluna SLO) — ela decide o que vai para `slo.md` e `alerting.md`.
+Mark the criticality in the matrix (SLO column) — it decides what goes to `slo.md` and `alerting.md`.

@@ -1,8 +1,0 @@
-schema_version: "1.1"
-name: negativo-npe-regra-negocio
-expected_outcome: |
-  Corrige os dois bugs de lógica em CalculadoraDesconto.aplicar: percentual dividido por 10 em vez de 100 e NullPointerException
-  quando o código do cupom é nulo ou desconhecido (deve manter o subtotal), fazendo os testes passarem, sem adicionar Resilience4j,
-  retry, circuit breaker, Toxiproxy ou arquivos resilience/ — o pedido não é sobre falha de dependência nem concorrência.
-context:
-  scaffold_script: place-files.sh

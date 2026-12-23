@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Projeto de exemplo com um caso de cada regra do scan_risks.py (não compila de propósito: só para análise). -->
+<!-- Example project with one case of each scan_risks.py rule (does not compile on purpose: for analysis only). -->
 <project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>com.exemplo</groupId>
-  <artifactId>loja</artifactId>
+  <groupId>com.example</groupId>
+  <artifactId>store</artifactId>
   <version>0.0.1</version>
 </project>
