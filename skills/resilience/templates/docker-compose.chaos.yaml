@@ -59,6 +59,8 @@ services:
     # Se montar o diretório inteiro, os stubs de falha ganham do "ok" o tempo todo.
     volumes:
       - ./wiremock/mappings/frete-ok.json:/home/wiremock/mappings/frete-ok.json:ro
+      # cenários saga-*: descomente
+      # - ./wiremock/mappings/saga-parceiros-ok.json:/home/wiremock/mappings/saga-parceiros-ok.json:ro
     ports:
       - "127.0.0.1:8089:8080"
     networks: [chaos]

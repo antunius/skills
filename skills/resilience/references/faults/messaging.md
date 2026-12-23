@@ -145,6 +145,10 @@ faults:
 
 **Como verificar:** invariante de efeito único após o kill; tempo sem consumo ≤ meta; nenhuma mensagem perdida (`select count(*) from processed_messages` = total publicado).
 
+## Listener com várias chamadas remotas
+
+Inbox não basta quando o efeito está em outro serviço: com rollback a reentrega repete as chamadas; sem rollback a mensagem conta como processada e o fluxo fica pela metade. O listener deve só gravar inbox + saga e terminar. Ver `consistency.md` "Falha no meio de um fluxo entre serviços".
+
 ## Resumo
 
 | Falha | Injetor | Padrão | Erro comum |

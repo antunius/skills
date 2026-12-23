@@ -1,6 +1,6 @@
 ---
 name: resilience
-description: Injeta falhas de verdade em serviços Java/Spring (Toxiproxy, WireMock, Chaos Monkey for Spring Boot, Docker, Testcontainers) e corrige com o padrão de microserviço certo — timeout, retry com backoff, circuit breaker, bulkhead, fallback, idempotency key, idempotent consumer/inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — provando com experimento antes/depois e checando invariantes de negócio. Use sempre que o usuário perguntar "e se essa API/banco/Kafka/Redis cair ou ficar lento?", falar em resiliência, chaos engineering, gameday, injeção de falha, tolerância a falhas, cascata, timeout, retry, circuit breaker, Resilience4j, Spring Retry, Hystrix, bulkhead, rate limit, fallback, idempotência, requisição duplicada, duplo clique, cobrança duplicada, mensagem duplicada ou fora de ordem, DLQ/DLT, consumer lag, dual write, outbox, saga, race condition, oversell, lost update, graceful shutdown, liveness/readiness, ou pedir para reproduzir um incidente, mesmo sem dizer "resiliência". Não use para bug de lógica sem relação com falha/concorrência, para instrumentar telemetria (use observability) nem para teste de carga puro de capacidade.
+description: Injeta falhas de verdade em serviços Java/Spring (Toxiproxy, WireMock, Chaos Monkey for Spring Boot, Docker, Testcontainers) e corrige com o padrão de microserviço certo — timeout, retry com backoff, circuit breaker, bulkhead, fallback, idempotency key, idempotent consumer/inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — provando com experimento antes/depois. Use sempre que o usuário perguntar "e se essa API/banco/Kafka/Redis cair ou ficar lento?", "e se um dos passos do endpoint/consumer falhar no meio?", falar em resiliência, chaos engineering, gameday, cascata, timeout, retry, circuit breaker, Resilience4j, Hystrix, bulkhead, rate limit, idempotência, duplo clique, cobrança ou mensagem duplicada, fora de ordem, DLQ/DLT, consumer lag, dual write, outbox, saga, fluxo parcial, compensação, race condition, oversell, graceful shutdown, liveness/readiness, ou reproduzir um incidente. Não use para bug de lógica sem falha/concorrência, telemetria (use observability) nem teste de carga puro.
 ---
 
 # Resilience
@@ -19,7 +19,7 @@ Cada regra tem um motivo; entenda o motivo para aplicar bem nos casos que a regr
 2. **Retry só quando repetir é seguro**: operação idempotente ou protegida por idempotency key; backoff exponencial com jitter; limite de tentativas; **uma camada só** (cliente, gateway e serviço tentando 3× cada viram 27 chamadas). Nunca retry em 4xx, exceto 408/429 respeitando `Retry-After`.
 3. **Orçamento de tempo coerente**: `timeout × tentativas + backoff` cabe no timeout de quem chama. Senão o retry trabalha para uma requisição que já foi abandonada.
 4. **At-least-once é a regra**: todo consumer e todo endpoint de efeito precisa ser idempotente. Mensagem duplicada e request duplicado não são exceção — são terça-feira.
-5. **Nada de dual write**: gravar no banco e publicar evento em passos separados perde ou inventa eventos; use outbox.
+5. **Nada de dual write**: gravar no banco e publicar evento em passos separados perde ou inventa eventos; use outbox. Dois ou mais efeitos em outros serviços num mesmo fluxo pedem saga com estado persistido: rollback e inbox não desfazem chamada remota, e timeout significa "não sei", não "não aconteceu".
 6. **Concorrência é falha também**: read-modify-write sem `@Version` ou update condicional perde atualização; check-then-act sem unique constraint duplica.
 7. **Fallback precisa ser aceitável para o negócio.** Nunca fingir sucesso em pagamento, estoque ou saldo; degrade de forma explícita (pendente, indisponível, valor em cache marcado como tal).
 8. **Liveness não depende de dependência externa.** Banco fora deve tirar o pod do balanceador (readiness), não reiniciá-lo em loop (liveness).
@@ -66,7 +66,8 @@ Se não for possível subir o ambiente (sem Docker, sem acesso), entregue o expe
 - **Passos:** `python scripts/scan_risks.py <repo> --format markdown` → ler cada achado no código (heurística erra) → matriz ponto de falha × proteção (`templates/audit-report.md`) cobrindo HTTP, banco, mensageria, consistência, regras de negócio, cache, ciclo de vida, sobrecarga, rede/config → priorizar por impacto no negócio × probabilidade.
 - **Leia:** `references/patterns.md`, `references/faults/*.md` dos domínios presentes.
 - **Entrega:** `resilience/audit.md`.
-- **Checklist:** [ ] todo ponto de saída inventariado · [ ] cada achado confirmado no código · [ ] invariantes de negócio listadas · [ ] top 3 com cenário de experimento proposto.
+- **Fluxos de vários passos** ("e se o passo 7 de 10 falhar?"): para cada endpoint, listener ou job com dois ou mais efeitos externos, preencha o quadro por passo do template e percorra "Outros cenários de fluxo longo" em `references/faults/consistency.md`. O scanner não segue `@Async`, eventos do Spring nem chamadas por reflexão: leia o código.
+- **Checklist:** [ ] todo ponto de saída inventariado · [ ] todo fluxo de vários passos com dono para cada falha · [ ] cada achado confirmado no código · [ ] invariantes de negócio listadas · [ ] top 3 com cenário de experimento proposto.
 
 ### `inject`
 - **Pedidos típicos:** "simula o banco caindo", "quero ver o que acontece com o frete lento", "testa mensagem duplicada".
@@ -100,7 +101,7 @@ Se não for possível subir o ambiente (sem Docker, sem acesso), entregue o expe
 | API/HTTP externa lenta, fora, 5xx, 429, contrato | `references/faults/http-dependency.md` |
 | Banco lento, pool esgotado, deadlock, failover | `references/faults/database.md` |
 | Kafka/fila: duplicata, ordem, poison, lag, broker fora | `references/faults/messaging.md` |
-| Dual write, saga, fluxo parcial entre serviços | `references/faults/consistency.md` |
+| Dual write, saga, endpoint/listener com vários passos, lote parcial, chamada remota em transação | `references/faults/consistency.md` |
 | Idempotência de API, request duplicado, concorrência, invariantes | `references/faults/business-rules.md` |
 | Redis/cache fora, stampede, stale | `references/faults/cache.md` |
 | Pod morto, deploy, OOM, shutdown, probes | `references/faults/instance-lifecycle.md` |
@@ -134,15 +135,15 @@ Templates em `templates/` são modelos: copie para o projeto e preencha, nunca e
 | `scenarios/*.yaml` | `resilience/scenarios/` | `inject`, `verify`, `postmortem` |
 | `experiment-report.md` | `resilience/experiments/AAAA-MM-DD-<alvo>.md` | todo experimento |
 | `resilience4j.application.yaml` | mesclar no `application.yaml` | `fix` com Resilience4j |
-| `patterns/*` (idempotency, inbox, outbox) | `src/main/...` + migração SQL | `fix` de regras de negócio/consistência |
+| `patterns/*` (idempotency, inbox, outbox, saga) | `src/main/...` + migração SQL | `fix` de regras de negócio/consistência |
 | `FaultInjectionIT.java` | `src/test/java/...` | todo `fix` |
 | `gameday.md`, `maturity.md` | `resilience/gamedays/` | `gameday` |
 
 Scripts (só biblioteca padrão do Python 3.9+; usam PyYAML se instalado). Contrato comum: `--format text|json|markdown`, `--output ARQ`, exit **0** ok, **1** achados/hipótese refutada, **2** entrada inválida ou no-go.
 
-- `python scripts/scan_risks.py <repo>` — varredura heurística de Java/Kotlin e `application*.{yml,yaml,properties}`: clientes sem timeout, retry sem idempotência, dual write, listener sem dedupe/DLT, commit antes do efeito, check-then-act, read-modify-write sem `@Version`, POST sem idempotency key, liveness com dependência, falta de graceful shutdown, Redis/Hikari sem timeout. `--fail-on high|medium|low`. Todo achado é hipótese: confirme no código.
+- `python scripts/scan_risks.py <repo>` — varredura heurística de Java/Kotlin e `application*.{yml,yaml,properties}`: clientes sem timeout, retry sem idempotência, dual write, vários efeitos remotos sem saga, escrita remota em transação ou em laço, erro engolido, listener sem dedupe/DLT, commit antes do efeito, check-then-act, read-modify-write sem `@Version`, POST sem idempotency key, liveness com dependência, falta de graceful shutdown, Redis/Hikari sem timeout. `--fail-on high|medium|low`. Todo achado é hipótese: confirme no código.
 - `python scripts/chaos.py scenario validate <cenario.yaml>` — confere hipótese, aborto, invariantes e maturidade sem tocar em nada.
-- `python scripts/chaos.py scenario run <cenario.yaml>` — baseline (steady state) → go/no-go → injeta (Toxiproxy, WireMock, Docker, Chaos Monkey, Kafka via kcat/docker, comando) → carga concorrente com aborto automático → **desfaz tudo** (`finally`) → checa asserções e invariantes. `--dry-run` mostra o plano. Alvo fora de localhost exige `maturity: L3+` e `--allow-remote` — **só passe essa flag com confirmação explícita do usuário**.
+- `python scripts/chaos.py scenario run <cenario.yaml>` — baseline (steady state) → go/no-go → injeta (Toxiproxy, WireMock, Docker, Chaos Monkey, Kafka via kcat/docker, comando) → carga concorrente com aborto automático → **desfaz tudo** (`finally`) → checa asserções e invariantes. `--dry-run` mostra o plano. Fluxo assíncrono (202 + worker): `hold_after_load_s` mantém a falha depois da carga, e `timeout_s` numa invariante `command` permite esperar mais de 60 s. Alvo fora de localhost exige `maturity: L3+` e `--allow-remote` — **só passe essa flag com confirmação explícita do usuário**.
 - `python scripts/chaos.py toxic list|add|remove|reset` — controle manual do Toxiproxy.
 - Testes: `python3 -m unittest discover -s scripts/tests`.
 

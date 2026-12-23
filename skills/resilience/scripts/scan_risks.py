@@ -61,6 +61,14 @@ FIX = {
     "statement": "statement_timeout na URL, query timeout ou spring.transaction.default-timeout — "
                  "references/java-spring.md §2",
     "redis": "spring.data.redis.timeout (e connect-timeout) — references/java-spring.md §2",
+    "saga": "Saga: estado persistido por passo, compensação idempotente e retomada — templates/patterns/saga/; "
+            "references/faults/consistency.md (Falha no meio de um fluxo; decisão por passo); "
+            "references/java-spring.md §5.1",
+    "remote-tx": "Tirar a chamada remota da transação (outbox ou passo de saga) — references/faults/consistency.md "
+                 "(Chamada remota dentro da transação); references/java-spring.md §5.1",
+    "batch": "Progresso por item + chave idempotente por item — references/faults/consistency.md (Lote parcial)",
+    "swallow": "Propagar o erro ou gravar estado pendente/falho — references/faults/consistency.md "
+               "(Erro engolido no meio do fluxo)",
     "acks": "acks=all + enable.idempotence=true no producer — references/java-spring.md §4",
 }
 
@@ -94,6 +102,29 @@ RMW_JAVA = re.compile(r"\b(\w+)\s*\.\s*set(\w+)\s*\(\s*\1\s*\.\s*get\2\s*\(\s*\)
 RMW_KT = re.compile(r"\b(\w+)\s*\.\s*(\w+)\s*(?:[-+]=|=\s*\1\s*\.\s*\2\s*[-+])")
 REDIS_CODE = re.compile(r"\b(?:RedisTemplate|StringRedisTemplate|ReactiveRedisTemplate|LettuceConnectionFactory|"
                         r"RedisCacheManager|RedisConnectionFactory)\b")
+# Escritas remotas que REMOTE_WRITE não cobre porque só importam para fluxo parcial (PUT/DELETE).
+REMOTE_WRITE_ANY = re.compile(
+    REMOTE_WRITE.pattern + r"|\.\s*(?:put|delete)\s*\(\s*\)|\b(?:rest\w*|http\w*)\s*\.\s*(?:put|delete)\s*\(|"
+    r"HttpMethod\s*\.\s*(?:PUT|DELETE)")
+CLIENT_INTERFACE = re.compile(r"@(?:FeignClient|HttpExchange|RegisterRestClient)\b")
+WRITE_MAPPING = re.compile(
+    r"@(?:Post|Put|Patch|Delete)(?:Mapping|Exchange)\b|RequestMethod\s*\.\s*(?:POST|PUT|PATCH|DELETE)|"
+    r"@(?:POST|PUT|PATCH|DELETE)\b")
+REMOTE_NAME = re.compile(r"(?:Client|Gateway)$")
+HTTP_LIB_TYPE = re.compile(r"^(?:Rest|Web|Http|OkHttp|CloseableHttp)\w*Client$")
+READ_VERB = re.compile(
+    r"^(?:get|find|list|search|fetch|read|load|query|check|is|has|exists|count|consult|busc|obt|obter|cota|"
+    r"calcul|verific|valid|lista|pesquis|simul)", re.I)
+# Fluxo com estado durável: saga persistida ou motor de workflow. "compensar()" sozinho não basta (some no crash).
+DURABLE_FLOW = re.compile(
+    r"\bsaga\w*(?:Repository|Repo|Store|Orchestrator|Manager|Definition)\b|\bio\.temporal\b|\bcamunda\b|"
+    r"\borg\.axonframework\b|\bSagaLifecycle\b", re.I)
+COMPENSATION = re.compile(r"\bcompensa\w*\s*\(|\bcompensate\w*\s*\(|\bestorn\w*\s*\(|\brefund\w*\s*\(", re.I)
+LOOP = re.compile(r"\bfor\s*\(|\.\s*forEach\s*(?:\(|\{)")
+# O catch faz algo além de logar: relança, sai, compensa ou registra o estado.
+HANDLED_CATCH = re.compile(
+    r"\bthrow\b|\breturn\b|\bcontinue\b|\.\s*save\w*\s*\(|\bset\w*(?:Status|Estado)\w*\s*\(|"
+    r"pendent|pending|falh\w*\s*\(|fail\w*\s*\(|compensa|estorn|refund|outbox|reagend|retry", re.I)
 KEYWORDS = {"if", "for", "while", "switch", "catch", "synchronized", "return", "new", "else", "try", "do",
             "throw", "super", "this", "when", "assert"}
 BAD_LIVENESS = {"db", "redis", "kafka", "rabbit", "mongo", "diskspace"}
@@ -480,7 +511,7 @@ class Scanner:
                 self.entities[e.name] = e
             self.repos.update(find_repositories(src))
             self.locked.update(locked_finders(src))
-        for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_listeners,
+        for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_listeners,
                      self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_cache,
                      self.r_kafka_acks):
             rule()
@@ -602,6 +633,204 @@ class Scanner:
                     self.add("RES-CONS-01", HIGH, src.rel, meth.line_of(send.start()),
                              f"{meth.name}(): dual write — grava no banco e publica mensagem no mesmo método; uma "
                              "falha entre os dois deixa banco e eventos divergentes", "outbox", HIGH)
+
+    # ---- fluxo parcial (várias escritas remotas, sem saga)
+    def _index_types(self) -> None:
+        """Índices para resolver `campo.metodo()`: tipo → fontes, interface → implementações, cliente → escritas."""
+        self.types: Dict[str, List[SourceFile]] = {}
+        self.impls: Dict[str, List[SourceFile]] = {}
+        self.client_ops: Dict[str, Dict[str, bool]] = {}      # cliente declarativo → {método: é escrita?}
+        for src in self.sources:
+            for m in re.finditer(r"\b(class|interface|object)\s+(\w+)([^{;]*)\{", src.masked):
+                name, tail = m.group(2), m.group(3)
+                self.types.setdefault(name, []).append(src)
+                parents = re.search(r"\b(?:implements|extends)\b(.*)|\)\s*:(.*)|^\s*:(.*)", tail, re.S)
+                for parent in re.findall(r"\b[A-Z]\w*", parents.group(0) if parents else ""):
+                    self.impls.setdefault(parent, []).append(src)
+                head = src.masked[header_start(src.masked, m.start(), 0):m.start()]
+                if m.group(1) != "interface":
+                    continue
+                body = src.masked[m.end():match_brace(src.masked, m.end() - 1)]
+                if not (CLIENT_INTERFACE.search(head) or re.search(r"@(?:Post|Put|Patch|Delete|Get)Exchange\b", body)):
+                    continue
+                ops = self.client_ops.setdefault(name, {})
+                for decl in (body.split(";") if not src.kotlin else re.split(r"(?=\n\s*@\w+(?:Mapping|Exchange))", body)):
+                    sig = re.search(r"\bfun\s+(\w+)\s*\(", decl) if src.kotlin else \
+                        re.search(r"[\w>\]]\s+(\w+)\s*\((?![^@]*@\w+Mapping)", decl)
+                    if sig:
+                        ops[sig.group(1)] = bool(WRITE_MAPPING.search(decl))
+
+    @staticmethod
+    def _var_type(src: SourceFile, var: str) -> Optional[str]:
+        m = re.search(r"\b([A-Z]\w*)(?:\s*<[^;=(){}]*>)?\s+" + re.escape(var) + r"\s*[;=,)]", src.masked) or \
+            re.search(r"\b" + re.escape(var) + r"\s*:\s*([A-Z]\w*)", src.masked)
+        return m.group(1) if m else None
+
+    def _callees(self, src: SourceFile, meth: Method) -> List[Tuple[int, Optional[str], str, List[Tuple[SourceFile, Method]]]]:
+        """Chamadas do corpo: (posição, tipo do alvo, nome, métodos do repositório que podem atender)."""
+        out = []
+        for m in re.finditer(r"(?:\b(\w+)\s*\.\s*)?\b([A-Za-z_]\w*)\s*\(", meth.masked_body):
+            var, name = m.group(1), m.group(2)
+            before = meth.masked_body[:m.start()].rstrip()
+            if not var or var == "this":
+                if name in KEYWORDS or before.endswith((".", "new")):
+                    continue
+                targets = [(src, x) for x in src.methods if x.name == name and x is not meth]
+                if targets:
+                    out.append((m.start(), None, name, targets))
+                continue
+            if before.endswith(".") and not before.endswith("this."):
+                continue
+            typ = self._var_type(src, var)
+            if not typ:
+                continue
+            targets = [(s, x) for s in self.types.get(typ, []) + self.impls.get(typ, [])
+                       for x in s.methods if x.name == name and x is not meth]
+            out.append((m.start(), typ, name, targets))
+        return out
+
+    def _remote_sites(self, src: SourceFile, meth: Method, depth: int = 3,
+                      seen: Tuple[int, ...] = ()) -> Dict[int, Tuple[str, bool]]:
+        """Escritas remotas do método: posição da chamada → (rótulo, resolvida no código?). Segue até 3 níveis.
+
+        Uma chamada delegada conta como um ponto só, por isso quem chama um fluxo já apontado não repete o achado.
+        """
+        if id(meth) in self._sites:
+            return self._sites[id(meth)]
+        sites: Dict[int, Tuple[str, bool]] = {
+            m.start(): (re.sub(r"\s+", "", m.group(0)).strip(".(") or "http", True)
+            for m in REMOTE_WRITE_ANY.finditer(meth.masked_body)}
+        for pos, typ, name, targets in self._callees(src, meth):
+            label = f"{typ}.{name}" if typ else name
+            if typ in self.client_ops:
+                if self.client_ops[typ].get(name):
+                    sites[pos] = (label, True)
+                continue
+            if targets:
+                if depth > 0 and any(self._remote_sites(s, t, depth - 1, seen + (id(meth),))
+                                     for s, t in targets if id(t) not in seen):
+                    sites[pos] = (label, True)
+                continue
+            if typ and REMOTE_NAME.search(typ) and not HTTP_LIB_TYPE.match(typ) and not READ_VERB.match(name):
+                sites[pos] = (label, False)
+        if not seen:
+            self._sites[id(meth)] = sites
+        return sites
+
+    @staticmethod
+    def _drop_exclusive(body: str, sites: Dict[int, Tuple[str, bool]]) -> List[int]:
+        """Posições em ordem, contando só o maior ramo de cada if/else (os dois nunca rodam juntos)."""
+        kept = set(sites)
+        for m in re.finditer(r"\}\s*else\b[^{;]*\{", body):
+            depth, i = 0, m.start()
+            while i >= 0:                                   # volta ao '{' que abre o ramo anterior
+                depth += {"}": 1, "{": -1}.get(body[i], 0)
+                if depth == 0:
+                    break
+                i -= 1
+            a = {p for p in kept if i < p < m.start()}
+            b = {p for p in kept if m.end() <= p < match_brace(body, m.end() - 1)}
+            if a and b:
+                kept -= a if len(a) < len(b) else b
+        return sorted(kept)
+
+    def _listener_reach(self) -> set:
+        """ids dos métodos executados a partir de um listener (até 3 níveis)."""
+        reach: set = set()
+        frontier = [(s, m) for s in self.sources for m in s.methods if LISTENER.search(m.header)]
+        for _ in range(4):
+            nxt = []
+            for s, m in frontier:
+                if id(m) not in reach:
+                    reach.add(id(m))
+                    nxt += [t for _, _, _, ts in self._callees(s, m) for t in ts]
+            frontier = nxt
+        return reach
+
+    @staticmethod
+    def _transactional(src: SourceFile, meth: Method) -> bool:
+        ann = meth.annotation("Transactional")
+        if ann is None:
+            cls = re.search(r"@Transactional\b(\s*\([^)]*\))?(?=[^;{}]*\bclass\b)", src.masked)
+            ann = cls.group(0) if cls else None
+        return bool(ann) and not re.search(r"readOnly\s*=\s*true|NOT_SUPPORTED|NEVER", ann)
+
+    def r_partial_flow(self) -> None:
+        self._index_types()
+        self._sites: Dict[int, Dict[int, Tuple[str, bool]]] = {}
+        from_listener = self._listener_reach()
+        for src in self.sources:
+            if DURABLE_FLOW.search(src.masked) or DURABLE_FLOW.search(src.text[:src.text.find("{")]):
+                continue
+            for meth in src.methods:
+                sites = self._remote_sites(src, meth)
+                if not sites:
+                    continue
+                order = self._drop_exclusive(meth.masked_body, sites)
+                conf = HIGH if all(sites[p][1] for p in order) else MEDIUM
+                in_tx = self._transactional(src, meth)
+                listener = id(meth) in from_listener
+                sends = [m.start() for m in MSG_SEND.finditer(meth.masked_body)]
+                steps = len(order) + len(sends)
+                if steps >= 2:
+                    names = ", ".join(sites[p][0] for p in order[:4]) + (", …" if len(order) > 4 else "") + \
+                        (" + publicação de mensagem" if sends else "")
+                    extra = ""
+                    if listener:
+                        extra += "; na reentrega os passos já aplicados rodam de novo, e a inbox sozinha não evita " \
+                                 "(rollback apaga o registro; fora da transação, a mensagem é dada como processada)"
+                    if in_tx:
+                        extra += "; o rollback do @Transactional não desfaz as chamadas remotas"
+                    if COMPENSATION.search(meth.masked_body):
+                        extra += "; há compensação no código, mas sem estado persistido ela se perde num crash"
+                    self.add("RES-CONS-02", HIGH if listener or in_tx or steps >= 3 else MEDIUM, src.rel,
+                             meth.line_of(order[1] if len(order) > 1 else order[0]),
+                             f"{meth.name}(): {steps} efeitos externos em sequência ({names}) sem saga — falha ou "
+                             f"crash no meio deixa os anteriores aplicados{extra}", "saga", conf)
+                elif in_tx:
+                    self.add("RES-CONS-03", MEDIUM, src.rel, meth.line_of(order[0]),
+                             f"{meth.name}(): escrita remota ({sites[order[0]][0]}) dentro de @Transactional — o "
+                             "rollback não a desfaz, e a conexão do pool fica presa enquanto a dependência responde",
+                             "remote-tx", conf)
+                self._loop_and_swallow(src, meth, sites, conf)
+
+    def _loop_and_swallow(self, src: SourceFile, meth: Method, sites: Dict[int, Tuple[str, bool]], conf: str) -> None:
+        body = meth.masked_body
+        if not IDEMPOTENCY.search(meth.body):
+            for m in LOOP.finditer(body):
+                if body[m.end() - 1] == "{":
+                    start, end = m.end() - 1, match_brace(body, m.end() - 1)
+                else:
+                    start, end = m.end(), match_brace(body, m.end() - 1, "(", ")")
+                    if not m.group(0).lstrip().startswith("."):              # for (...) { ... } ou for (...) stmt;
+                        start = end + 1
+                        block = re.match(r"\s*\{", body[start:])
+                        semi = body.find(";", start)
+                        end = match_brace(body, start + block.end() - 1) if block else (semi if semi >= 0 else len(body))
+                hit = next((p for p in sorted(sites) if start <= p <= end), None)
+                if hit is not None:
+                    self.add("RES-CONS-04", MEDIUM, src.rel, meth.line_of(hit),
+                             f"{meth.name}(): escrita remota ({sites[hit][0]}) dentro de laço — se o item N falhar, os "
+                             "anteriores já foram aplicados e refazer o lote os repete", "batch", conf)
+                    break
+        for m in re.finditer(r"\btry\b[^{]*\{", body):
+            end = match_brace(body, m.end() - 1)
+            hit = next((p for p in sorted(sites) if m.end() <= p <= end), None)
+            if hit is None:
+                continue
+            pos = end + 1
+            while True:
+                c = re.match(r"\s*catch\s*\([^)]*\)\s*\{", body[pos:])
+                if not c:
+                    break
+                cend = match_brace(body, pos + c.end() - 1)
+                if not HANDLED_CATCH.search(meth.body[pos + c.end():cend]):
+                    self.add("RES-CONS-05", MEDIUM, src.rel, meth.line_of(pos + c.start() + len(c.group(0)) - len(c.group(0).lstrip())),
+                             f"{meth.name}(): erro de {sites[hit][0]} engolido no catch — o fluxo segue como se o passo "
+                             "tivesse dado certo; aceitável só para passo acessório, nunca para pagamento ou estoque",
+                             "swallow", MEDIUM)
+                    break
+                pos = cend + 1
 
     def _method_named(self, name: str, exclude: "Method") -> Optional["Method"]:
         """Primeiro método do repositório com esse nome (aproximação de resolução de chamada)."""

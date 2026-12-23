@@ -1,0 +1,50 @@
+# A própria app morre (SIGKILL) com pedidos no meio do fluxo: uns já reservaram, outros já cobraram.
+# Domínio: references/faults/consistency.md ("Falha no meio de um fluxo entre serviços")
+# Sem proteção: não há registro de onde cada pedido parou; ou, num consumer, a reentrega cobra de novo.
+# Com proteção: saga com estado no banco; ao voltar, a lease vence e cada passo é repetido com a MESMA chave.
+# Pré-requisito: app em contêiner (chaos-app, ver serviço "app" comentado no compose) e
+# wiremock/mappings/saga-parceiros-ok.json carregado antes.
+name: saga-crash-entre-passos
+description: "App recebe SIGKILL 1 s após o início da carga e volta; todo pedido aceito chega a um estado final"
+maturity: L2
+target: http://localhost:8080                      # AJUSTE
+hypothesis: "Com a app morta (KILL) no meio de 300 pedidos, em até 120 s depois de voltar 0 pedidos aceitos estão em estado intermediário e 0 têm mais de uma chave de cobrança"
+steady_state:
+  max_error_rate: 0.01
+  max_p99_ms: 800                                  # AJUSTE
+abort:
+  max_error_rate: 1.0                              # a app cai por desenho: o cliente vê conexão recusada
+  max_p99_ms: 30000
+  min_requests: 20
+faults:
+  - type: docker
+    action: kill
+    container: chaos-app                           # AJUSTE
+    signal: KILL
+    when: during
+    delay_s: 1                                     # AJUSTE: precisa cair com a carga ainda rodando
+    undo: true                                     # docker start no final
+load:
+  method: POST
+  path: /pedidos                                   # AJUSTE
+  headers: {Content-Type: application/json}
+  body: {clienteId: c-saga-2, sku: SKU-1, quantidade: 1, valor: 100}   # AJUSTE
+  requests: 300
+  concurrency: 5
+  client_timeout_s: 5
+  retries: 0
+  idempotency_key: unique
+invariants:
+  # 120 s = subida da app + lease (60 s) + fila. Sem espera o teste reprova uma saga que só não terminou ainda.
+  - name: nenhum pedido aceito em estado intermediário (negócio)
+    command: "sleep 120; psql postgresql://app:app@localhost:5432/app -tAc \"select count(*) from pedido where status not in ('CONFIRMADO', 'CANCELADO') and criado_em > now() - interval '10 minutes'\""   # AJUSTE
+    timeout_s: 180
+    expect: 0
+  - name: nenhum pedido sem saga (os dois nascem na mesma transação)
+    sql: "select count(*) from pedido p where p.criado_em > now() - interval '10 minutes' and not exists (select 1 from saga s where s.tipo = 'pedido' and s.chave_negocio = cast(p.id as varchar))"   # AJUSTE
+    dsn: postgresql://app:app@localhost:5432/app
+    expect: 0
+  - name: no máximo 1 cobrança por pedido (consulte o banco do serviço de pagamento)
+    sql: "select coalesce(max(c), 0) from (select count(*) c from cobranca group by pedido_id) t"   # AJUSTE: dsn do pagamento
+    dsn: postgresql://app:app@localhost:5432/app
+    expect_max: 1

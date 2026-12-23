@@ -139,6 +139,29 @@ public Pedido criar(NovoPedido cmd) {
 ```
 Relay: `@Scheduled` lendo `select … from outbox where published_at is null order by id limit 100 for update skip locked`, publica com a chave do agregado, marca `published_at`. Com várias instâncias, `skip locked` evita publicar em dobro (o consumidor continua precisando ser idempotente). Alternativas: Debezium (CDC) com o outbox event router; Spring Modulith (`spring-modulith-events-*`) que persiste o registro de publicação.
 
+### 5.1 Saga (vários efeitos remotos)
+
+Modelo em `templates/patterns/saga/` (DDL, `SagaDefinition`, `SagaOrchestrator`, `PedidoSagaExemplo`). Requer Postgres, `@EnableScheduling`, Java 17+. Antes de usar, faça a decisão por passo de `faults/consistency.md`: muitos fluxos não precisam de saga.
+```java
+@Transactional                                          // endpoint (responde 202) ou listener
+public void receber(PedidoRecebido e) {
+    if (inbox.registrar(..., e.eventId(), ...) == 0) return;   // só no listener
+    pedidos.inserir(e.pedidoId(), "PROCESSANDO");
+    sagas.iniciar("pedido", e.pedidoId(), json(e));     // mesmo commit; nenhuma chamada remota aqui
+}
+
+new SagaDefinition("pedido", Duration.ofMinutes(10), List.of(
+    passo("estoque",   COMPENSAVEL,     ctx -> reservar(ctx.chave()), ctx -> cancelarReserva(ctx.chave())),
+    passo("pagamento", PONTO_SEM_VOLTA, ctx -> cobrar(ctx.chave()),   ctx -> estornar(ctx.chave())),
+    passo("entrega",   REPETIVEL,       ctx -> agendar(ctx.chave()),  ctx -> { })));
+```
+- `ctx.chave()` = `sagaId:passo`, estável entre tentativas. O destino precisa honrá-la; se não aceita Idempotency-Key, consulte pelo id de negócio antes de repetir.
+- `RecusaDefinitiva` (4xx de negócio) compensa; qualquer outra exceção repete com backoff.
+- Timeout HTTP de um passo < `LEASE`. Desligue o `@Retry` do cliente usado pela saga: quem repete é ela (uma camada só).
+- O contrato do endpoint muda de 201 síncrono para 202 + consulta de status: **combine com quem consome a API antes**.
+- Alerta em `INTERVENCAO` > 0 e em saga além do prazo; `retomar(id)` depois de resolver a causa.
+- Teste cada passo falhando, a resposta perdida, o crash antes de gravar `CONCLUIDO`, a compensação falhando e dois workers ao mesmo tempo. Asserte o número de efeitos por chave no destino, não só o status da saga.
+
 ## 6. Idempotency key (API)
 
 Modelo em `templates/patterns/idempotency/`. Fluxo:

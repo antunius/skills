@@ -15,6 +15,8 @@ Escolha o padrão pelo **sintoma observado no experimento**, não pela lista. Pa
 | Mensagem processada duas vezes | Idempotent consumer (inbox) | Upsert, versão do agregado |
 | Banco e evento divergem | Transactional outbox | Idempotent consumer do lado de lá |
 | Fluxo entre serviços para no meio | Saga com compensação | Estados explícitos, timeout de saga |
+| Reentrega repete chamadas remotas apesar da inbox | Saga iniciada na transação da inbox | Idempotency key por passo |
+| Lote refeito repete os primeiros itens | Progresso + chave por item | DLT por item |
 | Atualização concorrente perdida / oversell | Optimistic lock / update condicional | Retry do conflito |
 | Requisição perdida em deploy | Graceful shutdown + readiness | Idempotência para o retry do cliente |
 | Poison message trava a partição | DLT + retry topic | Alerta de DLT não vazia |
@@ -68,8 +70,9 @@ Escolha o padrão pelo **sintoma observado no experimento**, não pela lista. Pa
 
 ### Saga
 - **Use:** fluxo de negócio que atravessa serviços sem transação distribuída. Orquestrada (um coordenador com estado) quando o fluxo é complexo; coreografada (eventos) quando é curto.
-- **Não use:** quando dá para manter o fluxo num serviço/transação só.
-- **Anti-padrão:** compensação não idempotente; sem timeout (saga parada para sempre em `AGUARDANDO_PAGAMENTO`); estados implícitos (booleans espalhados).
+- **Não use:** quando dá para manter o fluxo num serviço/transação só; para um único efeito remoto (outbox ou `PENDENTE` + chave basta); para passo acessório como e-mail (outbox). Dezenas de passos, espera humana ou de dias: motor de workflow (Temporal, Camunda).
+- **Como:** compensáveis → ponto sem volta → repetíveis. Decisão por passo em `faults/consistency.md`; código em `templates/patterns/saga/`.
+- **Anti-padrão:** `try/catch` com `compensar()` em memória; tratar timeout como "não aconteceu"; compensação não idempotente; sem timeout (saga parada para sempre em `AGUARDANDO_PAGAMENTO`); estados implícitos (booleans espalhados).
 
 ### Optimistic lock / update condicional
 - **Use:** read-modify-write concorrente: `@Version` na entidade + retry do `OptimisticLockingFailureException`, ou update condicional atômico (`update estoque set qtd = qtd - :n where id = :id and qtd >= :n`, checando linhas afetadas).
