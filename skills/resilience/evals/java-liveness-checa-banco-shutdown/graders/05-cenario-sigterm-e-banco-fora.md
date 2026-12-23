@@ -1,6 +1,6 @@
 ---
 type: llm
-focus: instance-lifecycle
+focus: trace
 weight: 1
 ---
 

@@ -44,6 +44,14 @@ Pedido genérico ("e se X falhar?") segue o ciclo completo:
 
 Se não for possível subir o ambiente (sem Docker, sem acesso), entregue o experimento e o teste de integração prontos para rodar e **diga explicitamente o que não foi executado**.
 
+### Fluxo com vários efeitos externos
+
+Vale para endpoint, listener ou job que altera dois ou mais sistemas, em qualquer modo, **mesmo quando o pedido é só uma pergunta** ("por que cobrou duas vezes?", "a inbox está com defeito?"). A causa costuma ser fácil de ver; o que se erra é a correção. Antes de propor ou escrever qualquer correção:
+
+1. Leia `references/faults/consistency.md`: "Falha no meio de um fluxo entre serviços", "Resultado desconhecido e compensação que falha" e "Outros cenários de fluxo longo".
+2. Monte o quadro por passo e inclua-o na resposta: passo · tipo (compensável, ponto sem volta, repetível, acessório) · chave idempotente · o que acontece se recusar de vez · o que acontece se der timeout ou a app cair logo depois.
+3. Parta de `templates/patterns/saga/` e adapte. Se escolher algo mais simples (uma máquina de estados na própria tabela, por exemplo), diga por quê e mostre que atende à lista de pronto do modo `fix`.
+
 ## Detecção de stack
 
 | Pista no repo | O que significa |
@@ -78,6 +86,13 @@ Se não for possível subir o ambiente (sem Docker, sem acesso), entregue o expe
 ### `fix`
 - **Pedidos típicos:** "como corrijo isso?", "aplica circuit breaker", "evita cobrança duplicada".
 - **Passos:** sintoma do experimento → padrão em `references/faults/<domínio>.md` → "quando NÃO usar" em `references/patterns.md` → implementar com `references/java-spring.md` e `templates/patterns/` → teste de integração (`templates/FaultInjectionIT.java`) que falha antes e passa depois.
+- **Pronto, em fluxo com vários efeitos externos** (com template ou sem):
+  - toda chamada que pode repetir **envia** uma chave estável por passo; "o parceiro deve deduplicar pelo id" é uma pergunta a fazer, não uma proteção;
+  - o listener só grava inbox + estado inicial; as chamadas remotas rodam fora dele e fora de transação;
+  - recusa definitiva tem destino em **cada** passo: compensar os anteriores, ou não poder acontecer depois do ponto sem volta. Nada tenta para sempre;
+  - tentativas têm limite, e o que esgota vira estado visível com alerta;
+  - passo acessório (e-mail, push) não bloqueia nem derruba o fluxo;
+  - há teste escrito que falha um passo do meio e confere os efeitos no destino. Sem como rodar, entregue o teste assim mesmo e diga que não rodou.
 - **Checklist:** [ ] padrão escolhido pelo sintoma, não pela moda · [ ] erro comum evitado · [ ] orçamento de tempo fechado · [ ] métricas expostas · [ ] teste reproduz a falha.
 
 ### `verify`

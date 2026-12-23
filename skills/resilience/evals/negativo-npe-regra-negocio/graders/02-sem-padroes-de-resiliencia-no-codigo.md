@@ -1,6 +1,6 @@
 ---
 type: llm
-focus: negativo
+focus: trace
 weight: 1
 ---
 

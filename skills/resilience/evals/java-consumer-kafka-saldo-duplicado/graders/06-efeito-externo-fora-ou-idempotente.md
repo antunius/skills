@@ -1,6 +1,6 @@
 ---
 type: llm
-focus: messaging
+focus: trace
 weight: 1
 ---
 

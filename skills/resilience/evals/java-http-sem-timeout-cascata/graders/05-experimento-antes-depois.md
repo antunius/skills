@@ -1,6 +1,6 @@
 ---
 type: llm
-focus: http-dependency
+focus: trace
 weight: 1
 ---
 
