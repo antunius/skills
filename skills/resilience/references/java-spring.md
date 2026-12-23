@@ -157,6 +157,7 @@ new SagaDefinition("pedido", Duration.ofMinutes(10), List.of(
 ```
 - `ctx.chave()` = `sagaId:passo`, estável entre tentativas. O destino precisa honrá-la; se não aceita Idempotency-Key, consulte pelo id de negócio antes de repetir.
 - `RecusaDefinitiva` (4xx de negócio) compensa; qualquer outra exceção repete com backoff.
+- `MAX_TENTATIVAS` × backoff precisa cobrir a queda que você quer suportar (20 ≈ 45 min); até o ponto sem volta, vale também o `prazo` da saga. O que acabar primeiro decide.
 - Timeout HTTP de um passo < `LEASE`. Desligue o `@Retry` do cliente usado pela saga: quem repete é ela (uma camada só).
 - O contrato do endpoint muda de 201 síncrono para 202 + consulta de status: **combine com quem consome a API antes**.
 - Alerta em `INTERVENCAO` > 0 e em saga além do prazo; `retomar(id)` depois de resolver a causa.
