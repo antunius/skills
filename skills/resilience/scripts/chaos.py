@@ -946,7 +946,10 @@ def judge_effects(rep: "RunReport", all_or_nothing: bool = False) -> Tuple[Optio
     repeated = [e for e in known if e["value"] > e["wanted"]]
     reasons = [f"effect '{e['name']}' not verified: {e['error']}" for e in rep.effects if e["error"]]
     reasons += [f"effect repeated: '{e['name']}' applied {e['value']} times (expected {e['wanted']})" for e in repeated]
-    reasons += [f"effect missing: '{e['name']}' applied {e['value']} times (expected {e['wanted']})" for e in missing]
+    if known and len(known) == len(rep.effects) and all(e["value"] == 0 for e in known):
+        reasons.append("no effect was applied: nothing was left halfway, but the message was not processed after the recovery")
+    else:
+        reasons += [f"effect missing: '{e['name']}' applied {e['value']} times (expected {e['wanted']})" for e in missing]
     verdict = "refuted" if reasons else None
     if missing:
         seen = [c["name"] for c in rep.failure_visible if c["ok"]]
