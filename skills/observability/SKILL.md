@@ -157,7 +157,7 @@ The files in `templates/` are models: copy them into the project and fill them i
 | File in `templates/` | Becomes, in the project | When |
 |---|---|---|
 | `instrumentation-plan.md`, `coverage.md` | `observability/instrumentation-plan.md`, `observability/coverage.md` | `plan`, `audit` |
-| `metrics.yaml`, `attributes.yaml`, `budget.yaml` | `observability/` (read by the lint) | new metrics |
+| `metrics.yaml`, `attributes.yaml`, `budget.yaml`, `required-tags.yaml` (only to add the project's own rules) | `observability/` (read by the lint) | new metrics |
 | `slo.yaml` | `observability/slo/<journey>.yaml` | `slo` |
 | `alert-rules.yaml` + `alert-rules.test.yaml` | `observability/alerts/` | `alerts` with Prometheus/Mimir/Loki |
 | `alert-rules.grafana.yaml`, `grafana-notifications.yaml` | `observability/alerts/grafana/` | `alerts` Grafana-managed (includes Teams) |
@@ -169,7 +169,7 @@ The files in `templates/` are models: copy them into the project and fill them i
 
 Scripts (Python 3.9+ standard library only; they use PyYAML if installed):
 
-- `python scripts/lint_metrics.py observability/metrics.yaml` — names, units, buckets, attributes (catalog) and series budget. `--scan src/ --inventory` sweeps the code and prints one row per metric with every tag and its verdict; `UNRESOLVED` means the scan could not read a name or tag, so check it by hand. Exits with 1 if there is an error.
+- `python scripts/lint_metrics.py observability/metrics.yaml` — names, units, buckets, attributes (catalog) and series budget. `--scan src/ --inventory` sweeps the code and prints one row per metric with every tag and its verdict; `UNRESOLVED` means the scan could not read a name or tag, so check it by hand. `--exposition <file or URL of /metrics>` validates what the application really exports, including library metrics (Spring, Feign, JDBC) and the **required tags that are missing** (`ATR-05`); pass `--scrape-labels job,env` with the labels the scrape adds. Exits with 1 if there is an error.
 - `python scripts/grafana_apply.py --path observability/` — **dry-run by default**: shows CREATE/UPDATE/UNCHANGED/CONFLICT for folders, dashboards, templates, contact points and rules, in the right order. Only run with `--apply` after showing the dry-run and receiving explicit confirmation; staging before production. `--include-policies` only if the file owns the notification policy tree (it is replaced entirely). `--force` overwrites dashboards edited in the UI — ask for specific confirmation.
 - `python scripts/gen_dashboard.py observability/dashboards/<service>.dashboard.yaml` — generates the standard service dashboard (`dashboards/grafana/<uid>.json`) with the **Grafana Foundation SDK**, from the YAML and the OpenSLO SLOs. Warns about DSH-01/03/04 and MET-03. `--check` (CI) exits with 1 if the versioned JSON is out of date. **Exception to the standard library rule:** requires Python ≥ 3.11 and `pip install 'grafana-foundation-sdk~=0.0.22'` — always with the pinned version: without it, pip installs an old release with an epoch (e.g. `1769699998!10.1.0`, for Grafana 10.1). Without the SDK, use `grafana-dashboard.json` as the base.
 - Script tests: `python3 -m unittest discover -s scripts/tests` (the dashboard generation ones are skipped without the SDK).

@@ -122,4 +122,4 @@ Baggage does **not** become an attribute by itself: copy it explicitly to the sp
 
 ## 8. Anti-patterns
 
-Details in `anti-patterns.md`: `ATR-01` (raw path in `http.route`), `ATR-02` (open `error.type`), `ATR-03` (tag name outside the convention or inconsistent), `ATR-04` (custom attribute that duplicates semconv), `MET-01` (high cardinality in a metric).
+Details in `anti-patterns.md`: `ATR-05` (required tag missing), `ATR-01` (raw path in `http.route`), `ATR-02` (open `error.type`), `ATR-03` (tag name outside the convention or inconsistent), `ATR-04` (custom attribute that duplicates semconv), `MET-01` (high cardinality in a metric).

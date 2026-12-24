@@ -100,6 +100,11 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Why:** tools and ready-made dashboards do not recognize it.
 - **Fix:** `http.response.status_code`, `http.request.method`, `db.namespace`, `messaging.destination.name`. Source: `attributes.md`.
 
+**ATR-05 · Required tag missing · high**
+- **Detect:** compare the tags of each metric with the expected set: `templates/required-tags.yaml` for standard metrics (HTTP server and client, database, messaging, gRPC, LLM), `metrics.yaml` for the service's own, plus service, environment and version on all of them. `lint_metrics.py --exposition <url of /metrics>` is the only way to see the tags of library metrics; `--scan` covers the ones created in the code. A tag that only exists in some cases (`error.type`) and was never seen is "not verified": cause the case and look again.
+- **Why:** without the route you cannot tell which endpoint is slow; without `error.type`, what broke; without the environment, staging mixes with production. The gap only shows up in the middle of the incident.
+- **Fix:** enable the tag in the instrumentation (observation convention, `MeterFilter`, View) or in the common tags (`management.metrics.tags.*`, `OTEL_RESOURCE_ATTRIBUTES`). Adding a tag creates new series: estimate the cost and check the queries that aggregate without `by`. Source: `coverage.md` §4, `attributes.md`.
+
 ## ERR — errors
 
 **ERR-01 · 4xx counted as a server error · high**

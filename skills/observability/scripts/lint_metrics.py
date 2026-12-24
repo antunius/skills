@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Metrics linter for the observability skill — no external dependencies.
 
-Two modes:
+Three modes:
 
   1. Definitions (recommended):
        python lint_metrics.py observability/metrics.yaml [--attributes A] [--budget B] [--format json]
@@ -23,6 +23,16 @@ Two modes:
      Names and tags the scan cannot read (variables, helpers) become UNRESOLVED: check them by hand, they are
      not approved. --inventory prints one row per metric, including the ones without findings.
      It does not estimate cardinality — use mode 1 for that.
+
+  3. What the application really exports:
+       python lint_metrics.py --exposition http://localhost:8080/actuator/prometheus [--scrape-labels job,env]
+     Reads the Prometheus text format from a file or URL. It is the only way to check metrics created by libraries
+     (Spring, Feign, JDBC…), which do not show up in the code. --scrape-labels lists the labels that the scrape
+     config adds and the endpoint therefore does not show. Combines with --scan.
+
+Required tags (ATR-05) are checked in every mode: templates/required-tags.yaml (or the project's
+observability/required-tags.yaml) for standard metrics, the attributes declared in observability/metrics.yaml for
+the service's own ones. Own metrics that are not declared become UNDECLARED: nobody said which tags they need.
 
 Output: one line per finding (SEVERITY CODE target: message). Codes with the MET/ATR/CST prefix are IDs from
 references/anti-patterns.md. Exit code 1 if there is an error, 0 otherwise (warnings do not fail).
@@ -112,14 +122,17 @@ class Metric:
     tags: List[str] = field(default_factory=list)
     tags_complete: bool = True  # False: some tag could not be read from the code
     nonstandard_tags: List[str] = field(default_factory=list)
+    missing_tags: List[str] = field(default_factory=list)
     codes: List[str] = field(default_factory=list)
 
     @property
     def verdict(self) -> str:
-        problems = [c for c in self.codes if c != "UNRESOLVED"]
+        problems = [c for c in self.codes if c not in ("UNRESOLVED", "UNDECLARED")]
         if problems:
             return ", ".join(problems)
-        return "check by hand" if "UNRESOLVED" in self.codes else "ok"
+        if "UNRESOLVED" in self.codes:
+            return "check by hand"
+        return "undeclared" if "UNDECLARED" in self.codes else "ok"
 
 
 # --------------------------------------------------------------------------- checks
@@ -179,6 +192,82 @@ def check_tag_key(name: str, key: str, client: str, catalog: Optional[Dict[str, 
         out.append(Finding(WARNING, "ATR-03", target,
                            "tag outside the attributes.yaml catalog; add it (name, values, where it may go)"))
     return out
+
+
+_NAME_SUFFIX = re.compile(r"_(total|seconds|milliseconds|bytes|ratio)$")
+
+
+def base_name(name: str) -> str:
+    """http.server.request.duration and http_server_request_duration_seconds → the same name."""
+    out = snake(name)
+    while _NAME_SUFFIX.search(out):
+        out = _NAME_SUFFIX.sub("", out)
+    return out
+
+
+class Requirements:
+    """Which tags each metric must have: required-tags.yaml + the project's metrics.yaml."""
+
+    def __init__(self, rules: Any, definitions: Any = None):
+        rules = rules if isinstance(rules, dict) else {}
+        self.common = [str(x) for x in rules.get("common") or []]
+        self.rules = [x for x in rules.get("metrics") or [] if isinstance(x, dict) and x.get("match")]
+        self.has_definitions = isinstance(definitions, dict)
+        self.declared: Dict[str, List[str]] = {}
+        self.names: Dict[str, str] = {}
+        for m in (definitions.get("metrics") or []) if self.has_definitions else []:
+            if isinstance(m, dict) and m.get("name"):
+                attrs = m.get("attributes")
+                tags = list(attrs) if isinstance(attrs, dict) else []
+                self.names[base_name(str(m["name"]))] = str(m["name"])
+                # the Micrometer registry appends the unit to the name (orders.amount in BRL → orders_amount_BRL)
+                for name in (str(m["name"]), f"{m['name']}_{m.get('unit') or ''}"):
+                    self.declared[base_name(name)] = tags
+
+    def rule(self, name: str) -> Optional[Dict[str, Any]]:
+        return next((x for x in self.rules if re.fullmatch(str(x["match"]), base_name(name))), None)
+
+    @staticmethod
+    def has(option: str, tags: Iterable[str]) -> bool:
+        present = {snake(t) for t in tags}
+        return any(snake(o) in present for o in option.split("|"))
+
+    def check(self, metric: Metric, sometimes: Optional[Iterable[str]] = None,
+              ignore: Iterable[str] = ()) -> List[Finding]:
+        """metric.tags = tags in every series; sometimes = tags seen in at least one (exposition only)."""
+        out: List[Finding] = []
+        seen = set(metric.tags) | set(sometimes or [])
+        rule = self.rule(metric.name)
+        if rule:
+            required, conditional = rule.get("required") or [], rule.get("conditional") or []
+        elif base_name(metric.name) in self.declared:
+            declared = self.declared[base_name(metric.name)]
+            conditional = [a for a in declared if snake(a) in ("error_type", "error", "exception")]
+            required = [a for a in declared if a not in conditional]
+            for extra in sorted(t for t in seen if not self.has(t, declared) and t not in ignore):
+                out.append(Finding(WARNING, "ATR-03", f"{metric.name} → {extra}",
+                                   "tag emitted but not declared in metrics.yaml; declare it or remove it"))
+        else:
+            if self.has_definitions:
+                tags = ", ".join(f"{t}: <n>" for t in metric.tags)
+                out.append(Finding(WARNING, "UNDECLARED", metric.name,
+                                   "not in observability/metrics.yaml, so its required tags are unknown; declare it "
+                                   f"(attributes: {{{tags}}}) with every tag it needs to answer its question"))
+            return out
+        for option in map(str, required):
+            if self.has(option, metric.tags):
+                continue
+            shown = option.split("|")[0]
+            metric.missing_tags.append(shown)
+            where = " in part of the series" if self.has(option, seen) else ""
+            also = f" (or {', '.join(option.split('|')[1:])})" if "|" in option else ""
+            out.append(Finding(ERROR, "ATR-05", f"{metric.name} → {shown}", f"required tag missing{where}{also}"))
+        for option in map(str, conditional):
+            if not self.has(option, seen):
+                out.append(Finding(WARNING, "UNRESOLVED", f"{metric.name} → {option.split('|')[0]}",
+                                   "conditional tag never seen; exercise the case (an error, an operation with a table…) "
+                                   "and check that it shows up"))
+        return out
 
 
 def check_service_prefix(name: str, service: Optional[str]) -> List[Finding]:
@@ -343,7 +432,8 @@ def check_budget(defs: Dict[str, Any], budget: Optional[Dict[str, Any]], estimat
 
 
 def lint_definitions(defs: Dict[str, Any], catalog: Optional[Dict[str, Any]],
-                     budget: Optional[Dict[str, Any]], target_override: Optional[str] = None) -> List[Finding]:
+                     budget: Optional[Dict[str, Any]], target_override: Optional[str] = None,
+                     requirements: Optional[Requirements] = None) -> List[Finding]:
     findings: List[Finding] = []
     target = (target_override or defs.get("target") or "otel").lower()
     if target not in ("otel", "prometheus"):
@@ -376,6 +466,9 @@ def lint_definitions(defs: Dict[str, Any], catalog: Optional[Dict[str, Any]],
             findings.append(Finding(ERROR, "CONFIG", name, "'attributes' must be a map attribute → cardinality"))
             attrs = {}
         findings += check_attributes(name, attrs, catalog)
+        if requirements and requirements.rule(name):
+            findings += [f for f in requirements.check(Metric(name, mtype, target, "", unit, list(attrs)))
+                         if f.code == "ATR-05"]
         if not m.get("description"):
             findings.append(Finding(WARNING, "DESCRIPTION", name, "no description (it shows in the backend and helps whoever queries it)"))
         estimates[name] = estimate_series(mtype, attrs, int(m.get("instances") or instances), m.get("buckets"))
@@ -726,13 +819,14 @@ def _scan_micrometer(text: str) -> List[tuple]:
                 if var:
                     for use in re.finditer(rf"\b{re.escape(var)}\s*\.\s*lowCardinalityKeyValues?\(", text):
                         calls += text[use.start(): _call_extent(text, use.end() - 1)]
-                keys = sorted(set(re.findall(r"lowCardinalityKeyValue\(\s*\"([^\"]+)\"", calls)))
+                # DefaultMeterObservationHandler adds "error" to every Observation timer
+                keys = sorted(set(re.findall(r"lowCardinalityKeyValue\(\s*\"([^\"]+)\"", calls)) | {"error"})
                 complete = not re.search(r"lowCardinalityKeyValues\(|lowCardinalityKeyValue\(\s*[^\"\s]|"
                                          r"observationConvention\(", calls)
             elif regex is _MM_OBSERVED:
                 pairs = re.search(r"lowCardinalityKeyValues\s*=\s*\{([^}]*)\}", snippet)
                 found_keys = _pair_keys(_split_args(pairs.group(1))) if pairs else []
-                keys, complete = sorted(set(found_keys or [])), found_keys is not None
+                keys, complete = sorted(set(found_keys or []) | {"error"}), found_keys is not None
             else:
                 keys, complete = _mm_tag_keys(snippet, args[1:] if registry else None)
             found.append((m.start(), m.group(2), kind, keys, complete,
@@ -826,7 +920,8 @@ def _unresolved(target: str, what: str) -> Finding:
 
 
 def scan_project(root: str, target: str = "otel", catalog: Optional[Dict[str, Any]] = None,
-                 service: Optional[str] = None) -> Tuple[List[Metric], List[Finding]]:
+                 service: Optional[str] = None,
+                 requirements: Optional[Requirements] = None) -> Tuple[List[Metric], List[Finding]]:
     """Inventory of every metric created in the code + findings."""
     base = root if os.path.isdir(root) else os.path.dirname(root)
     spring_histograms = _spring_histogram_config(root)
@@ -861,6 +956,8 @@ def scan_project(root: str, target: str = "otel", catalog: Optional[Dict[str, An
         local = local + check_service_prefix(metric.name, service)
         if not metric.tags_complete:
             local = local + [_unresolved(metric.name, "not every tag could be read from the code")]
+        elif requirements:
+            local = local + requirements.check(metric)
         for f in local:
             f.location = metric.location
         metric.codes = sorted({f.code for f in local})
@@ -904,6 +1001,10 @@ def scan_project(root: str, target: str = "otel", catalog: Optional[Dict[str, An
                 findings.append(f)
 
     findings += _check_tag_sets(metrics) + _check_spellings(metrics)
+    if requirements and not requirements.has_definitions and any(not requirements.rule(m.name) for m in metrics):
+        findings.append(Finding(WARNING, "UNDECLARED", "observability/metrics.yaml",
+                                "file not found: the required tags of the service's own metrics are unknown; create it "
+                                "from templates/metrics.yaml, with the tags each metric must have"))
     return metrics, findings
 
 
@@ -954,20 +1055,155 @@ def _check_spellings(metrics: List[Metric]) -> List[Finding]:
     return out
 
 
+# --------------------------------------------------------------------------- exposition mode
+
+_SAMPLE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{((?:[^\"{}]|\"(?:[^\"\\]|\\.)*\")*)\})?\s+(\S+)")
+_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
+_NOT_AN_ERROR = {"", "none"}
+# Metrics created by runtimes and libraries: their names and tags are not the team's choice. Without a rule in
+# required-tags.yaml they are listed in the inventory as "library".
+LIBRARY_PREFIXES = (
+    "jvm_", "process_", "system_", "go_", "python_", "nodejs_", "v8js_", "dotnet_", "aspnetcore_", "kestrel_",
+    "ruby_", "tomcat_", "jetty_", "undertow_", "reactor_", "netty_", "logback_", "log4j2_", "executor_", "disk_",
+    "application_", "hikaricp_", "jdbc_", "hibernate_", "spring_", "kafka_", "rabbitmq_", "lettuce_", "redis_",
+    "cache_", "resilience4j_", "http_", "rpc_", "grpc_", "db_", "messaging_", "gen_ai_", "feign_", "otel_",
+    "otlp_", "promhttp_", "prometheus_", "scrape_", "tasks_", "r2dbc_", "mongodb_", "target_info", "threads_",
+)
+# a segment that is an identifier (number, UUID, long hash) or a query string
+_RAW_PATH = re.compile(r"/(\d+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}|[0-9a-fA-F]{16,})(?=/|$|\?)|\?")
+_PATH_LABELS = {"uri", "http_url", "http_route", "url_template", "path", "route", "url"}
+MAX_LABEL_VALUES = 100
+
+
+@dataclass
+class Family:
+    type: str
+    series: List[Dict[str, str]] = field(default_factory=list)
+
+
+def parse_exposition(text: str) -> Dict[str, Family]:
+    """Prometheus/OpenMetrics text format → one entry per metric, with _bucket/_count/_sum folded into the base."""
+    types = dict(re.findall(r"^# TYPE (\S+) (\S+)", text, re.M))
+    families: Dict[str, Family] = {}
+    for line in text.splitlines():
+        m = _SAMPLE.match(line) if line and not line.startswith("#") else None
+        if not m:
+            continue
+        name = m.group(1)  # what comes after the value (timestamp, exemplar) is ignored
+        for suffix in ("_bucket", "_count", "_sum", "_created", "_max"):
+            base = name[: -len(suffix)]
+            if name.endswith(suffix) and types.get(base) in ("histogram", "summary", "gaugehistogram"):
+                name = base
+                break
+        labels = {k: v for k, v in _LABEL.findall(m.group(2) or "") if k not in ("le", "quantile")}
+        kind = types.get(name) or types.get(re.sub(r"_total$", "", name)) or "untyped"
+        family = families.setdefault(name, Family(kind))
+        if labels not in family.series[-1:]:
+            family.series.append(labels)
+    return families
+
+
+def lint_exposition(text: str, requirements: Requirements, catalog: Optional[Dict[str, Any]] = None,
+                    scrape_labels: Optional[List[str]] = None, service: Optional[str] = None,
+                    source: str = "exposition") -> Tuple[List[Metric], List[Finding]]:
+    metrics: List[Metric] = []
+    findings: List[Finding] = []
+    families = parse_exposition(text)
+    # tags present in every series of every metric come from the resource or from common tags: checked once
+    everywhere = [set(x) for n, fam in families.items() for x in fam.series if n != "target_info"]
+    shared = set.intersection(*everywhere) if everywhere else set()
+    for key in sorted(shared):
+        for f in check_tag_key("every metric", key, "prometheus", catalog):
+            f.location = source
+            findings.append(f)
+    for name, family in families.items():
+        every = set.intersection(*(set(x) for x in family.series))
+        some = set.union(*(set(x) for x in family.series))
+        values = {k: {x[k] for x in family.series if k in x} for k in some}
+        empty = {k for k in every if values[k] == {""}}
+        metric = Metric(name, family.type, "prometheus", source, None, sorted(every - empty))
+        rule = requirements.rule(name)
+        library = name.startswith(LIBRARY_PREFIXES) and base_name(name) not in requirements.declared
+        local: List[Finding] = []
+        # "none" is how Micrometer says "there was no error": it does not prove the error case works
+        seen = {k for k in some if not (snake(k) in ("error", "exception", "error_type")
+                                        and {v.lower() for v in values[k]} <= _NOT_AN_ERROR)}
+        if rule or not library:
+            metric.tags = [t for t in metric.tags if t in seen] if not rule else metric.tags
+            probe = Metric(name, metric.type, metric.client, source, None, [t for t in metric.tags if t in seen])
+            local += requirements.check(probe, seen, shared)
+            metric.missing_tags = probe.missing_tags
+        if not library:
+            local += check_name(name, family.type if family.type == "counter" else "", None, "prometheus")
+            local += check_service_prefix(name, service)
+            for key in sorted(some - shared):
+                tag_findings = check_tag_key(name, key, "prometheus", catalog)
+                if tag_findings:
+                    metric.nonstandard_tags.append(key)
+                local += tag_findings
+        for key in sorted(some):
+            target = f"{name} → {key}"
+            raw = sorted(v for v in values[key] if _RAW_PATH.search(v)) if snake(key) in _PATH_LABELS else []
+            entry = None if library else catalog_entry(catalog, key)
+            allowed = entry.get("values") if entry else None
+            if raw:
+                local.append(Finding(ERROR, "ATR-01", target, f"raw path in the value ({raw[0]}); use the route template"))
+            elif len(values[key]) > MAX_LABEL_VALUES:
+                local.append(Finding(WARNING, "MET-01", target, f"{len(values[key])} distinct values already"))
+            if isinstance(allowed, list):
+                extra = sorted(values[key] - {str(v) for v in allowed} - {""})
+                if extra:
+                    local.append(Finding(WARNING, "ATR-03", target, f"values outside the catalog: {', '.join(extra[:5])}"))
+        for f in local:
+            f.location = source
+        metric.codes = sorted({f.code for f in local}) or (["library"] if library and not rule else [])
+        metrics.append(metric)
+        findings += local
+    known = {k for x in (families["target_info"].series if "target_info" in families else []) for k in x}
+    known |= set(scrape_labels or []) | shared
+    exported = {base_name(n) for n in families}
+    for base, name in requirements.names.items():
+        if families and not any(e == base or e.startswith(base + "_") for e in exported):
+            findings.append(Finding(WARNING, "UNRESOLVED", name,
+                                    "declared in metrics.yaml but not exported; exercise the operation or remove it", source))
+    for option in requirements.common:
+        if families and not requirements.has(option, known):
+            shown = option.split("|")[0]
+            if scrape_labels is None:
+                findings.append(Finding(WARNING, "UNRESOLVED", f"every metric → {shown}",
+                                        "not in the endpoint nor in target_info; if the scrape config adds it, pass "
+                                        "--scrape-labels, otherwise it is missing", source))
+            else:
+                findings.append(Finding(ERROR, "ATR-05", f"every metric → {shown}",
+                                        "required tag missing: neither a resource attribute, a common tag nor a scrape "
+                                        "label; without it services, environments or deploys mix", source))
+    return metrics, findings
+
+
+def read_exposition(source: str) -> str:
+    if re.match(r"^https?://", source):
+        from urllib.request import Request, urlopen
+        with urlopen(Request(source, headers={"Accept": "text/plain"}), timeout=10) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    with open(source, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
 def scan(root: str, target: str) -> List[Finding]:
     return scan_project(root, target)[1]
 
 
 def inventory_table(metrics: List[Metric]) -> str:
     """Markdown, ready for the 'Metric and tag inventory' section of the audit report."""
-    rows = ["| Metric | Type | Unit | Client | Tags present | Non-standard tags | Where | Verdict |",
-            "|---|---|---|---|---|---|---|---|"]
+    rows = ["| Metric | Type | Unit | Client | Tags present | Missing tags | Non-standard tags | Where | Verdict |",
+            "|---|---|---|---|---|---|---|---|---|"]
     for m in sorted(metrics, key=lambda x: (x.name, x.location)):
         tags = ", ".join(f"`{t}`" for t in m.tags) or "—"
         if not m.tags_complete:
             tags += " (incomplete)"
         bad = ", ".join(f"`{t}`" for t in m.nonstandard_tags) or "—"
-        rows.append(f"| `{m.name}` | {m.type} | {m.unit or '—'} | {m.client} | {tags} | {bad} | `{m.location}` | {m.verdict} |")
+        missing = ", ".join(f"`{t}`" for t in m.missing_tags) or "—"
+        rows.append(f"| `{m.name}` | {m.type} | {m.unit or '—'} | {m.client} | {tags} | {missing} | {bad} | `{m.location}` | {m.verdict} |")
     return "\n".join(rows)
 
 
@@ -981,11 +1217,15 @@ def _load_file(path: Optional[str]) -> Optional[Any]:
         return obs_yaml.load(fh.read())
 
 
-def find_catalog(start: str) -> Optional[str]:
-    """Nearest observability/attributes.yaml, from the scanned folder up to the repository root."""
+DEFAULT_REQUIRED_TAGS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                     "templates", "required-tags.yaml")
+
+
+def find_project_file(start: str, filename: str) -> Optional[str]:
+    """Nearest observability/<filename>, from the scanned folder up to the repository root."""
     folder = os.path.abspath(start if os.path.isdir(start) else os.path.dirname(start) or ".")
     while True:
-        candidate = os.path.join(folder, "observability", "attributes.yaml")
+        candidate = os.path.join(folder, "observability", filename)
         if os.path.exists(candidate):
             return candidate
         parent = os.path.dirname(folder)
@@ -1002,30 +1242,54 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--budget", help="budget (default: budget.yaml next to the definitions)")
     ap.add_argument("--target", choices=["otel", "prometheus"], help="overrides the definitions' 'target'")
     ap.add_argument("--scan", metavar="PATH", help="scans source code instead of reading definitions")
-    ap.add_argument("--inventory", action="store_true", help="with --scan: one row per metric, including the ones that are ok")
+    ap.add_argument("--inventory", action="store_true", help="with --scan or --exposition: one row per metric, including the ones that are ok")
+    ap.add_argument("--exposition", metavar="FILE|URL", help="validates what the application exports (/metrics, /actuator/prometheus)")
+    ap.add_argument("--scrape-labels", help="labels added by the scrape config, comma-separated (job,env)")
+    ap.add_argument("--required-tags", help="required tags (default: observability/required-tags.yaml, else the skill's template)")
     ap.add_argument("--service", help="with --scan: service name, to flag it as a metric prefix")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     args = ap.parse_args(argv)
 
-    if not args.definitions and not args.scan:
-        ap.error("give the definitions file or --scan PATH")
-
-    if args.inventory and not args.scan:
-        ap.error("--inventory needs --scan PATH")
+    if not args.definitions and not args.scan and not args.exposition:
+        ap.error("give the definitions file, --scan PATH or --exposition FILE|URL")
+    if args.inventory and not (args.scan or args.exposition):
+        ap.error("--inventory needs --scan PATH or --exposition FILE|URL")
     if args.scan and not os.path.exists(args.scan):
         ap.error(f"--scan: {args.scan} does not exist")
 
     findings: List[Finding] = []
     metrics: List[Metric] = []
+    start = args.scan or os.getcwd()
+    try:
+        doc = _load_file(args.attributes or find_project_file(start, "attributes.yaml"))
+        project_catalog = doc.get("attributes") if isinstance(doc, dict) else None
+        rules = _load_file(args.required_tags or find_project_file(start, "required-tags.yaml") or DEFAULT_REQUIRED_TAGS)
+        requirements = Requirements(rules, _load_file(args.definitions or find_project_file(start, "metrics.yaml")))
+    except (obs_yaml.YamlError, ValueError) as e:
+        print(f"ERROR   CONFIG       invalid YAML: {e}", file=sys.stderr)
+        return 1
     if args.scan:
-        try:
-            doc = _load_file(args.attributes or find_catalog(args.scan))
-        except obs_yaml.YamlError as e:
-            print(f"ERROR   CONFIG       attributes catalog: invalid YAML: {e}", file=sys.stderr)
-            return 1
-        metrics, scanned = scan_project(args.scan, args.target or "otel",
-                                        doc.get("attributes") if isinstance(doc, dict) else None, args.service)
+        found, scanned = scan_project(args.scan, args.target or "otel", project_catalog, args.service, requirements)
+        metrics += found
         findings += scanned
+        if not args.exposition:
+            findings.append(Finding(WARNING, "UNRESOLVED", "library metrics and common tags",
+                                    "metrics created by libraries (HTTP server, Feign, JDBC…) and the service, environment "
+                                    "and version tags do not show in the code; run --exposition against /metrics"))
+    if args.exposition:
+        try:
+            text = read_exposition(args.exposition)
+        except OSError as e:
+            print(f"ERROR   CONFIG       --exposition {args.exposition}: {e}", file=sys.stderr)
+            return 1
+        labels = [x.strip() for x in args.scrape_labels.split(",") if x.strip()] if args.scrape_labels is not None else None
+        found, exported = lint_exposition(text, requirements, project_catalog, labels, args.service)
+        if not found:
+            print(f"ERROR   CONFIG       --exposition {args.exposition}: no metric found (is it the Prometheus text format?)",
+                  file=sys.stderr)
+            return 1
+        metrics += found
+        findings += exported
     if args.definitions:
         try:
             defs = _load_file(args.definitions)
@@ -1039,7 +1303,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         attrs_doc = _load_file(args.attributes or os.path.join(base, "attributes.yaml"))
         catalog = attrs_doc.get("attributes") if isinstance(attrs_doc, dict) else None
         budget = _load_file(args.budget or os.path.join(base, "budget.yaml"))
-        findings += lint_definitions(defs, catalog, budget if isinstance(budget, dict) else None, args.target)
+        findings += lint_definitions(defs, catalog, budget if isinstance(budget, dict) else None, args.target, requirements)
 
     findings.sort(key=lambda f: (f.severity != ERROR, f.code, f.target))
     errors = sum(1 for f in findings if f.severity == ERROR)
@@ -1054,8 +1318,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(inventory_table(metrics) + "\n")
         for f in findings:
             print(f.text())
-        if args.scan:
-            print(f"\n{len(metrics)} metric(s) found in the code" +
+        if args.scan or args.exposition:
+            print(f"\n{len(metrics)} metric(s) found" +
                   ("" if metrics else " — nothing was validated; check the path and the languages covered"))
         print(f"\n{errors} error(s), {warnings} warning(s)")
     return 1 if errors else 0

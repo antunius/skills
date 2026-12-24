@@ -6,7 +6,7 @@
 #
 # target: otel        → OpenTelemetry SDK with semconv (dotted names, unit in the metadata)
 #         prometheus  → direct Prometheus client (names with _, counters with _total, unit in the name)
-# attributes: attribute → estimated cardinality (number of distinct values) or "unbounded"
+# attributes: the tags the metric MUST have (a missing one is ATR-05), attribute → estimated cardinality (number of distinct values) or "unbounded"
 
 service: checkout
 target: otel
