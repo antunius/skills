@@ -213,6 +213,10 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(self.verdict({"dlt": 1, "a": 1}, outcome="all-or-nothing"), ("refuted", 1))
         self.assertEqual(self.verdict({}, outcome="all-or-nothing"), ("silent-success", 1))
 
+    def test_nothing_applied_is_told_apart_from_a_partial_flow(self):
+        self.assertIn("nothing was left halfway", self.run_flow({"dlt": 1})[1])
+        self.assertIn("effect missing: 'b'", self.run_flow({"a": 1, "dlt": 1})[1])
+
     def test_not_settled_is_reported(self):
         self.assertFalse(self.run_flow({"a": 1, "b": 0})[0].settled)
         self.assertTrue(self.run_flow({"a": 1, "b": 0, "dlt": 1})[0].settled)
