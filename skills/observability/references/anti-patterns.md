@@ -332,6 +332,16 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Why:** the service dashboard stops being the same across all services and on-call wastes time on noise; product people cannot read p99. A business error (a decline) next to the error rate looks like an incident.
 - **Fix:** two dashboards, each with its own owner, audience, folder and tags, connected by a link with `keepTime` and the same annotations and variables. A business metric that is a journey SLI goes in the service dashboard as an SLO, not as a panel. Source: `dashboards.md` §7.
 
+**DSH-07 · Panel that is not about the service · high**
+- **Detect:** query with `haproxy_*`, `nginx_*`, `envoy_*`, `istio_*`, ALB; metric without a service filter; panel nobody can tie to the dashboard's question; metric that does not exist (empty panel). `lint_rules.py` reads the dashboards' JSON.
+- **Why:** it shows the traffic of the whole application as if it were the service's; on-call investigates the wrong thing.
+- **Fix:** the service's metric with its filter; the proxy gets its own dashboard, with a link. Source: `dashboards.md` §2.
+
+**DSH-08 · RED per endpoint missing · high**
+- **Detect:** rate, error rate or latency only as a total of the service; `@FeignClient`, HTTP client, database or queue without its three signals per endpoint; `lint_rules.py` and `gen_dashboard.py --scan src --metrics <url>`.
+- **Why:** it is the minimum to answer "which endpoint broke, and because of which call?".
+- **Fix:** rate, error rate and p95/p99 per endpoint, inbound and for each client; if the metric is missing, instrument it. Source: `dashboards.md` §2.
+
 ## COL — Collector
 
 **COL-01 · No `memory_limiter` or out of order · critical**

@@ -15,12 +15,20 @@ Do not install it without a version: PyPI has old releases with an epoch (e.g. 1
 Grafana 10.1) that pip considers "newer". YAML validation and query linting do not need the SDK.
 
 Rows generated (references/dashboards.md, section 2): SLOs (SLI, remaining budget, burn rate 1h/6h: 4 panels, one series per SLO) →
-inbound RED (rate by route, errors by error.type, p50/p95/p99, heatmap, slowest routes) → one line per
-dependency (errors and p95, critical ones first) → saturation → specific panels. Variables $env (+ $version),
+inbound RED per endpoint (rate, error rate, p95/p99) + errors by type, heatmap, slowest endpoints → one row per
+outbound client with the same three signals per endpoint/operation, critical ones first; the ones that do not fit in
+the panel budget (DSH-01) start collapsed → saturation → specific panels. Variables $env, $route (+ $version),
 deploy annotations (tags deploy + service) and links at the top.
+
+'convention: otel | micrometer' in the YAML sets metric, endpoint labels and what counts as an error; each entry can
+override them (metric, endpoint_labels, error_match). A Feign client is 'kind: feign'.
 
 Technical signals only: a free panel with a metric that looks like a business one raises warning DSH-06 (the business
 dashboard is separate; references/dashboards.md §7). Your own technical prefixes: YAML field 'technical_prefixes'.
+Proxy metrics (HAProxy, NGINX, Envoy, Istio, ALB) and queries that do not filter the service are errors (DSH-07).
+
+With the application running, check that every metric and label exists; and that no Feign client was left out:
+    python gen_dashboard.py <yaml> --metrics http://localhost:8080/actuator/prometheus --scan src/main
 
 Exit codes: 0 ok · 1 --check found a difference · 2 configuration error or missing SDK.
 """
@@ -35,14 +43,40 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lint_metrics  # noqa: E402
+import lint_rules  # noqa: E402
 import obs_yaml  # noqa: E402
 
 SDK_PIN = "grafana-foundation-sdk~=0.0.22"
-DEP_METRICS = {
-    "http": "http_client_request_duration_seconds",
-    "db": "db_client_operation_duration_seconds",
-    "messaging": "messaging_client_operation_duration_seconds",
+
+@dataclass
+class Signal:
+    """Where the RED of one direction comes from: histogram, labels of an endpoint and what is an error."""
+    metric: str
+    endpoint_labels: List[str]
+    error_match: str
+    error_by: List[str] = field(default_factory=list)
+
+
+# Micrometer: inbound error = 5xx; outbound = everything that is not 2xx/3xx, including "no response"
+# (outcome UNKNOWN / status CLIENT_ERROR). Feign's default keys differ from Spring's (languages/java-kotlin.md §5.1).
+CONVENTIONS: Dict[str, Dict[str, Signal]] = {
+    "otel": {
+        "inbound": Signal("http_server_request_duration_seconds", ["http_request_method", "http_route"],
+                          'error_type!=""', ["error_type"]),
+        "http": Signal("http_client_request_duration_seconds", ["http_request_method", "url_template"], 'error_type!=""'),
+        "db": Signal("db_client_operation_duration_seconds", ["db_operation_name", "db_collection_name"], 'error_type!=""'),
+        "messaging": Signal("messaging_client_operation_duration_seconds",
+                            ["messaging_operation_name", "messaging_destination_name"], 'error_type!=""'),
+    },
+    "micrometer": {
+        "inbound": Signal("http_server_requests_seconds", ["method", "uri"], 'status=~"5.."', ["status", "exception"]),
+        "http": Signal("http_client_requests_seconds", ["method", "uri"], 'outcome!~"SUCCESS|REDIRECTION|INFORMATIONAL"'),
+        "feign": Signal("http_client_requests_seconds", ["http_method", "http_url"], 'http_status_code!~"[123].."'),
+    },
 }
+# the OTel agent instruments the HTTP client underneath Feign
+CONVENTIONS["otel"]["feign"] = CONVENTIONS["otel"]["http"]
 VIZ = ("timeseries", "stat", "gauge", "table")
 MAX_PANELS = 20  # DSH-01
 RATE_FUNCS = re.compile(r"\b(rate|irate|increase|delta|idelta|deriv)\s*\(")
@@ -58,7 +92,7 @@ TECHNICAL_PREFIXES = (
     "process_", "system_", "container_", "kube_", "k8s_", "node_", "machine_", "cpu_", "memory_",
     "jvm_", "go_", "python_", "nodejs_", "v8js_", "dotnet_", "aspnetcore_", "kestrel_", "ruby_", "beam_",
     "erlang_", "rust_", "hikaricp_", "tomcat_", "executor_", "thread_", "otelcol_", "otel_", "prometheus_",
-    "nginx_", "envoy_", "haproxy_", "istio_", "gen_ai_", "faas_", "scrape_",
+    "gen_ai_", "faas_", "scrape_",
 )
 TECHNICAL_SUFFIX = re.compile(r"_(seconds|milliseconds|bytes|ratio|percent)(_bucket|_count|_sum|_total)?$")
 METRIC_REF = re.compile(r"\b([a-zA-Z_:][a-zA-Z0-9_:]*)\s*[{\[]")
@@ -111,10 +145,11 @@ def validate(cfg: Any) -> List[str]:
     if cfg.get("environments") is not None and not isinstance(cfg.get("environments"), list):
         errors.append("'environments' must be a list (the first one is the default)")
     inbound = cfg.get("inbound")
+    convention = cfg.get("convention", "otel")
+    if convention not in CONVENTIONS:
+        return errors + [f"'convention' must be {' | '.join(CONVENTIONS)}"]
     if isinstance(inbound, dict):
-        if not inbound.get("metric"):
-            errors.append("'inbound.metric' is required")
-        elif re.search(r"_(bucket|count|sum)$", str(inbound["metric"])):
+        if inbound.get("metric") and re.search(r"_(bucket|count|sum)$", str(inbound["metric"])):
             errors.append("'inbound.metric' is the histogram base name, without _bucket/_count/_sum")
     elif inbound is not None:
         errors.append("'inbound' must be a mapping")
@@ -123,11 +158,25 @@ def validate(cfg: Any) -> List[str]:
         if not isinstance(dep, dict) or not dep.get("name"):
             errors.append(f"{where}: 'name' is required")
             continue
-        if not dep.get("metric") and dep.get("kind") not in DEP_METRICS:
-            errors.append(f"{where} ({dep['name']}): 'kind' must be {' | '.join(DEP_METRICS)}, or give 'metric'")
+        kinds = [k for k in CONVENTIONS[convention] if k != "inbound"]
+        if dep.get("kind") not in kinds and not all(dep.get(k) for k in ("metric", "endpoint_labels", "error_match")):
+            errors.append(f"{where} ({dep['name']}): 'kind' must be {' | '.join(kinds)} (convention {convention}), or give "
+                          "'metric', 'endpoint_labels' and 'error_match' (DSH-08: rate, errors and latency per endpoint)")
+    for where, entry in [("inbound", inbound)] + [
+            (f"dependencies[{i}]", x) for i, x in enumerate(cfg.get("dependencies") or [])]:
+        if not isinstance(entry, dict):
+            continue
+        labels = entry.get("endpoint_labels")
+        if labels is not None and not (isinstance(labels, list) and labels and all(isinstance(x, str) for x in labels)):
+            errors.append(f"{where}: 'endpoint_labels' must be a list of labels, e.g. [method, uri]")
+        proxy = lint_rules.is_proxy(str(entry.get("metric") or ""))
+        if proxy:
+            errors.append(f"{where}: DSH-07: proxy metric ({proxy}); use the metric the service emits. If it does not "
+                          "exist, propose the instrumentation instead of replacing it")
     for section in ("saturation", "panels"):
         for i, p in enumerate(cfg.get(section) or []):
             errors.extend(_validate_panel(p, f"{section}[{i}]"))
+            errors.extend(_validate_scope(p, f"{section}[{i}]", str(cfg.get("service") or "")))
     tp = cfg.get("technical_prefixes")
     if tp is not None and not (isinstance(tp, list) and all(isinstance(x, str) and x for x in tp)):
         errors.append("'technical_prefixes' must be a list of prefixes (text)")
@@ -154,6 +203,37 @@ def _validate_panel(p: Any, where: str) -> List[str]:
     width = p.get("width", 12)
     if not isinstance(width, int) or not 1 <= width <= 24:
         errors.append(f"{where} ({title}): 'width' must be an integer from 1 to 24")
+    return errors
+
+
+def panel_exprs(p: Any) -> List[str]:
+    if not isinstance(p, dict):
+        return []
+    found = [p.get("expr")] + [x.get("expr") for x in p.get("queries") or [] if isinstance(x, dict)]
+    return [str(e) for e in found if e]
+
+
+def _validate_scope(p: Any, where: str, service: str) -> List[str]:
+    """DSH-07: a panel of the service dashboard only shows the service, and never through the proxy."""
+    errors = []
+    title = p.get("title") or "?" if isinstance(p, dict) else "?"
+    allowed = str(p.get("service_filter") or "").strip() if isinstance(p, dict) else ""
+    for expr in panel_exprs(p):
+        proxy = lint_rules.is_proxy(expr)
+        if proxy:
+            errors.append(f"{where} ({title}): DSH-07: proxy metric ({proxy}) — it covers everything behind the proxy. Use "
+                          "the service's metric; the proxy's dashboard goes in 'links'")
+            continue
+        marked = expr.replace("{{selector}}", 'service_selector="1"')
+        for metric, labels in lint_rules.selectors(marked):
+            text = " ".join(f'{k}{op}"{v}"' for k, (op, v) in labels.items())
+            ours = "service_selector" in labels or (allowed and allowed in text) or any(
+                op in ("=", "=~") and service.lower() in v.lower() for op, v in labels.values())
+            if not ours:
+                errors.append(f"{where} ({title}): DSH-07: {metric} is not filtered by the service; use {{{{selector}}}}, a "
+                              f"label with the service's name, or declare which label identifies its resource, e.g. "
+                              f"service_filter: queue=\"orders\"")
+                break
     return errors
 
 
@@ -238,31 +318,50 @@ def slo_queries(slo: Slo) -> Dict[str, str]:
     }
 
 
-def red_queries(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    inbound = cfg["inbound"]
-    m, route = inbound["metric"], inbound.get("route_label", "http_route")
-    sel = selector(cfg)
-    total = f"sum(rate({m}_count{{{sel}}}[$__rate_interval]))"
-    bucket = f"sum by (le) (rate({m}_bucket{{{sel}}}[$__rate_interval]))"
+def signal(cfg: Dict[str, Any], dep: Optional[Dict[str, Any]] = None) -> Signal:
+    """Convention defaults overridden by what the YAML entry gives. dep=None: inbound."""
+    entry = cfg["inbound"] if dep is None else dep
+    base = CONVENTIONS[cfg.get("convention", "otel")].get("inbound" if dep is None else str(dep.get("kind")))
+    base = base or Signal("", [], "")
+    if entry.get("route_label") and not entry.get("endpoint_labels"):       # older YAMLs
+        base = Signal(base.metric, [*base.endpoint_labels[:-1], str(entry["route_label"])], base.error_match, base.error_by)
+    return Signal(str(entry.get("metric") or base.metric), list(entry.get("endpoint_labels") or base.endpoint_labels),
+                  str(entry.get("error_match") or base.error_match), list(entry.get("error_by") or base.error_by))
+
+
+def endpoint_queries(sig: Signal, sel: str) -> Dict[str, str]:
+    """RED per endpoint: rate, error rate, p95 and p99."""
+    by = ", ".join(sig.endpoint_labels)
+    total = f"sum by ({by}) (rate({sig.metric}_count{{{sel}}}[$__rate_interval]))"
+    failed = f"sum by ({by}) (rate({sig.metric}_count{{{sel},{sig.error_match}}}[$__rate_interval]))"
+    buckets = f"sum by (le, {by}) (rate({sig.metric}_bucket{{{sel}}}[$__rate_interval]))"
     return {
-        "requests": f"topk(10, sum by ({route}) (rate({m}_count{{{sel}}}[$__rate_interval])))",
-        "errors": (f'sum by (error_type) (rate({m}_count{{{sel},error_type!=""}}[$__rate_interval]))'
-                   f" / ignoring(error_type) group_left {total}"),
-        "latency": {q: f"histogram_quantile({q}, {bucket})" for q in ("0.5", "0.95", "0.99")},
-        "heatmap": f"sum by (le) (increase({m}_bucket{{{sel}}}[$__rate_interval]))",
-        "slowest": (f"topk(10, histogram_quantile(0.95, sum by (le, {route}) "
-                    f"(rate({m}_bucket{{{sel}}}[$__range]))))"),
+        "requests": f"topk(10, {total})",
+        # "or total * 0": an endpoint without errors shows 0%, which is different from having no data
+        "errors": f"topk(10, ({failed} or {total} * 0) / {total})",
+        "p95": f"topk(10, histogram_quantile(0.95, {buckets}))",
+        "p99": f"topk(10, histogram_quantile(0.99, {buckets}))",
     }
+
+
+def inbound_selector(cfg: Dict[str, Any]) -> str:
+    return selector(cfg, f'{signal(cfg).endpoint_labels[-1]}=~"$route"')
+
+
+def red_queries(cfg: Dict[str, Any]) -> Dict[str, str]:
+    sig, sel = signal(cfg), inbound_selector(cfg)
+    by, m = ", ".join(sig.endpoint_labels), sig.metric
+    queries = endpoint_queries(sig, sel)
+    queries["heatmap"] = f"sum by (le) (increase({m}_bucket{{{sel}}}[$__rate_interval]))"
+    queries["slowest"] = f"topk(10, histogram_quantile(0.95, sum by (le, {by}) (rate({m}_bucket{{{sel}}}[$__range]))))"
+    if sig.error_by:
+        queries["error_types"] = (f"sum by ({', '.join(sig.error_by)}) "
+                                  f"(rate({m}_count{{{sel},{sig.error_match}}}[$__rate_interval]))")
+    return queries
 
 
 def dependency_queries(cfg: Dict[str, Any], dep: Dict[str, Any]) -> Dict[str, str]:
-    m = dep.get("metric") or DEP_METRICS[dep["kind"]]
-    sel = selector(cfg, str(dep.get("match") or ""))
-    return {
-        "errors": (f'sum(rate({m}_count{{{sel},error_type!=""}}[$__rate_interval]))'
-                   f" / sum(rate({m}_count{{{sel}}}[$__rate_interval]))"),
-        "p95": f"histogram_quantile(0.95, sum by (le) (rate({m}_bucket{{{sel}}}[$__rate_interval])))",
-    }
+    return endpoint_queries(signal(cfg, dep), selector(cfg, str(dep.get("match") or "")))
 
 
 def lint_expr(expr: str) -> List[str]:
@@ -289,7 +388,7 @@ def business_warnings(cfg: Dict[str, Any]) -> List[str]:
         for p in cfg.get(section) or []:
             if not isinstance(p, dict):
                 continue
-            exprs = [p.get("expr")] + [x.get("expr") for x in p.get("queries") or [] if isinstance(x, dict)]
+            exprs = panel_exprs(p)
             names = set()
             for expr in exprs:
                 for name in METRIC_REF.findall(str(expr or "").replace("{{selector}}", "")):
@@ -303,6 +402,61 @@ def business_warnings(cfg: Dict[str, Any]) -> List[str]:
                     f"link here (references/dashboards.md §7). If it is technical, add the prefix to "
                     f"'technical_prefixes'")
     return warnings
+
+
+def missing_series(cfg: Dict[str, Any], exposition: str) -> List[str]:
+    """What the dashboard queries and the application does not export (a panel that would be born empty)."""
+    families = lint_metrics.parse_exposition(exposition)
+    out = []
+    for name, dep in [("inbound", None)] + [(d["name"], d) for d in cfg.get("dependencies") or []]:
+        sig = signal(cfg, dep)
+        family = families.get(sig.metric)
+        if family is None:
+            out.append(f"{name}: {sig.metric} is not exported (no call yet, or not instrumented: DSH-08)")
+            continue
+        matchers = lint_rules.MATCHER.findall(str((dep or {}).get("match") or ""))
+        series = [x for x in family.series if all(op != "=" or x.get(k) == v for k, op, v in matchers)]
+        if not series:
+            out.append(f"{name}: no series of {sig.metric} with {dep['match']}")
+            continue
+        labels = [*sig.endpoint_labels, *(k for k, _, _ in lint_rules.MATCHER.findall(sig.error_match))]
+        absent = [x for x in dict.fromkeys(labels) if not any(x in one for one in series)]
+        if absent:
+            out.append(f"{name}: {sig.metric} has no label {', '.join(absent)}; it has {', '.join(sorted(series[0]))}")
+        if f"{sig.metric}_bucket" not in exposition:
+            out.append(f"{name}: {sig.metric} has no buckets: without a histogram there is no p95/p99 (MET-10)")
+    for section in ("saturation", "panels"):
+        for p in cfg.get(section) or []:
+            for expr in panel_exprs(p):
+                for metric, labels in lint_rules.selectors(expr.replace("{{selector}}", 'service_selector="1"')):
+                    base = re.sub(r"_(bucket|count|sum)$", "", metric)
+                    if "service_selector" in labels and metric not in families and base not in families:
+                        out.append(f"panel '{p.get('title')}': {metric} is not exported")
+    return out
+
+
+FEIGN = re.compile(r"@FeignClient\s*\(((?:[^()\"]|\"[^\"]*\")*)\)(?:\s|@\w+(?:\([^)]*\))?|public|internal)*interface\s+(\w+)")
+
+
+def feign_clients(path: str) -> List[Tuple[str, str]]:
+    """[(interface, client name)] of every Feign client in the code."""
+    out = []
+    for folder, dirs, names in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in lint_rules.SKIP_DIRS)
+        for n in sorted(names):
+            if n.endswith((".java", ".kt")):
+                with open(os.path.join(folder, n), encoding="utf-8", errors="replace") as fh:
+                    for args, interface in FEIGN.findall(fh.read()):
+                        name = re.search(r"\b(?:name|value)\s*=\s*\"([^\"]+)\"", args) or re.match(r"\s*\"([^\"]+)\"", args)
+                        out.append((interface, name.group(1) if name else ""))
+    return out
+
+
+def missing_clients(cfg: Dict[str, Any], path: str) -> List[str]:
+    text = " ".join(f"{d.get('name')} {d.get('match') or ''}" for d in cfg.get("dependencies") or []).lower()
+    return [f"DSH-08: Feign client {interface}{f' ({name})' if name else ''} is in the code and not in 'dependencies'"
+            for interface, name in feign_clients(path)
+            if interface.lower() not in text and not (name and re.search(rf"\b{re.escape(name.lower())}\b", text))]
 
 
 # --------------------------------------------------------------------------- dashboard (SDK)
@@ -413,8 +567,9 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
                      .datasource(common.DataSourceRef(type_val="grafana", uid="-- Grafana --"))
                      .enable(True).icon_color("blue")
                      .target(_TagsQuery(["deploy", service]))))
+    inbound = signal(cfg)
     if cfg.get("version_label"):
-        m = cfg["inbound"]["metric"]
+        m = inbound.metric
         base = f'{cfg["selector"]},{cfg["env_label"]}="$env"'
         d = d.with_variable(
             D.QueryVariable("version").label("Version").datasource(ds)
@@ -422,6 +577,13 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
             .refresh(dm.VariableRefresh.ON_TIME_RANGE_CHANGED)
             .include_all(True).all_value(".*").multi(True)
             .current(dm.VariableOption(text="All", value="$__all")))
+    route = inbound.endpoint_labels[-1]
+    d = d.with_variable(
+        D.QueryVariable("route").label("Endpoint").datasource(ds)
+        .query(f'label_values({inbound.metric}_count{{{cfg["selector"]},{cfg["env_label"]}="$env"}}, {route})')
+        .refresh(dm.VariableRefresh.ON_TIME_RANGE_CHANGED)
+        .include_all(True).all_value(".*").multi(True)
+        .current(dm.VariableOption(text="All", value="$__all")))
     for link in cfg.get("links") or []:
         d = d.link(D.DashboardLink(str(link["title"])).type(dm.DashboardLinkType.LINK)
                    .url(str(link["url"])).target_blank(True).keep_time(True))
@@ -451,47 +613,61 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
     else:
         warnings.append("no SLOs: the SLO row (mandatory in the default dashboard) was left out")
 
-    # Row 2 — inbound RED
+    # Row 2 — inbound RED per endpoint
+    def endpoint_panels(queries: Dict[str, str], sig: Signal, prefix: str, hints: Tuple[str, str, str],
+                        steps=None) -> List[Any]:
+        name = " ".join(f"{{{{{x}}}}}" for x in sig.endpoint_labels)
+        return [
+            ts(f"{prefix}Rate per endpoint", hints[0], "reqps", [q(queries["requests"], name)], w=8),
+            ts(f"{prefix}Error rate per endpoint", hints[1], "percentunit", [q(queries["errors"], name)], w=8),
+            ts(f"{prefix}Latency p95 / p99 per endpoint", hints[2], "s",
+               [q(queries["p95"], f"p95 {name}", "A", exemplar=True), q(queries["p99"], f"p99 {name}", "B")],
+               w=8, steps=steps, line=True),
+        ]
+
     rq = red_queries(cfg)
-    route = cfg["inbound"].get("route_label", "http_route")
     lat_steps = None
     if cfg["inbound"].get("latency_threshold") is not None:
         lat_steps = [(None, "green"), (float(cfg["inbound"]["latency_threshold"]), "red")]
-    d = d.with_row(row("Inbound (RED)"))
-    d = d.with_panel(ts("Requests by route (top 10)",
-                        "Sudden drop on every route = problem before the service (LB, DNS, client).",
-                        "reqps", [q(rq["requests"], f"{{{{{route}}}}}")], w=8))
-    d = d.with_panel(ts("Error rate by error.type",
-                        "A new error.type right after a deploy (blue annotation) = regression.",
-                        "percentunit", [q(rq["errors"], "{{error_type}}")], w=8))
-    d = d.with_panel(ts("Latency p50 / p95 / p99",
-                        "p99 above the line = latency SLO at risk. Click an exemplar to open the trace.",
-                        "s", [q(e, f"p{int(float(k) * 100)}", r, exemplar=True)
-                              for (k, e), r in zip(rq["latency"].items(), "ABC")],
-                        w=8, steps=lat_steps, line=True))
+    d = d.with_row(row("Inbound (RED per endpoint)"))
+    for p in endpoint_panels(rq, inbound, "", (
+            "Sudden drop on every endpoint = problem before the service (LB, DNS, client).",
+            "One endpoint rising alone = localized regression; all of them = dependency or resource.",
+            "p99 above the line = latency SLO at risk. Click an exemplar to open the trace."), lat_steps):
+        d = d.with_panel(p)
+    if "error_types" in rq:
+        d = d.with_panel(ts("Errors by type", "A new type right after a deploy (blue annotation) = regression.", "reqps",
+                            [q(rq["error_types"], " ".join(f"{{{{{x}}}}}" for x in inbound.error_by))], w=8))
     hm = sdk["heatmap"].Panel().calculate(False).with_target(
         q(rq["heatmap"], "{{le}}").format(pm.PromQueryFormat.HEATMAP))
     d = d.with_panel(finish(hm, "Latency distribution",
-                            "Two bands (bimodal) = two paths, e.g. cached and uncached.", "s", 12))
+                            "Two bands (bimodal) = two paths, e.g. cached and uncached.", "s", 8))
     tb = sdk["table"].Panel().with_target(
         q(rq["slowest"], f"{{{{{route}}}}}").instant().format(pm.PromQueryFormat.TABLE))
-    d = d.with_panel(finish(tb, "Slowest routes (p95 over the period)",
-                            "A new route at the top after a deploy = localized regression.", "s", 12))
+    d = d.with_panel(finish(tb, "Slowest endpoints (p95 over the period)",
+                            "A new endpoint at the top after a deploy = localized regression.", "s", 8))
 
-    # Row 3 — dependencies (critical ones first)
+    # Row 3 — one row per outbound client (critical ones first). RED per endpoint is mandatory (DSH-08), so what does
+    # not fit in the panel budget starts collapsed instead of being left out.
     deps = sorted(cfg.get("dependencies") or [], key=lambda dep: not dep.get("critical"))
-    if deps:
-        d = d.with_row(row("Outbound dependencies"))
-        for dep in deps:
-            dq = dependency_queries(cfg, dep)
-            tag = " (critical)" if dep.get("critical") else ""
-            d = d.with_panel(ts(f"{dep['name']}{tag} — error rate",
-                                "Errors in a critical dependency together with inbound errors = probable cause.",
-                                "percentunit", [q(dq["errors"], "error")], h=6))
-            d = d.with_panel(ts(f"{dep['name']}{tag} — p95 latency",
-                                "Dependency slow before the service becomes slow.", "s",
-                                [q(dq["p95"], "p95", exemplar=True)], h=6))
-    else:
+    budget = MAX_PANELS - panel_count - sum(len(cfg.get(x) or []) for x in ("saturation", "panels"))
+    for i, dep in enumerate(deps):
+        before = panel_count
+        panels = endpoint_panels(dependency_queries(cfg, dep), signal(cfg, dep), f"{dep['name']} — ", (
+            "Drop with stable inbound = open circuit breaker or cache; rise = retries.",
+            "Errors here together with inbound errors = probable cause.",
+            "Dependency slow before the service becomes slow."))
+        r = row(f"Outbound: {dep['name']}{' (critical)' if dep.get('critical') else ''}")
+        if dep.get("critical") and 3 * (i + 1) <= budget:
+            d = d.with_row(r)
+            for p in panels:
+                d = d.with_panel(p)
+        else:
+            for p in panels:
+                r = r.with_panel(p)
+            d = d.with_row(r.collapsed(True))
+            panel_count = before
+    if not deps:
         warnings.append("no dependencies: fill in 'dependencies' from coverage.md")
 
     # Rows 4 and 5 — saturation and specific panels
@@ -520,8 +696,8 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
                 d = d.with_panel(finish(tb, p["title"], p["description"], p["unit"], w))
 
     if panel_count > MAX_PANELS:
-        warnings.append(f"DSH-01: {panel_count} panels (maximum ~{MAX_PANELS}); move non-critical "
-                        f"dependencies or specific panels to component dashboards with a link")
+        warnings.append(f"DSH-01: {panel_count} panels (maximum ~{MAX_PANELS}); move "
+                        f"specific panels to component dashboards with a link")
     sdk_warning = _sdk_version_warning()
     if sdk_warning:
         warnings.append(sdk_warning)
@@ -550,6 +726,11 @@ def _strip_placement(dash: Dict[str, Any]) -> None:
         item.pop("placement", None)
     for item in (dash.get("annotations") or {}).get("list") or []:
         item.pop("placement", None)
+
+
+def all_panels(dash: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Panels, including the ones inside collapsed rows."""
+    return [x for p in dash.get("panels") or [] for x in [p, *(p.get("panels") or [])]]
 
 
 def render(dash: Dict[str, Any]) -> str:
@@ -581,6 +762,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--slo", action="append", help="OpenSLO file (repeatable); default: 'slos' field of the YAML")
     ap.add_argument("--out", help="output file; default: <YAML dir>/grafana/<uid>.json")
     ap.add_argument("--check", action="store_true", help="does not write; exits with 1 if the versioned JSON is out of date")
+    ap.add_argument("--metrics", metavar="FILE|URL", help="/metrics or /actuator/prometheus: checks that every metric and label exists")
+    ap.add_argument("--scan", metavar="DIR", help="source code: checks that every Feign client has its row")
     ap.add_argument("--stdout", action="store_true", help="prints the JSON instead of writing it")
     args = ap.parse_args(argv)
 
@@ -588,6 +771,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg = load_config(args.config)
         slos, warnings = load_slos(_slo_paths(cfg, args.config, args.slo))
         warnings += business_warnings(cfg)
+        if args.scan:
+            warnings += missing_clients(cfg, args.scan)
+        if args.metrics:
+            warnings += missing_series(cfg, lint_metrics.read_exposition(args.metrics))
+        elif not args.check:
+            print("note: metrics and labels not checked against the application; use --metrics <file or URL of /metrics>",
+                  file=sys.stderr)
         result = build(cfg, slos)
     except (ConfigError, obs_yaml.YamlError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -617,7 +807,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as fh:
         fh.write(text)
-    n = sum(1 for p in result.dashboard.get("panels", []) if p.get("type") != "row")
+    n = sum(1 for p in all_panels(result.dashboard) if p.get("type") != "row")
     print(f"{'UPDATE' if current else 'CREATE'} {out} ({n} panels)")
     return 0
 

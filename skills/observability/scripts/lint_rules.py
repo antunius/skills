@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""SLO and alert linter for the observability skill — no external dependencies.
+"""SLO, alert and dashboard linter for the observability skill — no external dependencies.
 
     python lint_rules.py observability/                       # SLOs, rules and coverage.md in the folder
     python lint_rules.py observability/ --summary             # + one row per SLO: journey, source, operation, alert
     python lint_rules.py observability/slo/checkout.yaml monitoring/rules/ [--format json]
 
-Reads OpenSLO and Sloth SLOs, Prometheus rules (files or PrometheusRule) and Grafana-managed rules, following
+Reads OpenSLO and Sloth SLOs, Prometheus rules (files or PrometheusRule), Grafana-managed rules and Grafana dashboards (JSON), following
 recording rules down to the source metric. Files in other formats are ignored. Checks:
 
   SLO-06  SLO for the whole service: a transport metric (http_*, rpc_*, messaging_*…) without a route, operation or
@@ -14,6 +14,8 @@ recording rules down to the source metric. Files in other formats are ignored. C
   ALR-10  alert on a proxy metric that is not an identified complement (label signal_source: proxy), that is a burn
           rate, or that covers every backend behind the proxy
   ALR-11  SLO without a burn rate alert
+  DSH-07  dashboard panel on a proxy metric, or on a metric without any filter (the whole application)
+  DSH-08  service dashboard without rate, error rate and latency per endpoint, inbound or outbound
   ALR-02  alert without runbook_url or team · ALR-04  burn rate page without a minimum traffic volume
 
 IDs are from references/anti-patterns.md. Exit code 1 if there is an error, 0 otherwise (warnings do not fail).
@@ -74,7 +76,15 @@ class Alert:
 
 
 @dataclass
+class Dashboard:
+    name: str
+    panels: List[Tuple[str, str]]       # (title, query)
+    location: str
+
+
+@dataclass
 class Project:
+    dashboards: List[Dashboard] = field(default_factory=list)
     slos: List[Slo] = field(default_factory=list)
     alerts: List[Alert] = field(default_factory=list)
     records: Dict[str, str] = field(default_factory=dict)
@@ -148,6 +158,21 @@ def _read_coverage(text: str, path: str, project: Project) -> None:
                 project.uncovered.append((cells[0], path))
 
 
+def _read_dashboard(text: str, path: str, project: Project) -> None:
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return
+    doc = _map(doc).get("dashboard", doc)       # export of the HTTP API
+    panels = _map(doc).get("panels")
+    if not isinstance(panels, list) or not _map(doc).get("title"):
+        return
+    flat = [x for p in panels if isinstance(p, dict) for x in [p, *(p.get("panels") or [])]]
+    project.dashboards.append(Dashboard(str(doc["title"]), [
+        (str(p.get("title") or "?"), str(t["expr"])) for p in flat for t in p.get("targets") or []
+        if isinstance(t, dict) and t.get("expr")], path))
+
+
 def load_project(paths: List[str]) -> Tuple[Project, List[Finding]]:
     project, findings, files = Project(), [], []
     for p in paths:
@@ -156,12 +181,15 @@ def load_project(paths: List[str]) -> Tuple[Project, List[Finding]]:
             continue
         for folder, dirs, names in os.walk(p):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-            files += [os.path.join(folder, n) for n in sorted(names) if n.endswith((".yaml", ".yml")) or n == "coverage.md"]
+            files += [os.path.join(folder, n) for n in sorted(names) if n.endswith((".yaml", ".yml", ".json")) or n == "coverage.md"]
     for path in files:
         with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
         if path.endswith(".md"):
             _read_coverage(text, path, project)
+            continue
+        if path.endswith(".json"):
+            _read_dashboard(text, path, project)
             continue
         relevant = re.search(r"^\s*(kind:\s*[\"']?SLO|slos:|groups:)", text, re.M)
         if not relevant:
@@ -200,7 +228,8 @@ def expand(expr: str, records: Dict[str, str], depth: int = 0) -> str:
 def selectors(expr: str) -> List[Tuple[str, Dict[str, Tuple[str, str]]]]:
     """[(metric, {label: (operator, value)})], including metrics without braces."""
     out = [(m.group(1), {k: (op, v) for k, op, v in MATCHER.findall(m.group(2))}) for m in SELECTOR.finditer(expr)]
-    rest = re.sub(r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)", " ", _unquote(SELECTOR.sub(" ", expr)))
+    rest = re.sub(r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)", " ", 
+                  re.sub(r"\[[^\]]*\]|\$\{?\w+\}?", " ", _unquote(SELECTOR.sub(" ", expr))))
     return out + [(name, {}) for name in BARE.findall(rest) if "_" in name and not name.startswith("group_")]
 
 
@@ -309,6 +338,49 @@ def lint_alert(alert: Alert) -> List[Finding]:
     return out
 
 
+def _red_gaps(exprs: List[str]) -> List[str]:
+    """Signals missing from the per-endpoint RED: a query only counts if it groups by an operation label."""
+    def grouped(e: str) -> bool:
+        return any(snake(x.strip()) in OPERATION_LABELS for g in re.findall(r"\bby\s*\(([^)]*)\)", e) for x in g.split(","))
+    per_endpoint = [e for e in exprs if grouped(e)]
+    ratio = [e for e in per_endpoint if "/" in _unquote(e)]
+    return [name for name, ok in (
+        ("rate", any("_count" in e and e not in ratio for e in per_endpoint)), ("error rate", bool(ratio)),
+        ("latency percentile", any("histogram_quantile" in e for e in per_endpoint))) if not ok]
+
+
+def _services(dash: Dashboard) -> set:
+    return {v for _, e in dash.panels for _, labels in selectors(e) for k, (op, v) in labels.items()
+            if k in ("job", "application", "app", "service", "service_name") and "$" not in v}
+
+
+def lint_dashboard(dash: Dashboard, project: Project) -> List[Finding]:
+    out: List[Finding] = []
+    records = project.records
+    # overview + debug of the same service complement each other
+    siblings = [d for d in project.dashboards if d is not dash and _services(d) & _services(dash)]
+    expanded = [(title, expand(e, records)) for title, e in dash.panels]
+    for title, expr in expanded:
+        proxy = is_proxy(expr, dash.name)
+        if proxy:
+            out.append(Finding(ERROR, "DSH-07", f"{dash.name} / {title}", f"proxy metric ({proxy}): it covers everything "
+                               "behind the proxy; use the service's metric", dash.location))
+        elif any(TRANSPORT.match(m) and not labels for m, labels in selectors(expr)):
+            out.append(Finding(ERROR, "DSH-07", f"{dash.name} / {title}", "metric without any filter: it adds up every "
+                               "service", dash.location))
+    everything = expanded + [(t, expand(e, records)) for d in siblings for t, e in d.panels]
+    for side, rx in (("inbound", r"\b(http_server|rpc_server|grpc_server)_"), ("outbound", r"\b(http_client|rpc_client|feign)_")):
+        exprs = [e for _, e in expanded if re.search(rx, _unquote(e))]
+        gaps = _red_gaps([e for _, e in everything if re.search(rx, _unquote(e))])
+        if exprs and gaps:
+            out.append(Finding(ERROR, "DSH-08", dash.name, f"{side} without {', '.join(gaps)} per endpoint", dash.location))
+    if any(re.search(r"\bhttp_server_", e) for _, e in expanded) and not any(
+            re.search(r"\b(http_client|rpc_client|feign|db_client|messaging|spring_kafka)", e) for _, e in everything):
+        out.append(Finding(WARNING, "DSH-08", dash.name, "no outbound panel; if the service calls anything (Feign, HTTP, "
+                           "database, queue), its RED per endpoint is missing", dash.location))
+    return out
+
+
 def _clauses(alert: Alert) -> List[str]:
     return re.split(r"\band\b(?:\s+(?:on|ignoring)\s*\([^)]*\))?", " and ".join(alert.exprs))
 
@@ -331,6 +403,8 @@ def lint(project: Project) -> List[Finding]:
         findings += lint_slo(slo, project)
     for a in project.alerts:
         findings += lint_alert(a)
+    for d in project.dashboards:
+        findings += lint_dashboard(d, project)
     for point, path in project.uncovered:
         findings.append(Finding(ERROR, "SLO-06", point, "critical entry point without its own SLO", path))
     return findings
@@ -363,7 +437,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     findings += lint(project)
     findings.sort(key=lambda f: (f.severity != ERROR, f.code, f.target))
     errors = sum(1 for f in findings if f.severity == ERROR)
-    counts = {"slos": len(project.slos), "alerts": len(project.alerts)}
+    counts = {"slos": len(project.slos), "alerts": len(project.alerts), "dashboards": len(project.dashboards)}
     if args.format == "json":
         print(json.dumps({"errors": errors, "warnings": len(findings) - errors, **counts,
                           "findings": [asdict(f) for f in findings]}, ensure_ascii=False, indent=2))
@@ -372,7 +446,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(summary_table(project) + "\n")
         for f in findings:
             print(f.text())
-        print(f"\n{counts['slos']} SLO(s) and {counts['alerts']} alert(s) read" +
+        print(f"\n{counts['slos']} SLO(s), {counts['alerts']} alert(s) and {counts['dashboards']} dashboard(s) read" +
               ("" if any(counts.values()) else " — nothing was validated; check the path"))
         print(f"{errors} error(s), {len(findings) - errors} warning(s)")
     return 1 if errors else 0

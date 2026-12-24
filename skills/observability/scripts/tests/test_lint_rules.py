@@ -140,6 +140,39 @@ class TestLintRules(unittest.TestCase):
         self.assertIn(("orders", "SLO-07"), f)
         self.assertNotIn(("orders", "ALR-11"), f)
 
+    def dashboard(self, title="orders — overview", **exprs):
+        panels = [{"title": k, "targets": [{"expr": v}]} for k, v in exprs.items()]
+        write(os.path.join(self.tmp, "%d.json" % len(os.listdir(self.tmp))), json.dumps({"title": title, "panels": panels}))
+
+    def test_dashboard_on_the_proxy_or_without_a_filter(self):
+        self.dashboard(Traffic="sum(rate(haproxy_frontend_http_requests_total[5m]))", All="sum(rate(http_requests_total[5m]))")
+        self.assertEqual({("orders — overview / Traffic", "DSH-07"), ("orders — overview / All", "DSH-07")}, self.lint())
+
+    def test_the_proxy_dashboard_is_allowed(self):
+        self.dashboard(title="HAProxy", Traffic="sum(rate(haproxy_frontend_http_requests_total[5m]))")
+        self.assertEqual(set(), self.lint())
+
+    def test_dashboard_without_red_per_endpoint(self):
+        m, by = 'rate(http_server_requests_seconds_%s{application="orders"}[5m])', "sum by (method, uri) (%s)"
+        self.dashboard(Rate=by % (m % "count"), Latency="histogram_quantile(0.95, sum by (le) (%s))" % (m % "bucket"),
+                       Pay="sum(rate(http_client_requests_seconds_count{application=\"orders\"}[5m]))")
+        project, _ = lint_rules.load_project([self.tmp])
+        messages = " | ".join(f.message for f in lint_rules.lint(project))
+        self.assertIn("inbound without error rate, latency percentile per endpoint", messages)
+        self.assertIn("outbound without rate, error rate, latency percentile per endpoint", messages)
+        # the debug dashboard of the same service completes the inbound; the outbound is still missing
+        self.dashboard(title="orders — debug", Errors=(by % (m % "count")) + " / " + (by % (m % "count")),
+                       Latency="histogram_quantile(0.95, sum by (le, method, uri) (%s))" % (m % "bucket"))
+        project, _ = lint_rules.load_project([self.tmp])
+        messages = " | ".join(f.message for f in lint_rules.lint(project))
+        self.assertNotIn("inbound", messages)
+        self.assertIn("outbound without", messages)
+
+    def test_example_dashboard_is_clean(self):
+        project, _ = lint_rules.load_project([os.path.join(TEMPLATES, "grafana-dashboard.json")])
+        self.assertEqual([], lint_rules.lint(project))
+        self.assertEqual(1, len(project.dashboards))
+
     def test_cli(self):
         write(os.path.join(self.tmp, "slo.yaml"), slo())
         write(os.path.join(self.tmp, "helm.yaml"), "groups:\n  {{- range .Values.x }}\n  - a: [\n")
