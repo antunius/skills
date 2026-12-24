@@ -80,7 +80,7 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
   4. **Update `audit.md`** with the result: proven, held or not tested. Reprioritize by the numbers.
   5. **Tear the environment down** and offer the `fix` for the proven ones. `audit` does not fix code without being asked.
 - **Deliverable:** `resilience/audit.md`; if it ran, also scenarios and reports as in `inject`.
-- **Multi-step flows** ("what if step 7 of 10 fails?"): for each endpoint, listener or job with two or more external effects, fill in the template's per-step table and go through "Other long-flow scenarios" in `references/faults/consistency.md`. The scanner does not follow `@Async`, Spring events or reflective calls: read the code.
+- **Multi-step flows** ("what if step 7 of 10 fails?"): for each endpoint, listener or job with two or more external effects, fill in the template's per-step table and go through "Other long-flow scenarios" in `references/faults/consistency.md`. `python scripts/scan_risks.py <repo> --flows` lists the steps in order, with the store and the transaction of each one, including Spring events and lists of handlers. It does not follow reflective calls nor warns that `@Async` work outlives the message's commit: read the code.
 - **Checklist:** [ ] every exit point inventoried · [ ] every multi-step flow with an owner for each failure · [ ] each finding confirmed in the code · [ ] business invariants listed · [ ] top 3 with a proposed experiment scenario · [ ] each of the top 3 executed, or with the reason why not · [ ] `up.sh`, `test.sh`, `down.sh` and `README.md` in the project, tested · [ ] environment torn down.
 
 ### `inject`
@@ -140,11 +140,12 @@ Templates in `templates/` are models: copy them to the project and fill them in,
    ```
    resilience/
    ├── README.md   up.sh   test.sh   down.sh   .gitignore   # bring up, test, tear down
-   ├── bin/chaos.py   bin/res_yaml.py                       # runner copied from the skill
+   ├── bin/chaos.py   bin/flow_plan.py   bin/res_yaml.py      # runner copied from the skill
    ├── audit.md
    ├── docker-compose.chaos.yaml   toxiproxy.json   wiremock/mappings/
    ├── docker-compose.app.yaml     Dockerfile.chaos (+ .dockerignore)   seed.sql
    ├── scenarios/<fault>.yaml      # input of chaos.py, versioned
+   ├── flows/<flow>.yaml           # long flow, step by step; generates scenarios/<flow>/
    ├── experiments/YYYY-MM-DD-<target>.md
    └── gamedays/YYYY-MM-DD.md
    ```
@@ -161,6 +162,7 @@ Templates in `templates/` are models: copy them to the project and fill them in,
 | `Dockerfile.chaos`, `Dockerfile.chaos.dockerignore` | `resilience/` | project without a Dockerfile that compiles on its own |
 | `application-chaos.yaml` | `src/main/resources/application-chaos.yaml` | point the app to the proxy, Chaos Monkey |
 | `scenarios/*.yaml` | `resilience/scenarios/` | `inject`, `verify`, `postmortem` |
+| `flows/*.yaml` | `resilience/flows/` | flow with several steps: one failure per step |
 | `experiment-report.md` | `resilience/experiments/YYYY-MM-DD-<target>.md` | every experiment |
 | `resilience4j.application.yaml` | merge into `application.yaml` | `fix` with Resilience4j |
 | `patterns/*` (idempotency, inbox, outbox, saga) | `src/main/...` + SQL migration | `fix` for business rules/consistency |
@@ -169,9 +171,10 @@ Templates in `templates/` are models: copy them to the project and fill them in,
 
 Scripts (Python 3.9+ standard library only; they use PyYAML if installed). Common contract: `--format text|json|markdown`, `--output FILE`, exit **0** ok, **1** findings/hypothesis refuted, **2** invalid input or no-go.
 
-- `python scripts/scan_risks.py <repo>` — heuristic scan of Java/Kotlin and `application*.{yml,yaml,properties}`: clients without a timeout, retry without idempotency, dual write, several remote effects without a saga, remote write in a transaction or loop, swallowed error, listener without dedupe/DLT, commit before the effect, check-then-act, read-modify-write without `@Version`, POST without an idempotency key, liveness with a dependency, missing graceful shutdown, Redis/Hikari without a timeout. `--fail-on high|medium|low`. Every finding is a hypothesis: confirm it in the code.
+- `python scripts/scan_risks.py <repo>` — heuristic scan of Java/Kotlin and `application*.{yml,yaml,properties}`: clients without a timeout, retry without idempotency, dual write, several remote effects without a saga, writes to several databases/stores in one flow, remote write in a transaction or loop, swallowed error, listener without dedupe/DLT, commit before the effect, check-then-act, read-modify-write without `@Version`, POST without an idempotency key, liveness with a dependency, missing graceful shutdown, Redis/Hikari without a timeout. `--fail-on high|medium|low`. `--flows` prints, instead of the findings, the inventory of listeners, write endpoints and jobs with two or more writes, step by step. Every finding is a hypothesis: confirm it in the code.
 - `python scripts/chaos.py scenario validate <scenario.yaml>` — checks hypothesis, abort, invariants and maturity without touching anything.
 - `python scripts/chaos.py scenario run <scenario.yaml>` — baseline (steady state) → go/no-go → injects (Toxiproxy, WireMock, Docker, Chaos Monkey, Kafka through kcat/docker, command) → concurrent load with automatic abort → **undoes everything** (`finally`) → checks assertions and invariants. `--dry-run` shows the plan. Asynchronous flow (202 + worker): `hold_after_load_s` keeps the fault after the load, and `timeout_s` on a `command` invariant allows waiting more than 60 s. A target outside localhost requires `maturity: L3+` and `--allow-remote` — **only pass this flag with explicit confirmation from the user**.
+- `python scripts/chaos.py flow validate|expand <flow.yaml>` — turns the description of a long flow into one scenario per step and failure, plus crash, duplicate, commit error and long outage (`--level full` for more). Refuses a step without a failure or a `skip: <reason>`. Verdicts include `SILENT SUCCESS`: an effect is missing and nothing shows it (`references/injectors.md` §9).
 - `python scripts/chaos.py toxic list|add|remove|reset` — manual control of Toxiproxy.
 - Tests: `python3 -m unittest discover -s scripts/tests`.
 

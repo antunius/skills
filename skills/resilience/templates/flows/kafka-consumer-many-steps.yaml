@@ -1,0 +1,96 @@
+# A long flow: a consumer that writes to several places in sequence. Copy to resilience/flows/<name>.yaml and adjust.
+#   python3 resilience/bin/chaos.py flow validate resilience/flows/<name>.yaml
+#   ./resilience/test.sh --flow <name>                    # generates and runs one scenario per step and failure
+# One entry per step printed by `scan_risks.py <repo> --flows`, in the same order. A step that will not be tested stays here
+# with `skip: <reason>`: it shows up as a pending item in the report instead of disappearing.
+# How each failure is injected: references/injectors.md
+
+name: order-fulfillment            # lowercase, digits and '-'; prefix of the generated scenarios
+target: http://localhost:8080
+key: text                          # text | uuid | number: type of the business key. Each scenario uses its own {key}
+
+trigger:
+  type: kafka                      # kafka | http (http: method, path, body, headers)
+  topic: orders.placed
+  via: docker:chaos-kafka
+  broker: localhost:9092
+  message_key: "{key}"
+  value: {orderId: "{key}", customerId: "{key}", sku: "SKU-1", quantity: 2, total: 150.0}
+
+# Where the steps write. Copy container, user and database from the compose files.
+stores:
+  orders:
+    kind: postgres
+    container: chaos-postgres
+    user: app
+    database: app
+    proxy: postgres                # Toxiproxy proxy; used by steps without `table`
+  ledger:
+    kind: postgres
+    container: chaos-postgres
+    user: app
+    database: ledger
+  points:
+    kind: proxy                    # anything behind Toxiproxy: Redis, Mongo, S3, SMTP, Elasticsearch
+    proxy: redis
+  payment:
+    kind: http
+    proxy: payment
+    wiremock: http://localhost:8089
+    method: POST
+    path: /charges                 # regular expression
+    # contains: "{key}"            # what identifies the call in the body, URL or headers
+    # idempotency_header: Idempotency-Key      # calls with the same value count as one effect
+    # error_body: {status: "ERROR"}            # how THIS partner reports an error inside a 200
+
+# effect: how many times the step was applied for {key}. SQL for postgres, a shell command that prints a number for proxy.
+# http needs none: WireMock's journal is counted.
+steps:
+  - name: order
+    store: orders
+    table: orders                  # fails only this step, even when others use the same database
+    effect: "select count(*) from orders where id = '{key}'"
+  - name: charge
+    store: payment
+    critical: true                 # also runs the failures of --level full
+  - name: ledger
+    store: ledger
+    table: ledger_entry
+    effect: "select count(*) from ledger_entry where order_id = '{key}'"
+  - name: points
+    store: points
+    # A value that accumulates: divide by what one application adds.
+    effect: "echo $(( $(docker exec chaos-redis redis-cli get points:{key} | grep . || echo 0) / 150 ))"
+  - name: complete
+    store: orders
+    table: orders
+    trigger_when: "new.status = 'COMPLETED'"     # tells apart two steps on the same table
+    effect: "select count(*) from orders where id = '{key}' and status = 'COMPLETED'"
+  # - name: email
+  #   store: smtp
+  #   accessory: true              # may be missing, but must not stop the other steps
+  #   effect: "..."
+  # - name: report
+  #   store: orders
+  #   skip: "materialized view refreshed by the database, not by the app"
+
+# Where a failure of this flow shows up. An effect missing without any of them = SILENT SUCCESS.
+failure_visible:
+  - dlt: orders.placed.dlt
+  # - lag: fulfillment             # consumer group: the message is still pending
+  # - {sql: "select count(*) from orders where id = '{key}' and status in ('PENDING', 'FAILED')", store: orders}
+  # - {command: "...", name: "alert fired"}
+
+# How the flow says it finished. With an effect missing, this also means SILENT SUCCESS.
+success: {sql: "select count(*) from orders where id = '{key}' and status = 'COMPLETED'", store: orders}
+
+crash:                             # `crash: null` if the app is not in a container
+  container: chaos-app
+  after: charge                    # dies between this step and the next one; the next one must have `table` or `proxy`
+
+timing:
+  hold_s: 10                       # how long each failure lasts
+  settle_s: 45                     # wait for redelivery after the recovery; larger than the consumer's whole backoff
+  outage_s: 60                     # long outage: longer than all the retries together
+  hang_s: 15                       # how long a "hung" database takes; larger than the app's query timeout
+  # max_poll_interval_s: 300       # with --level full, tests a flow slower than max.poll.interval.ms
