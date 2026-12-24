@@ -213,6 +213,18 @@ Kafka consumers stop on context shutdown and commit what they completed; an effe
 
 ## 10. Tests that reproduce the failure
 
+Use the cheapest level that still proves the failure:
+
+| Level | What runs | Proves | Does not prove |
+|---|---|---|---|
+| **Component** — `templates/tests/FlowStepFailureTest.java`, seconds, no Docker | the class that runs the steps, with in-memory fakes; the HTTP client with `MockRestServiceServer` | swallowed error, error or nothing inside a 200, order of the steps | transaction, commit, redelivery, driver |
+| **Integration** — `templates/tests/FlowStepFailureIT.java`, Testcontainers | the app, Kafka, the databases, Redis, WireMock, Toxiproxy | error in one step with real redelivery, rollback that covers one database, error on the commit, lost response, dead letter topic, duplicate | death of the process |
+| **Docker** — `resilience/test.sh --flow` | the whole environment | crash and deploy midway, long outage | — |
+
+- **`@KnownFailure`** (`templates/tests/KnownFailure.java`): documents a proven failure that is not fixed yet. While the assertion fails, the test shows up as skipped, with the reason; when it passes, it fails until the mark is removed; an error that is not an assertion always fails. Run it once without the mark, to see it fail for the right reason. Never mark the test without a failure.
+- **Prove that the failure hit the step** before checking the effects, and not through an assertion: a failure that was not injected would look like a known failure.
+- **Names and plugins:** `*Test` runs in Surefire (`mvn test`), `*IT` in Failsafe (`mvn verify`). Without the `maven-failsafe-plugin` in the pom (or a suite of its own in Gradle), the ITs **never run** and nobody notices. Spring Boot's parent configures the goals; declaring the plugin is enough.
+- **Dependencies:** `awaitility` and `org.testcontainers:{junit-jupiter,kafka,postgresql,toxiproxy}`. `org.testcontainers.kafka.KafkaContainer`, for the `apache/kafka` image, needs 1.20 or later: with an older Spring Boot, raise the `testcontainers.version` property. In 2.x the artifacts are called `testcontainers-kafka` and so on, and the container classes change package.
 - **Network/dependency failure:** `templates/FaultInjectionIT.java` (Toxiproxy + WireMock + Postgres through Testcontainers).
 - **Concurrency/duplication:** N threads firing the same operation at the same time, released by a `CountDownLatch`, and an assertion on the **invariant** (count in the database), not on the status:
 ```java

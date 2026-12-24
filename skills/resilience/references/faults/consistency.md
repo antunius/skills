@@ -101,7 +101,7 @@ The order becomes: compensable → point of no return → retriable. Just reorde
 | Situation | What to use |
 |---|---|
 | All the steps can go to the same database | one transaction with the inbox; nothing else |
-| The other stores accept a unique key | idempotent write per step (`unique (message_id, step)`, upsert by key, `SET` instead of `INCR`) and let the redelivery repeat everything |
+| The other stores accept a unique key | idempotent write per step (`unique (message_id, step)`, upsert by key, `SET` instead of `INCR`) and let the redelivery repeat everything: `templates/patterns/idempotent-steps/` |
 | A step is expensive or cannot repeat | inbox + progress per step: before each step check whether it is done, and record it in the **same** database and transaction as the step's effect |
 | A step can be left for later | outbox in the first database; another consumer applies the step |
 | A step can be refused, or has to be undone | saga (`templates/patterns/saga/`) |
@@ -110,7 +110,7 @@ Reordering helps: what may be refused first, what cannot be undone last, and the
 
 **Common mistake when applying it:** `ChainedTransactionManager` or a second `@Transactional` seen as atomic (a crash between the two commits still splits them); recording the progress in a database other than the one of the effect (the crash falls between the two); an inbox in the first database that commits before the others (the redelivery is ignored and the flow stays halfway); `INCR` or `insert` without a key in a step that repeats; XA for a store that does not support it.
 
-**How to verify:** all the scenarios of the flow `HELD`: each effect exactly once after failure, crash and redelivery, and no `SILENT SUCCESS`.
+**How to verify:** all the scenarios of the flow `HELD`: each effect exactly once after failure, crash and redelivery, and no `SILENT SUCCESS`. Keep it proven with one test per step (`java-spring.md` §10). `RES-CONS-06` and `RES-CONS-02` keep showing up after an idempotent-steps fix: the scanner counts writes and does not see that they can be repeated. Close them with the tests and the scenarios, not with the scanner.
 
 ## Unknown result and failing compensation
 
