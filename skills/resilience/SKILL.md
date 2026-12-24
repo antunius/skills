@@ -79,10 +79,11 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
   3. **Leave scripts ready and run through them.** Copy `templates/local/` and the runner to `resilience/` (`references/environment.md` §3) and run the 3 scenarios with `resilience/test.sh`: this way the next run does not depend on this skill. A risk that cannot be proven like this is marked as not tested, with the reason.
   4. **Make every step of each long flow fail, not a sample.** Confirm the `--flows` inventory in the code, write `resilience/flows/<flow>.yaml` from `templates/flows/` with all the steps in order and run `resilience/test.sh --flow <flow>`. A step that cannot be tested keeps its line with `skip: <reason>` and goes to the report as an open item: it never disappears. Several flows: start with the one that moves money or stock and say which ones are left.
   5. **Update `audit.md`** with the result: proven, held or not tested. Reprioritize by the numbers; `SILENT SUCCESS` goes above a visible error.
-  6. **Tear the environment down** and offer the `fix` for the proven ones. `audit` does not fix code without being asked.
+  6. **Offer to turn each proven failure into a test** in `src/test`, marked `@KnownFailure` (`templates/tests/`, levels in `references/java-spring.md` §10). The test describes the right behavior, so it documents the failure without breaking the build, and it asks to have the mark removed once the failure is fixed. Write them if the request already asks for tests.
+  7. **Tear the environment down** and offer the `fix` for the proven ones. `audit` does not fix code without being asked.
 - **Deliverable:** `resilience/audit.md`; if it ran, also scenarios and reports as in `inject`.
 - **Multi-step flows** ("what if step 7 of 10 fails?"): for each long flow, fill in the template's per-step table (failure injected and result included) and go through "Several databases in the same consumer" and "Other long-flow scenarios" in `references/faults/consistency.md`. `--flows` lists the steps in order, with the store and the transaction of each one, including Spring events and lists of handlers. It does not follow reflective calls nor warns that `@Async` work outlives the message's commit: read the code.
-- **Checklist:** [ ] every exit point inventoried · [ ] every multi-step flow with an owner for each failure · [ ] each finding confirmed in the code · [ ] business invariants listed · [ ] top 3 with a proposed experiment scenario · [ ] each of the top 3 executed, or with the reason why not · [ ] steps tested/total stated for each long flow, with the reason for each step left out · [ ] `up.sh`, `test.sh`, `down.sh` and `README.md` in the project, tested · [ ] environment torn down.
+- **Checklist:** [ ] every exit point inventoried · [ ] every multi-step flow with an owner for each failure · [ ] each finding confirmed in the code · [ ] business invariants listed · [ ] top 3 with a proposed experiment scenario · [ ] each of the top 3 executed, or with the reason why not · [ ] steps tested/total stated for each long flow, with the reason for each step left out · [ ] each proven failure with a test, or offered, or with the reason why there is none · [ ] `up.sh`, `test.sh`, `down.sh` and `README.md` in the project, tested · [ ] environment torn down.
 
 ### `inject`
 - **Typical requests:** "simulate the database going down", "I want to see what happens with slow shipping", "test a duplicate message".
@@ -93,6 +94,11 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
 ### `fix`
 - **Typical requests:** "how do I fix this?", "apply a circuit breaker", "avoid duplicate charges".
 - **Steps:** symptom from the experiment → pattern in `references/faults/<domain>.md` → "when NOT to use" in `references/patterns.md` → implement with `references/java-spring.md` and `templates/patterns/` → integration test (`templates/FaultInjectionIT.java`) that fails before and passes after.
+- **Cycle for a failure proven in Docker,** one at a time:
+  1. write the test in the cheapest level that still proves it (`references/java-spring.md` §10) and run it **without** the mark: it has to fail for the same reason seen in Docker. If it passes, the test is wrong;
+  2. fix. Steps that can simply be repeated: `templates/patterns/idempotent-steps/`. Steps that may be refused after another one that has to be undone: `templates/patterns/saga/`;
+  3. remove `@KnownFailure` if it was there; the test now passes, and the ones without a failure still pass;
+  4. repeat the same scenario in Docker (`verify`) and update the table in `audit.md`. Never loosen an assertion to make it pass: what is still failing stays marked, with the reason.
 - **Done, in a flow with several external effects** (with or without the template):
   - every call that may repeat **sends** a stable key per step; "the partner should deduplicate by id" is a question to ask, not a protection;
   - the listener only writes inbox + initial state; the remote calls run outside it and outside a transaction;
@@ -166,7 +172,8 @@ Templates in `templates/` are models: copy them to the project and fill them in,
 | `flows/*.yaml` | `resilience/flows/` | flow with several steps: one failure per step |
 | `experiment-report.md` | `resilience/experiments/YYYY-MM-DD-<target>.md` | every experiment |
 | `resilience4j.application.yaml` | merge into `application.yaml` | `fix` with Resilience4j |
-| `patterns/*` (idempotency, inbox, outbox, saga) | `src/main/...` + SQL migration | `fix` for business rules/consistency |
+| `tests/*` (`KnownFailure`, `FlowStepFailureTest`, `FlowStepFailureIT`) | `src/test/java/...` | failure of a step in a long flow, found in Docker |
+| `patterns/*` (idempotency, idempotent steps, inbox, outbox, saga) | `src/main/...` + SQL migration | `fix` for business rules/consistency |
 | `FaultInjectionIT.java` | `src/test/java/...` | every `fix` |
 | `gameday.md`, `maturity.md` | `resilience/gamedays/` | `gameday` |
 

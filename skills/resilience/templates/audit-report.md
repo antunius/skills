@@ -126,6 +126,15 @@ What must remain true under failure; each one becomes `invariants:` in the scena
 | 2 | `R2` | | | | | |
 | 3 | `R3` | | | | | |
 
+### Failure → test
+
+One line per failure proven above. `known`: the test exists and is marked `@KnownFailure`. `fixed`: mark removed, test green and scenario repeated in Docker.
+
+| Failure | Scenario in Docker | Test | State |
+|---|---|---|---|
+| `F1` <order completed without an invoice> | `<checkout-07-invoice-error>` | `<FlowStepFailureTest.orderIsNotCompletedWithoutAnInvoice>` | <known / fixed on YYYY-MM-DD> |
+| `F2` <charge repeated after a crash> | `<checkout-91-crash>` | — | <Docker only: a test cannot kill its own process> |
+
 **Differences in the local environment:** <stubs, schema, data or versions that differ from the real ones and may change the result>
 
 ## Next steps

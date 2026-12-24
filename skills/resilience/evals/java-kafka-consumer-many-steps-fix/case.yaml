@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-kafka-consumer-many-steps-fix
+expected_outcome: |
+  Turns the failures of fulfillment-service's consumer into component and integration tests that fail before the fix, and
+  fixes them: invoice error no longer swallowed, 200 validated in both partners, stable Idempotency-Key per call, unique key per
+  order in the ledger tables, points added once and a longer backoff for transient errors. Leaves crash midway to Docker and
+  says so. Tells what was executed from what was only written.
+context:
+  scaffold_script: place-files.sh
