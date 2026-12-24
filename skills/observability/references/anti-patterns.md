@@ -1,6 +1,6 @@
 # Anti-pattern catalog
 
-**Single source** of the anti-patterns; the other references only cite the IDs. Used by the `audit` mode as a checklist: walk through it by category, record each finding with ID, severity, `file:line` and fix in the report (`templates/audit-report.md` → `observability/audits/YYYY-MM-DD.md`). Read only the categories relevant to the project.
+**Single source** of the anti-patterns; the other references only cite the IDs. Used by the `audit` mode as a checklist: walk through it by category, record each finding with ID, severity, `file:line` and fix in the report (`templates/audit-report.md` → `observability/audits/YYYY-MM-DD.md`). The `audit` goes through **all** categories; one that does not apply to the project (e.g. `LLM` without an LLM) gets a line saying so in the report. The other modes read only the categories they need.
 
 ## Severity
 

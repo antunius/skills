@@ -1,0 +1,12 @@
+schema_version: "1.1"
+name: java-audit-naming-slo-haproxy
+expected_outcome: |
+  Runs only the audit and saves the report in observability/audits/, without changing code, SLOs, alerts or dashboards. The
+  report has an inventory with every custom metric (ordersCreated, orders.declined, orders.payment.duration) and a verdict
+  on each tag: userId (cardinality and format), paymentMethod x payment_method (same concept, two spellings), Reason,
+  salesChannel (behind a constant); names the required tags that are missing or could not be verified (service.version,
+  environment); flags the single SLO for the whole service and proposes the journeys; flags the alerts and the panel on
+  HAProxy metrics, including the one behind the recording rule, with the service's query; and flags that the two Feign
+  clients have no rate, errors and latency per endpoint on the dashboard.
+context:
+  scaffold_script: place-files.sh

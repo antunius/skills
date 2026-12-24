@@ -17,7 +17,20 @@
 2. <…>
 3. <…>
 
-**Not verified:** <e.g. unused metrics (`CST-01`) — no access to the backend; real cardinality — estimated from the code>
+**What was read:** <n> metrics (<n> in the code, <n> in `/metrics`), <n> tags, <n> SLOs, <n> alerts, <n> dashboards.
+
+**Not verified:** <by name: `http.server.requests` — required tags, application was not running (`lint_metrics.py --exposition http://localhost:8080/actuator/prometheus`); unused metrics (`CST-01`) — no access to the backend>
+
+## Metric and tag inventory
+
+One row per metric, **including the ones that are ok** (`lint_metrics.py --scan <src> --inventory`, completed by hand). None may be left without a verdict.
+
+| Metric | Type | Unit | Where | Tags present | Tags missing | Nonstandard tags | Verdict |
+|---|---|---|---|---|---|---|---|
+| `orders.created` | counter | `{order}` | `src/orders/Metrics.java:42` | `payment.method`, `userId` | — | `userId` (`ATR-03`, `MET-01`) | fix: remove `userId` |
+| `http.server.requests` | timer | s | auto-instrumentation | `method`, `uri`, `status`, `outcome`, `exception` | `service.version` (`ATR-05`) | — | fix |
+
+**Same concept, different spellings:** <`paymentMethod` × `payment_method` — files>
 
 ## Findings
 
@@ -44,6 +57,28 @@
 | ID | Where | Finding | Fix |
 |---|---|---|---|
 | | | | |
+
+## SLOs and alerts per journey
+
+One row per **critical journey** (not per file found), completed from `lint_rules.py --summary`.
+
+| Journey | Endpoint / consumer | SLO | Source metric | Burn rate alert | Problem |
+|---|---|---|---|---|---|
+| place an order | `POST /orders` | — | — | — | no SLO of its own; `orders-availability` covers the whole service (`SLO-06`) |
+
+**Alerts and dashboards on proxy metrics:** <alert or panel — metric — service query that replaces it>
+
+## RED per endpoint
+
+| Endpoint (inbound or client) | Metric | Rate | Errors | p95/p99 | Gap |
+|---|---|:-:|:-:|:-:|---|
+| `PaymentClient POST /v1/charges` (Feign) | `http.client.requests` | ❌ | ❌ | ❌ | on no dashboard (`DSH-08`) |
+
+## Categories checked
+
+| Category | Result |
+|---|---|
+| MET · ATR · ERR · LOG · TRC · SLO · ALR · DSH · COL · CST · FE · ASY · LLM | <one row each: n findings, "no findings" or "not applicable: reason"> |
 
 ## Coverage
 

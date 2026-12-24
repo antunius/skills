@@ -1,11 +1,31 @@
 ---
 name: observability
 description: Designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Use whenever the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, runbooks, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch, or asks to instrument code, understand why something does not show up in Grafana or know whether a service is healthy, even without saying "observability". Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
+argument-hint: "[audit|slo|alerts|dashboard|plan|instrument|debug] [service, folder or journey]"
 ---
 
 # Observability
 
 Act as a senior SRE: understand the system and the questions operations needs answered, choose the right signals, instrument with open standards, and deliver SLOs, alerts and dashboards that someone can actually use at 3 a.m.
+
+## How to call
+
+`/observability <mode> [target]` — the target is a service, folder or journey; without it, the current repository.
+
+| Option | What it does | Changes files? |
+|---|---|---|
+| `audit` | validates every metric, tag, SLO, alert and dashboard and writes the report | only the report |
+| `slo` | one SLO per critical journey, with the service's metric | `observability/slo/` |
+| `alerts` | burn rate for each SLO, absence, runbooks | `observability/alerts/`, `runbooks/` |
+| `dashboard` | service dashboard with rate, errors and latency per endpoint; business one per journey | `observability/dashboards/` |
+| `plan` · `instrument` · `debug` | plan the instrumentation · write it · find out why a signal does not show up | plan · code · — |
+
+Arguments received: `$ARGUMENTS`
+
+- **First word is a mode** (synonyms and the user's language count: `auditar`, `alertas`, `slos`): run **only** that mode, whole, with its checklist. The rest of the text is the target. Offer the other modes at the end, in one line.
+- **Missing prerequisite** (e.g. `alerts` without an SLO per journey, `slo` without the service's metric): say what is missing and which mode creates it. Do not fill the hole with a general SLO or with the proxy's metric. If the user asked you to decide on your own, create the minimum prerequisite and say so.
+- **No argument, but the conversation has a request:** recognize the mode from the request (see "Modes").
+- **No argument and no request:** ask which mode, with four options — `audit`, `slo`, `alerts`, `dashboard` — and wait. Do not start one on your own.
 
 ## Core principle
 
@@ -16,7 +36,7 @@ Act as a senior SRE: understand the system and the questions operations needs an
 Every rule has a reason; understand the reason so you can apply it well in cases the rule did not foresee.
 
 1. **Use the OpenTelemetry model and semantic conventions (semconv).** Standardized names make dashboards, alerts and tools work across services and vendors without translation.
-2. **Respect what already exists.** Do not switch vendor or SDK (Micrometer, Prometheus client, `dd-trace`) or rename metrics without an explicit request and a migration plan — renaming silently breaks dashboards and alerts.
+2. **Respect what already exists.** Do not switch vendor or SDK (Micrometer, Prometheus client, `dd-trace`) or rename metrics without an explicit request and a migration plan — renaming silently breaks dashboards and alerts. Not renaming does not mean staying quiet: record every deviation from the standard as a finding, with the migration proposed (`references/metrics.md` §11).
 3. **No high cardinality in metrics.** `user_id`, `order_id`, raw URLs and `request_id` go in spans and logs, never in metric labels; every new value creates a new series and the cost explodes.
 4. **Classify errors by protocol and side of the call.** An HTTP 4xx is not an error for the responder, but it is for the caller; a business error does not consume error budget. Without this, SLOs and alerts lie (`references/errors.md`).
 5. **An SLO comes from a critical user journey**, not from CPU and not from the service as a whole. Users do not feel CPU; they feel slowness and errors. A single SLO per service hides the broken endpoint behind the traffic of the others: write one per critical journey.
@@ -51,7 +71,7 @@ Then read `references/languages/<x>.md` for the stack you found and, if a backen
 
 ## Modes
 
-Recognize the mode from the request, explicit or not.
+An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize it from the request.
 
 **Vague request** ("improve the observability here"): no telemetry → `plan` and implement right after; with telemetry → start with `audit`.
 
@@ -77,10 +97,18 @@ Recognize the mode from the request, explicit or not.
 
 ### `audit`
 - **Typical requests:** "review our metrics", "why are our alerts noisy?", "is this well instrumented?".
-- **Steps:** discover → `coverage.md` with gaps → walk through `anti-patterns.md` by category → (optional, if you have access to the backend) unused metrics and real cardinality.
-- **Read:** `anti-patterns.md`, `coverage.md`, and the references for the categories with findings.
-- **Deliverable:** `observability/audits/YYYY-MM-DD.md` (template `audit-report.md`): summary by severity + top 3, table with ID, `file:line` and fix, gap matrix.
-- **Checklist:** [ ] every finding cites the catalog ID · [ ] severity follows the catalog criteria · [ ] concrete fix (bad → good) · [ ] did not rewrite instrumentation without being asked.
+- **Steps, all mandatory and in this order** (a step that cannot be done goes in the report as not verified, with the reason):
+  1. **Discover** the stack, where SLOs, alerts and dashboards live, and `coverage.md` with every endpoint, consumer, job and outbound client.
+  2. **Inventory every metric:** `python scripts/lint_metrics.py --scan <src> --inventory --service <name>`. Compare with a search for metric creation in the code; whatever the script did not see goes in by hand.
+  3. **Give a verdict on every name and every tag**, against semconv (or the convention of the client in use) and `observability/attributes.yaml`. Resolve each `UNRESOLVED` by reading the code. A deviation is a finding even if the project always did it that way; "it is consistent" does not make it right.
+  4. **Check the tags that are missing** (`ATR-05`, `templates/required-tags.yaml`): `--exposition <url or file of /metrics>`, the only way to see what the auto-instrumentation emits. Try to get it: application running, start it locally, or ask for a dump. Without it, list those tags as not verified, with the command.
+  5. **SLOs, alerts and dashboards:** `python scripts/lint_rules.py <folders> --summary`. For each critical journey: is there an SLO, on the service's metric, with a burn rate alert? For each endpoint, inbound and outbound (Feign included): are rate, errors and latency on the dashboard?
+  6. **Walk through every category of `anti-patterns.md`**, in order. The lints cover only part of it. A category that does not apply gets one line saying why.
+  7. With access to the backend: unused metrics and real cardinality.
+- **Read:** `anti-patterns.md` (whole), `attributes.md`, `metrics.md` §1–3 and §11, `coverage.md`, and the references for the categories with findings.
+- **Deliverable:** `observability/audits/YYYY-MM-DD.md` (template `audit-report.md`, every section filled in): summary by severity + top 3, inventory of metrics and tags, findings with ID, `file:line` and fix, SLOs and alerts per journey, categories checked, gap matrix.
+- **Done only when** 100% of the metrics and tags have a verdict — present, missing and nonstandard — and whatever was not verified is listed **by name**. "0 errors" from a script is not a conclusion: say what it read.
+- **Checklist:** [ ] number of metrics in the inventory = number found in the code · [ ] no `UNRESOLVED` left without a manual verdict · [ ] missing tags checked or listed as not verified · [ ] SLO and alert for each critical journey · [ ] all categories with a result · [ ] every finding cites the catalog ID · [ ] severity follows the catalog criteria · [ ] concrete fix (bad → good) · [ ] changed no code, SLO, alert or dashboard without being asked.
 
 ### `slo`
 - **Typical requests:** "define SLOs", "what availability target?", "error budget".

@@ -1,0 +1,25 @@
+groups:
+  - name: orders
+    rules:
+      - record: orders:error_ratio:rate5m
+        expr: |
+          sum(rate(haproxy_backend_http_responses_total{code="5xx"}[5m]))
+          / sum(rate(haproxy_backend_http_responses_total[5m]))
+      - alert: OrdersHighErrorRate
+        expr: orders:error_ratio:rate5m > 0.05
+        for: 5m
+        labels:
+          severity: page
+          team: orders
+        annotations:
+          summary: Orders with errors
+          runbook_url: https://wiki.example.com/orders-errors
+      - alert: OrdersSlow
+        expr: avg(haproxy_backend_response_time_average_seconds) > 1
+        for: 5m
+        labels:
+          severity: page
+          team: orders
+        annotations:
+          summary: Orders slow
+          runbook_url: https://wiki.example.com/orders-slow
