@@ -102,6 +102,7 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
 - **Done, in a flow with several external effects** (with or without the template):
   - every call that may repeat **sends** a stable key per step; "the partner should deduplicate by id" is a question to ask, not a protection;
   - the listener only writes inbox + initial state; the remote calls run outside it and outside a transaction;
+  - the listener's retry window covers the outage the business wants to survive: `FixedBackOff(1000, 2)` gives up after 2 s, and an ordinary restart of a partner sends the orders to the DLT. Once the steps can be repeated, widen it (`KafkaErrorHandlerExample.java`), or say the current window in seconds and ask;
   - a permanent refusal has a destination at **every** step: compensate the previous ones, or be unable to happen after the point of no return. Nothing retries forever;
   - attempts are limited, and whatever exhausts them becomes a visible state with an alert;
   - an accessory step (e-mail, push) neither blocks nor takes down the flow;
