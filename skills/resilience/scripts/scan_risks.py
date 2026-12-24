@@ -22,7 +22,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -69,6 +69,8 @@ FIX = {
     "batch": "Progress per item + idempotent key per item — references/faults/consistency.md (Partial batch)",
     "swallow": "Propagate the error or write a pending/failed state — references/faults/consistency.md "
                "(Error swallowed in the middle of the flow)",
+    "multi-store": "Inbox + progress per step with an idempotent key, reordering, outbox or saga; @Transactional covers a "
+                   "single database — references/faults/consistency.md (Failure in the middle of a flow)",
     "acks": "acks=all + enable.idempotence=true in the producer — references/java-spring.md §4",
 }
 
@@ -125,9 +127,75 @@ LOOP = re.compile(r"\bfor\s*\(|\.\s*forEach\s*(?:\(|\{)")
 HANDLED_CATCH = re.compile(
     r"\bthrow\b|\breturn\b|\bcontinue\b|\.\s*save\w*\s*\(|\bset\w*(?:Status|Estado)\w*\s*\(|"
     r"pendent|pending|falh\w*\s*\(|fail\w*\s*\(|compensa|estorn|refund|outbox|reagend|retry", re.I)
+# Where a step writes: type of the field → store. Types that are not here and end in Client/Gateway count as HTTP.
+STORE_TYPES = [(re.compile(rx), kind) for rx, kind in (
+    (r"^(?:NamedParameter)?Jdbc(?:Template|Operations|Client|AggregateTemplate)$|^EntityManager$|^DSLContext$|^R2dbcEntityTemplate$",
+     "database"),
+    (r"^(?:Reactive)?Mongo(?:Template|Operations)$", "mongo"),
+    (r"^(?:String|Reactive\w*)?RedisTemplate$|^RedisOperations$|^Redisson\w*Client$", "redis"),
+    (r"^(?:Reactive)?Elasticsearch\w*(?:Template|Operations|Client)$|^RestHighLevelClient$|^OpenSearchClient$", "elasticsearch"),
+    (r"^(?:S3\w*Client|AmazonS3|S3Template|S3Operations|MinioClient)$", "s3"),
+    (r"^(?:Cassandra\w*(?:Template|Operations)|CqlSession|CqlTemplate)$", "cassandra"),
+    (r"^DynamoDb\w*(?:Client|Template|Table)$|^AmazonDynamoDB$", "dynamodb"),
+    (r"^(?:Java)?MailSender$", "mail"),
+    (r"^(?:Reactive)?Kafka(?:Template|Operations|Producer)\w*$|^StreamBridge$|^RabbitTemplate$|^AmqpTemplate$|^SqsTemplate$|"
+     r"^SqsClient$|^SnsClient$|^SnsTemplate$", "messaging"))]
+REPO_TYPE = re.compile(r"(?:Repository|Repo|Dao|DAO)$")
+STORE_WRITE = re.compile(
+    r"^(?:save|insert|update|upsert|delete|remove|persist|merge|batchUpdate|index|bulk|put|upload|copy|send|convertAndSend|"
+    r"publish|write|store|set|add|increment|decrement|expire|execute)", re.I)
+# fluent APIs: the verb that writes comes later in the same statement (jdbc.sql(..).update(), redis.opsForValue().set(..))
+CHAIN_WRITE = re.compile(
+    r"\.\s*(?:update|execute|set\w*|put\w*|add|increment|decrement|leftPush\w*|rightPush\w*|remove|delete|insert|save|"
+    r"apply|first|all|upsert)\s*\(")
+CHAIN_START = re.compile(r"^(?:sql|opsFor\w*|boundValueOps|boundHashOps|boundListOps|boundSetOps|boundZSetOps|update|insert\w*|delete\w*|get\w+)$")
+NOT_A_WRITE = re.compile(r"^(?:flush|lock|clear|refresh|detach|to[A-Z]|of$|map[A-Z]?|equals|hashCode|stream|createQuery)")
+FLOW_ENTRY = re.compile(r"@(KafkaListener|KafkaHandler|RabbitListener|SqsListener|Scheduled|PostMapping|PutMapping|PatchMapping|"
+                        r"DeleteMapping)\b")
+EVENT_LISTENER = re.compile(r"@(?:Transactional)?EventListener\b")
+COLLECTION_FIELD = r"\b(?:List|Collection|Set|Iterable|ObjectProvider|Optional)\s*<\s*(?:\?\s*extends\s+)?(\w+)(?:\s*<[^<>]*>)?\s*>\s+%s\b"
+COLLECTION_FIELD_KT = r"\b%s\s*:\s*(?:List|Collection|Set|Iterable)\s*<\s*(?:out\s+)?(\w+)"
+# Inserting and ignoring the duplicate is the idempotency idiom, not a swallowed error.
+DUPLICATE_CATCH = re.compile(r"DuplicateKey|DataIntegrityViolation|ConstraintViolation|OptimisticLock")
+HONEST_FALLBACK = re.compile(
+    r"\bthrow\b|pend|fail|falh|unavailable|indispon|degrad|estimat|estimad|outbox|enqueue|retry|reagend|"
+    r"Optional\s*\.\s*empty|return\s+(?:false|null)\b", re.I)
 KEYWORDS = {"if", "for", "while", "switch", "catch", "synchronized", "return", "new", "else", "try", "do",
             "throw", "super", "this", "when", "assert"}
 BAD_LIVENESS = {"db", "redis", "kafka", "rabbit", "mongo", "diskspace"}
+
+
+@dataclass
+class FlowStep:
+    """One write of a flow, in execution order."""
+    label: str            # e.g. StockRepository.save
+    store: str            # database, database:ledgerTm, mongo, redis, http, ...
+    file: str
+    line: int
+    via: str = ""         # methods it went through from the entry point
+    transaction: str = ""   # transactional method that covers it ("" = none)
+    swallowed: bool = False   # its error dies in a catch
+    loop: bool = False
+
+
+@dataclass
+class Flow:
+    entry: str
+    trigger: str
+    file: str
+    line: int
+    steps: List[FlowStep]
+    durable: bool = False     # goes through a persisted saga / workflow engine
+
+    def units(self) -> int:
+        """How many separate commits: writes to one database in one transaction are a single unit."""
+        grouped, alone = set(), 0
+        for st in self.steps:
+            if st.store.startswith("database") and st.transaction:
+                grouped.add((st.store, st.transaction))
+            else:
+                alone += 1
+        return len(grouped) + alone
 
 
 @dataclass
@@ -511,7 +579,7 @@ class Scanner:
                 self.entities[e.name] = e
             self.repos.update(find_repositories(src))
             self.locked.update(locked_finders(src))
-        for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_listeners,
+        for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_multi_store_flow, self.r_listeners,
                      self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_cache,
                      self.r_kafka_acks):
             rule()
@@ -792,9 +860,9 @@ class Scanner:
                              f"{meth.name}(): remote write ({sites[order[0]][0]}) inside @Transactional — the "
                              "rollback does not undo it, and the pool connection is held while the dependency responds",
                              "remote-tx", conf)
-                self._loop_and_swallow(src, meth, sites, conf)
+                self._loop(src, meth, sites, conf)
 
-    def _loop_and_swallow(self, src: SourceFile, meth: Method, sites: Dict[int, Tuple[str, bool]], conf: str) -> None:
+    def _loop(self, src: SourceFile, meth: Method, sites: Dict[int, Tuple[str, bool]], conf: str) -> None:
         body = meth.masked_body
         if not IDEMPOTENCY.search(meth.body):
             for m in LOOP.finditer(body):
@@ -813,24 +881,268 @@ class Scanner:
                              f"{meth.name}(): remote write ({sites[hit][0]}) inside a loop — if item N fails, the "
                              "previous ones have already been applied and redoing the batch repeats them", "batch", conf)
                     break
+    @staticmethod
+    def _swallowing(meth: Method) -> List[Tuple[int, int, int]]:
+        """(start, end, catch position) of each try whose catch hides the error."""
+        out, body = [], meth.masked_body
         for m in re.finditer(r"\btry\b[^{]*\{", body):
             end = match_brace(body, m.end() - 1)
-            hit = next((p for p in sorted(sites) if m.end() <= p <= end), None)
-            if hit is None:
-                continue
             pos = end + 1
             while True:
                 c = re.match(r"\s*catch\s*\([^)]*\)\s*\{", body[pos:])
                 if not c:
                     break
                 cend = match_brace(body, pos + c.end() - 1)
-                if not HANDLED_CATCH.search(meth.body[pos + c.end():cend]):
-                    self.add("RES-CONS-05", MEDIUM, src.rel, meth.line_of(pos + c.start() + len(c.group(0)) - len(c.group(0).lstrip())),
-                             f"{meth.name}(): error from {sites[hit][0]} swallowed in the catch — the flow goes on as if the step "
-                             "had succeeded; acceptable only for an accessory step, never for payment or stock",
-                             "swallow", MEDIUM)
+                if not HANDLED_CATCH.search(meth.body[pos + c.end():cend]) and not DUPLICATE_CATCH.search(c.group(0)):
+                    out.append((m.end(), end, pos + len(c.group(0)) - len(c.group(0).lstrip())))
                     break
                 pos = cend + 1
+        return out
+
+    # ---- flow step by step (every write, whatever the store)
+    def _store_of(self, src: SourceFile, typ: Optional[str], var: str, name: str, statement: str) -> Optional[str]:
+        """Store written by `var.name(...)`, or None if it is not a write to a known store."""
+        kind = next((k for rx, k in STORE_TYPES if typ and rx.match(typ)), None)
+        if kind:
+            if READ_VERB.match(name) and not CHAIN_START.match(name) or NOT_A_WRITE.match(name):
+                return None
+            writes = STORE_WRITE.match(name) or (CHAIN_START.match(name) and CHAIN_WRITE.search(statement))
+            if not writes:
+                return None
+            return f"database:{var}" if kind == "database" and self.multi_db else kind
+        if typ and (typ in self.repos or typ in self.repo_store or REPO_TYPE.search(typ)):
+            if READ_VERB.match(name) or NOT_A_WRITE.match(name):
+                return None
+            return self.repo_store.get(typ, "database")
+        return None
+
+    def _index_stores(self) -> None:
+        """Which store each repository belongs to; with more than one database, by the @Enable…Repositories package."""
+        by_package: List[Tuple[str, str]] = []
+        beans = 0
+        for src in self.sources:
+            beans += len(re.findall(r"@Bean\b[^;{}]*?\b(?:Hikari)?DataSource\s+\w+\s*\(", src.masked))
+            for m in re.finditer(r"@Enable(?:Jpa|Jdbc|R2dbc)Repositories\s*\(", src.masked):
+                args = src.text[m.end() - 1:match_brace(src.masked, m.end() - 1, "(", ")") + 1]
+                ref = re.search(r"(?:transactionManagerRef|entityManagerFactoryRef|jdbcOperationsRef|entityOperationsRef)"
+                                r"\s*=\s*\"([^\"]+)\"", args)
+                own = re.search(r"\bpackage\s+([\w.]+)", src.masked)
+                packages = re.findall(r"\"([a-z][\w.]*\.[\w.]*)\"", args) or ([own.group(1)] if own else [])
+                by_package += [(pkg, ref.group(1) if ref else "") for pkg in packages]
+        self.multi_db = beans > 1 or len({ref for _, ref in by_package}) > 1
+        self.repo_store: Dict[str, str] = {}
+        for src in self.sources:
+            package = re.search(r"\bpackage\s+([\w.]+)", src.masked)
+            pkg = package.group(1) if package else ""
+            for m in re.finditer(r"\binterface\s+(\w+)([^{;]*)", src.masked):
+                parents = m.group(2)
+                head = src.masked[header_start(src.masked, m.start(), 0):m.start()]
+                if re.search(r"@Mapper\b", head) and "ibatis" in src.masked:       # MyBatis; MapStruct uses the same name
+                    self.repo_store[m.group(1)] = "database"
+                kind = next((k for token, k in (("Mongo", "mongo"), ("Elasticsearch", "elasticsearch"), ("Redis", "redis"),
+                                                ("Cassandra", "cassandra"), ("Dynamo", "dynamodb")) if token in parents), None)
+                if kind:
+                    self.repo_store[m.group(1)] = kind
+                elif self.multi_db:
+                    match = max(((p, ref) for p, ref in by_package if pkg == p or pkg.startswith(p + ".")),
+                                key=lambda x: len(x[0]), default=None)
+                    if match and match[1]:
+                        self.repo_store[m.group(1)] = f"database:{match[1]}"
+
+    def _fan_out(self, src: SourceFile, meth: Method) -> List[Tuple[int, str, List[Tuple[SourceFile, Method]], bool]]:
+        """Calls that _callees does not see: Spring events, lists of handlers and method references.
+
+        Returns (position, name, targets, all of them run?).
+        """
+        out, body = [], meth.masked_body
+        for m in re.finditer(r"\.\s*publishEvent\s*\(\s*(?:new\s+(\w+)|(\w+)\s*(\(?))", body):
+            typ = m.group(1) or (m.group(2) if m.group(3) and m.group(2)[:1].isupper() else self._var_type(src, m.group(2)))
+            if typ:
+                out.append((m.start(), f"event {typ}", self.event_listeners.get(typ, []), True))
+        items: Dict[str, str] = {}                              # loop variable → element type
+        for m in re.finditer(r"\bfor\s*\(\s*(?:final\s+)?(?:(\w+)(?:<[^>]*>)?\s+)?(\w+)\s*(?::|in\b)\s*(?:this\s*\.\s*)?(\w+)", body):
+            elem = self._element_type(src, m.group(3))
+            if elem:
+                items[m.group(2)] = elem
+        for m in re.finditer(r"\b(\w+)\s*(?:\.\s*stream\s*\(\s*\)\s*)?\.\s*(?:forEach\w*|ifAvailable|ifPresent)\s*[({]\s*\(?\s*(\w+)\s*\)?\s*->", body):
+            elem = self._element_type(src, m.group(1))
+            if elem:
+                items[m.group(2)] = elem
+        for var, elem in items.items():
+            for m in re.finditer(r"\b" + re.escape(var) + r"\s*\.\s*(\w+)\s*\(", body):
+                targets = [(s, x) for s in self.types.get(elem, []) + self.impls.get(elem, []) for x in s.methods if x.name == m.group(1)]
+                if targets:
+                    out.append((m.start(), f"{elem}.{m.group(1)}", targets, True))
+        for m in re.finditer(r"\b(\w+)\s*::\s*(\w+)", body):
+            var, name = m.groups()
+            typ = None if var == "this" else self._var_type(src, var)
+            if var == "this":
+                targets = [(src, x) for x in src.methods if x.name == name and x is not meth]
+            elif typ:
+                targets = [(s, x) for s in self.types.get(typ, []) + self.impls.get(typ, []) for x in s.methods if x.name == name]
+            else:
+                continue
+            if targets:
+                out.append((m.start(), f"{typ or 'this'}.{name}", targets, False))
+        return out
+
+    @staticmethod
+    def _element_type(src: SourceFile, var: str) -> Optional[str]:
+        m = re.search(COLLECTION_FIELD % re.escape(var), src.masked) or re.search(COLLECTION_FIELD_KT % re.escape(var), src.masked)
+        return m.group(1) if m else None
+
+    def _steps(self, src: SourceFile, meth: Method, via: Tuple[str, ...] = (), tx: str = "",
+               seen: Tuple[int, ...] = (), top: Optional[Dict[int, List[FlowStep]]] = None) -> List[FlowStep]:
+        """Every write reached from the method, in order. `top` receives the steps by position in this body."""
+        if len(seen) > 6 or id(meth) in seen:
+            return []
+        body, seen = meth.masked_body, seen + (id(meth),)
+        if self._transactional(src, meth) and (not tx or "REQUIRES_NEW" in (meth.annotation("Transactional") or "")):
+            tx = f"{src.rel}:{meth.line}"
+        path = " → ".join(via)
+        found: Dict[int, List[FlowStep]] = {}
+
+        def leaf(pos: int, label: str, store: str) -> None:
+            found[pos] = [FlowStep(label, store, src.rel, meth.line_of(pos), path, tx)]
+
+        def nested(pos: int, name: str, targets: List[Tuple[SourceFile, Method]], every: bool) -> None:
+            runs = [self._steps(s, t, via + (name,), tx, seen) for s, t in targets]
+            steps = [st for run in runs for st in run] if every else max(runs, key=len, default=[])
+            if steps and pos not in found:
+                found[pos] = steps
+
+        for m in REMOTE_WRITE_ANY.finditer(body):
+            leaf(m.start(), re.sub(r"\s+", "", m.group(0)).strip(".(") or "http", "http")
+        for m in MSG_SEND.finditer(body):
+            leaf(m.start(), re.sub(r"\s+", "", m.group(0)).strip("("), "messaging")
+        for pos, typ, name, targets in self._callees(src, meth):
+            if pos in found:
+                continue
+            label = f"{typ}.{name}" if typ else name
+            end = body.find(";", pos)
+            var = re.match(r"\w+", body[pos:]).group(0)
+            if var == "this":
+                var = re.match(r"this\s*\.\s*(\w+)", body[pos:]).group(1)
+            store = self._store_of(src, typ, var, name, body[pos + len(var):end if end >= 0 else len(body)])
+            if store:
+                leaf(pos, label, store)
+            elif typ in self.client_ops:
+                if self.client_ops[typ].get(name):
+                    leaf(pos, label, "http")
+            elif targets:
+                nested(pos, label, targets, False)
+            elif typ and REMOTE_NAME.search(typ) and not HTTP_LIB_TYPE.match(typ) and not READ_VERB.match(name) \
+                    and not any(rx.match(typ) for rx, _ in STORE_TYPES):
+                leaf(pos, label, "http")
+        for pos, name, targets, every in self._fan_out(src, meth):
+            nested(pos, name, targets, every)
+        hidden = self._swallowing(meth)
+        loops = [(m.start(), match_brace(body, m.end() - 1, body[m.end() - 1], ")" if body[m.end() - 1] == "(" else "}"))
+                 for m in re.finditer(r"\.\s*forEach\s*[({]", body)]
+        for m in re.finditer(r"\b(?:for|while)\s*\(", body):
+            close = match_brace(body, m.end() - 1, "(", ")")
+            block = re.match(r"\s*\{", body[close + 1:])
+            stop = match_brace(body, close + block.end()) if block else body.find(";", close)
+            loops.append((m.start(), stop if stop >= 0 else len(body)))
+        fan = {pos for pos, _, _, every in self._fan_out(src, meth) if every}
+        out: List[FlowStep] = []
+        for pos in self._drop_exclusive(body, found):
+            for st in found[pos]:
+                out.append(replace(st, swallowed=st.swallowed or any(a <= pos <= b for a, b, _ in hidden),
+                                   loop=st.loop or (pos not in fan and any(a <= pos <= b for a, b in loops))))
+        if top is not None:
+            top.update(found)
+        return out
+
+    def _index_events(self) -> None:
+        self.event_listeners: Dict[str, List[Tuple[SourceFile, Method]]] = {}
+        for src in self.sources:
+            for meth in src.methods:
+                if not EVENT_LISTENER.search(meth.header):
+                    continue
+                sig = re.search(r"\b" + re.escape(meth.name) + r"\s*\((.*)\)", meth.header, re.S)
+                args = sig.group(1) if sig else ""
+                types = set(re.findall(r"(\w+)\s*(?:\.\s*class|::\s*class)", meth.header)) | \
+                    set(re.findall(r"\b([A-Z]\w*)(?:<[^>]*>)?\s+\w+\s*$", args.strip())) | \
+                    set(re.findall(r"\w+\s*:\s*([A-Z]\w*)", args))
+                for typ in types:
+                    self.event_listeners.setdefault(typ, []).append((src, meth))
+
+    def flows(self) -> List[Flow]:
+        """Entry points (listener, write endpoint, scheduled job) with two or more writes."""
+        self._index_types()
+        self._index_stores()
+        self._index_events()
+        out = []
+        for src in self.sources:
+            for meth in src.methods:
+                entry = FLOW_ENTRY.search(meth.header)
+                rm = meth.annotation("RequestMapping") or ""
+                if not entry and not re.search(r"RequestMethod\s*\.\s*(?:POST|PUT|PATCH|DELETE)", rm):
+                    continue
+                steps = self._steps(src, meth)
+                if len(steps) < 2:
+                    continue
+                durable_files = {st.file for st in steps} | {src.rel}
+                durable = any(DURABLE_FLOW.search(s.masked) for s in self.sources if s.rel in durable_files)
+                cls = re.search(r"\bclass\s+(\w+)", src.masked)
+                out.append(Flow(f"{cls.group(1) + '.' if cls else ''}{meth.name}", entry.group(1) if entry else "RequestMapping",
+                                src.rel, meth.line, steps, durable))
+        return out
+
+    def r_multi_store_flow(self) -> None:
+        reported = set()
+        for flow in self.flows():
+            if flow.durable:
+                continue
+            local = [st for st in flow.steps if st.store not in ("http", "messaging")]
+            stores = list(dict.fromkeys(st.store for st in flow.steps))
+            if not local or flow.units() < 2:
+                continue
+            if len({st.store for st in local}) < 2 and flow.units() < 3 and len(stores) > 1:
+                # one local write + one external effect: http is up to the reader; database + message is a dual write,
+                # which RES-CONS-01 only sees when both are in the same method
+                if "messaging" not in stores or len({(st.file, st.via) for st in flow.steps}) == 1:
+                    continue
+            key = tuple((st.file, st.line) for st in flow.steps)
+            if key in reported:
+                continue
+            reported.add(key)
+            listener = flow.trigger in ("KafkaListener", "KafkaHandler", "RabbitListener", "SqsListener")
+            names = ", ".join(f"{st.label} [{st.store}]" for st in flow.steps[:6]) + (", …" if len(flow.steps) > 6 else "")
+            extra = "; @Transactional covers only one database" if any(st.transaction for st in flow.steps) and len(stores) > 1 else ""
+            if listener:
+                extra += "; redelivery repeats the steps already applied"
+            self.add("RES-CONS-06", HIGH if listener or flow.units() >= 3 else MEDIUM, flow.file, flow.line,
+                     f"{flow.entry}(): {len(flow.steps)} writes in {flow.units()} separate commits ({names}) — a failure or crash "
+                     f"midway leaves the previous ones applied{extra}. Test a failure in each step (--flows)", "multi-store", MEDIUM)
+        self._swallowed_steps()
+
+    def _swallowed_steps(self) -> None:
+        for src in self.sources:
+            if DURABLE_FLOW.search(src.masked) or DURABLE_FLOW.search(src.text[:src.text.find("{")]):
+                continue
+            for meth in src.methods:
+                hidden = self._swallowing(meth)
+                fallback = re.search(r"fallbackMethod\s*=\s*\"(\w+)\"", meth.header)
+                if not hidden and not fallback:
+                    continue
+                top: Dict[int, List[FlowStep]] = {}
+                self._steps(src, meth, top=top)
+                for a, b, catch in hidden:
+                    inside = [st for p in sorted(top) if a <= p <= b for st in top[p]]
+                    if inside:
+                        accessory = all(st.store in ("redis", "mail") for st in inside)
+                        self.add("RES-CONS-05", LOW if accessory else MEDIUM, src.rel, meth.line_of(catch),
+                                 f"{meth.name}(): error from {inside[0].label} swallowed in the catch — the flow goes on as if the "
+                                 "step had succeeded; acceptable only for an accessory step, never for payment or stock",
+                                 "swallow", MEDIUM)
+                if fallback and top:
+                    target = next((x for x in src.methods if x.name == fallback.group(1)), None)
+                    if target and not HONEST_FALLBACK.search(target.body):
+                        self.add("RES-CONS-05", MEDIUM, src.rel, target.line,
+                                 f"{target.name}(): fallback of a write ({next(iter(top.values()))[0].label}) with no error, pending "
+                                 "or failed state — whoever calls it takes the step as done", "swallow", LOW)
 
     def _method_named(self, name: str, exclude: "Method") -> Optional["Method"]:
         """First method in the repository with that name (approximate call resolution)."""
@@ -1059,6 +1371,33 @@ def render(findings: List[Finding], fmt: str, repo: str, warnings: List[str]) ->
     return "\n".join(lines) + "\n"
 
 
+def render_flows(flows: List[Flow], fmt: str, repo: str) -> str:
+    """Inventory of the flows with two or more writes, step by step."""
+    if fmt == "json":
+        return json.dumps({"repo": repo, "flows": [dict(asdict(f), separate_commits=f.units()) for f in flows]},
+                          ensure_ascii=False, indent=2) + "\n"
+    notes = lambda st: ", ".join(n for n, on in (("error swallowed", st.swallowed), ("in a loop", st.loop)) if on)  # noqa: E731
+    out: List[str] = []
+    if fmt == "markdown":
+        out += [f"# Flows with several writes — `{repo}`", "",
+                "Every step needs a failure injected or a reason not to. The list is heuristic: confirm it in the code, "
+                "especially `@Async`, reflection and calls the scanner could not resolve.", ""]
+        for f in flows:
+            out += [f"## `{f.entry}` ({f.trigger}) — {len(f.steps)} steps, {f.units()} separate commits", "",
+                    f"`{f.file}:{f.line}`" + (" · goes through a persisted saga/workflow" if f.durable else ""), "",
+                    "| # | Step | Store | Location | Transaction | Notes |", "|---|---|---|---|---|---|"]
+            out += [f"| {i} | {(st.via + ' → ') if st.via else ''}{st.label} | {st.store} | `{st.file}:{st.line}` | "
+                    f"{('`' + st.transaction + '`') if st.transaction else 'none'} | {notes(st)} |" for i, st in enumerate(f.steps, 1)]
+            out.append("")
+        return "\n".join(out + ([] if flows else ["No flow with two or more writes found.", ""]))
+    for f in flows:
+        out.append(f"{f.entry} ({f.trigger}) {f.file}:{f.line} — {len(f.steps)} steps, {f.units()} separate commits"
+                   + (" [saga]" if f.durable else ""))
+        out += [f"  {i:2}. {(st.via + ' → ') if st.via else ''}{st.label} [{st.store}] {st.file}:{st.line}"
+                + (f"  ({notes(st)})" if notes(st) else "") for i, st in enumerate(f.steps, 1)]
+    return "\n".join(out + [f"{len(flows)} flow(s) with two or more writes"]) + "\n"
+
+
 def scan(repo: str, include_tests: bool = False) -> Tuple[List[Finding], List[str]]:
     """API for tests: returns (findings, warnings)."""
     s = Scanner(repo, include_tests)
@@ -1072,13 +1411,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--output", help="writes the output to this file")
     ap.add_argument("--fail-on", choices=[HIGH, MEDIUM, LOW], default=MEDIUM,
                     help="minimum severity that makes the exit code 1 (default: medium)")
+    ap.add_argument("--flows", action="store_true",
+                    help="lists, step by step, the listeners/endpoints/jobs with two or more writes (always exit 0)")
     ap.add_argument("--include-tests", action="store_true", help="includes src/test in the scan")
     args = ap.parse_args(argv)
     if not os.path.isdir(args.repo):
         print(f"error: directory not found: {args.repo}", file=sys.stderr)
         return 2
-    findings, warnings = scan(args.repo, args.include_tests)
-    text = render(findings, args.format, args.repo, warnings)
+    if args.flows:
+        scanner = Scanner(args.repo, args.include_tests)
+        scanner.scan()
+        findings, text = [], render_flows(scanner.flows(), args.format, args.repo)
+    else:
+        findings, warnings = scan(args.repo, args.include_tests)
+        text = render(findings, args.format, args.repo, warnings)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text)
