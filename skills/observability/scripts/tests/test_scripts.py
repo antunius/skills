@@ -286,6 +286,142 @@ class A {
         self.assertFalse([x for x in self.found() if x[1] == "MET-11"])
 
 
+class TestScanTagKeys(unittest.TestCase):
+    """Every tag key gets a verdict, in every client; what cannot be read is never silently approved."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def project(self, files, **kw):
+        for name, text in files.items():
+            write(os.path.join(self.tmp, name), text)
+        metrics, findings = lint_metrics.scan_project(self.tmp, **kw)
+        return {m.name: m for m in metrics}, {(f.target, f.code) for f in findings}
+
+    def test_micrometer_camel_case(self):
+        metrics, f = self.project({"A.java": """import io.micrometer.core.instrument.*;
+class A { void x() { registry.counter("checkout.orders.created", "paymentMethod", m, "Status", s, "userId", u); } }
+"""})
+        self.assertIn(("checkout.orders.created → paymentMethod", "ATR-03"), f)
+        self.assertIn(("checkout.orders.created → Status", "ATR-03"), f)
+        self.assertIn(("checkout.orders.created → userId", "MET-01"), f)
+        self.assertEqual(["Status", "paymentMethod", "userId"], metrics["checkout.orders.created"].nonstandard_tags)
+
+    def test_suggestion_is_snake_case(self):
+        out = lint_metrics.check_tag_key("m", "checkout.paymentMethod", "otel", None)
+        self.assertIn("'checkout.payment_method'", out[0].message)
+        out = lint_metrics.check_tag_key("m", "httpStatus", "prometheus", None)
+        self.assertIn("'http_status'", out[0].message)
+
+    def test_semconv_duplicates_by_client(self):
+        def codes(key, client):
+            return {x.code for x in lint_metrics.check_tag_key("m", key, client, None)}
+        self.assertIn("ATR-04", codes("http.status", "micrometer"))
+        self.assertIn("ATR-04", codes("db_name", "prometheus"))
+        self.assertIn("ATR-04", codes("status", "otel"))
+        for idiomatic in ("method", "status", "outcome", "exception"):
+            self.assertEqual(set(), codes(idiomatic, "micrometer"), idiomatic)
+        for semconv in ("http.route", "http.request.method", "url.template", "server.address", "error.type"):
+            self.assertEqual(set(), codes(semconv, "otel"), semconv)
+            self.assertEqual(set(), codes(semconv.replace(".", "_"), "prometheus"), semconv)
+
+    def test_otel_tags_from_call_sites(self):
+        metrics, f = self.project({
+            "m.py": 'orders = meter.create_counter("checkout.orders.created", unit="{order}")\n'
+                    'orders.add(1, {"checkout.payment.method": m, "userId": u})\n',
+            "m.go": 'hits, err := meter.Int64Counter("cache.requests", metric.WithUnit("{request}"))\n'
+                    'hits.Add(ctx, 1, metric.WithAttributes(attribute.String("cache.result", r)))\n',
+            "M.java": 'LongCounter paid = meter.counterBuilder("billing.invoices.paid").setUnit("{invoice}").build();\n'
+                      'paid.add(1, Attributes.of(AttributeKey.stringKey("billing.planName"), p));\n',
+            "m.js": "this.jobs = meter.createCounter('jobs.runs', { unit: '{run}' });\n"
+                    "this.jobs.add(1, { 'job.name': n });\n"})
+        self.assertIn(("checkout.orders.created → userId", "MET-01"), f)
+        self.assertIn(("billing.invoices.paid → billing.planName", "ATR-03"), f)
+        self.assertEqual(["cache.result"], metrics["cache.requests"].tags)
+        self.assertEqual("ok", metrics["cache.requests"].verdict)
+        self.assertEqual("ok", metrics["jobs.runs"].verdict)
+
+    def test_instrument_used_in_another_file(self):
+        metrics, _ = self.project({
+            "metrics.py": 'orders = meter.create_counter("checkout.orders.created", unit="{order}")\n',
+            "api.py": 'metrics.orders.add(1, {"tenant.tier": t})\n'})
+        self.assertEqual(["tenant.tier"], metrics["checkout.orders.created"].tags)
+
+    def test_constants_are_resolved(self):
+        metrics, f = self.project({
+            "Names.java": 'class Names { static final String ORDERS = "checkoutOrders"; static final String TAG = "userId"; }',
+            "A.java": """import io.micrometer.core.instrument.*;
+class A { void x() { registry.counter(Names.ORDERS, Names.TAG, u); } }
+"""})
+        self.assertIn(("checkoutOrders", "NAME"), f)
+        self.assertIn(("checkoutOrders → userId", "MET-01"), f)
+        self.assertEqual("A.java:2", metrics["checkoutOrders"].location)
+
+    def test_unreadable_names_and_tags_are_unresolved(self):
+        metrics, f = self.project({
+            "A.java": """import io.micrometer.core.instrument.*;
+class A { void x() { registry.counter(nameFor(y), "a", b); registry.counter("checkout.x", tags); } }
+""",
+            "m.go": 'var c = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "x_total"}, labels)\n'})
+        self.assertIn(("checkout.x", "UNRESOLVED"), f)
+        self.assertIn(("x_total", "UNRESOLVED"), f)
+        self.assertTrue([t for t, c in f if c == "UNRESOLVED" and t.startswith("<nameFor")])
+        self.assertEqual("check by hand", metrics["x_total"].verdict)
+
+    def test_observation_api(self):
+        metrics, _ = self.project({"A.java": """import io.micrometer.observation.*;
+class A { void x() {
+  Observation obs = Observation.createNotStarted("orders.processing", registry).lowCardinalityKeyValue("product", p);
+  obs.lowCardinalityKeyValue("outcome", o);
+} }
+"""})
+        self.assertEqual(["outcome", "product"], metrics["orders.processing"].tags)
+
+    def test_spellings_across_the_project(self):
+        _, f = self.project({"A.java": """import io.micrometer.core.instrument.*;
+class A { void x() { r.counter("a.b", "payment.method", m); r.counter("a.c", "payment_method", m); } }
+"""})
+        self.assertIn(("payment.method × payment_method", "ATR-03"), f)
+
+    def test_catalog(self):
+        os.makedirs(os.path.join(self.tmp, "observability"))
+        write(os.path.join(self.tmp, "observability", "attributes.yaml"),
+              "attributes:\n  plan.tier:\n    allowed_in: [metric]\n  region.zone:\n    allowed_in: [span]\n")
+        write(os.path.join(self.tmp, "src", "m.go"),
+              'var c = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "x_total"}, '
+              '[]string{"plan_tier", "region_zone", "color"})\n')
+        code, out, _ = run(lint_metrics.main, ["--scan", os.path.join(self.tmp, "src")])
+        self.assertEqual(1, code)
+        self.assertNotIn("plan_tier", out)
+        self.assertRegex(out, r"MET-01 +x_total → region_zone")
+        self.assertRegex(out, r"ATR-03 +x_total → color")
+
+    def test_names(self):
+        self.assertTrue(lint_metrics.check_name("myService_ordersCreated_total", "counter", None, "prometheus"))
+        self.assertFalse(lint_metrics.check_name("orders_amount_BRL", "gauge", None, "prometheus"))
+        self.assertTrue(lint_metrics.check_service_prefix("order_service_requests_total", "order-service"))
+        self.assertTrue(lint_metrics.check_service_prefix("checkout.service.orders", "checkout"))
+        self.assertFalse(lint_metrics.check_service_prefix("checkout.orders.created", "checkout"))
+
+    def test_inventory_lists_metrics_without_findings(self):
+        write(os.path.join(self.tmp, "A.java"), """import io.micrometer.core.instrument.*;
+class A { void x() { r.counter("checkout.orders.created", "method", m); r.counter("checkout.orders.paid", "userId", u); } }
+""")
+        _, out, _ = run(lint_metrics.main, ["--scan", self.tmp, "--inventory"])
+        self.assertRegex(out, r"\| `checkout.orders.created` .*\| ok \|")
+        self.assertRegex(out, r"\| `checkout.orders.paid` .*MET-01 \|")
+        self.assertIn("2 metric(s) found", out)
+        _, out, _ = run(lint_metrics.main, ["--scan", self.tmp, "--inventory", "--format", "json"])
+        self.assertEqual(2, len(json.loads(out)["inventory"]))
+
+    def test_empty_scan_says_nothing_was_validated(self):
+        _, out, _ = run(lint_metrics.main, ["--scan", self.tmp])
+        self.assertIn("nothing was validated", out)
+
+
 # --------------------------------------------------------------------------- Fake Grafana
 
 
