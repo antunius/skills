@@ -2,7 +2,7 @@
 # Domain: references/faults/consistency.md ("Failure in the middle of a flow across services")
 # Without protection: there is no record of where each order stopped; or, in a consumer, redelivery charges again.
 # With protection: saga with state in the database; on return, the lease expires and each step is repeated with the SAME key.
-# Prerequisite: app in a container (chaos-app, see the commented "app" service in compose) and
+# Prerequisite: app in a container (chaos-app, docker-compose.app.yaml overlay) and
 # wiremock/mappings/saga-partners-ok.json loaded beforehand.
 name: saga-crash-between-steps
 description: "The app gets SIGKILL 1 s after the load starts and comes back; every accepted order reaches a final state"

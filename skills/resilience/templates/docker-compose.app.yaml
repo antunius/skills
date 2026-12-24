@@ -1,0 +1,69 @@
+# Overlay that brings up the project's APP together with docker-compose.chaos.yaml.
+# Copy to resilience/docker-compose.app.yaml. Guide: references/environment.md
+#
+#   docker compose -f resilience/docker-compose.chaos.yaml -f resilience/docker-compose.app.yaml up -d --build --wait app
+#
+# Relative paths start from resilience/ (the directory of the FIRST -f).
+#
+# ISOLATION: the app is only on the "isolated" network (internal: true), with no way out to the internet or the VPN.
+# If an external URL was left without an override, the call fails instead of reaching the real provider.
+# An internal network publishes no ports, so access from the host goes through Toxiproxy's "app" proxy:
+#
+#   chaos.py ──► localhost:8080 or :18080 ──► toxiproxy:18080 (proxy "app") ──► app:8080
+#   app ──► toxiproxy:8666 / :15432 / :16379 ──► dependencies       app ──► kafka:19092
+#
+# Do NOT enable the "chaos" profile here: application-chaos.yaml already brings timeouts, a short pool and graceful
+# shutdown. In the "before" run that would hide the weaknesses the audit wants to measure. Override only
+# addresses and local credentials.
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: resilience/Dockerfile.chaos     # ADJUST: the project's Dockerfile, if it already has one
+      args:
+        BUILD_TOOL: maven                         # ADJUST: maven | gradle
+        JAVA_VERSION: "17"                        # ADJUST: the project's version
+        MODULE: "."                               # ADJUST: module, in a multi-module project
+    container_name: chaos-app                     # the scenarios use this name
+    environment:                                  # ADJUST: delete what the project does not use
+      SERVER_PORT: "8080"
+      SPRING_DATASOURCE_URL: jdbc:postgresql://toxiproxy:15432/app
+      SPRING_DATASOURCE_USERNAME: app
+      SPRING_DATASOURCE_PASSWORD: app
+      SPRING_DATA_REDIS_HOST: toxiproxy
+      SPRING_DATA_REDIS_PORT: "16379"
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      SHIPPING_URL: http://toxiproxy:8666         # ADJUST: one line per external URL of the project
+      # Only for observing; does not change the behavior under failure:
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health,info,metrics
+      MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+    healthcheck:                                  # ADJUST the path; without Actuator, use a GET route that returns 200
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /actuator/health/liveness HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200'"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 60s
+    stop_grace_period: 30s
+    depends_on:                                   # ADJUST: only what the app uses
+      postgres: { condition: service_healthy }
+      toxiproxy: { condition: service_started }
+      kafka: { condition: service_started }
+    networks: [isolated]
+
+  toxiproxy:                                      # merged into the service of the base compose
+    ports:
+      - "127.0.0.1:8080:18080"                    # the scenarios use localhost:8080
+    networks: [chaos, isolated]
+
+  kafka:                                          # ADJUST: delete if the project does not use Kafka
+    networks: [chaos, isolated]
+
+networks:
+  isolated:
+    name: resilience-isolated
+    internal: true

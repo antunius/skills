@@ -15,8 +15,8 @@
 # How to point the app to the proxy:
 #   App running on the host (IDE, mvn spring-boot:run): use the "chaos" profile (application-chaos.yaml),
 #     which points to localhost:8666 / localhost:15432 / localhost:16379.
-#   App running in a container: uncomment the "app" service at the end of this file; it overrides the URLs
-#     with the network names (toxiproxy:8666, toxiproxy:15432, ...).
+#   App running in a container: add the docker-compose.app.yaml overlay, which builds the app and overrides
+#     the URLs with the network names (toxiproxy:8666, toxiproxy:15432, ...).
 #
 # Published ports:
 #   8474  Toxiproxy API (chaos.py uses it)      8089  WireMock (admin at /__admin)
@@ -43,7 +43,7 @@ services:
       # Proxy "app" (client -> app). Used by the "client timeout with success on the server" scenario:
       # chaos.py's load points to localhost:18080 and a latency/timeout toxic on the RESPONSE (downstream)
       # makes the client give up while the app finishes the effect; the client redoes it and idempotency is tested.
-      # The upstream is app:8080, so it requires the app in compose ("app" service below). App running on the host:
+      # The upstream is app:8080, so it requires the app in compose (docker-compose.app.yaml overlay). App running on the host:
       # change the upstream in toxiproxy.json to host.docker.internal:8080 (on Linux, add
       # extra_hosts: ["host.docker.internal:host-gateway"] to this service).
       - "127.0.0.1:18080:18080"   # app
@@ -122,31 +122,9 @@ services:
       - "127.0.0.1:9092:9092"
     networks: [chaos]
 
-  # ---------------------------------------------------------------------------------------------
-  # Example: the app in the same compose (needed for the scenarios with faults[].type: docker on the app,
-  # such as graceful-shutdown and consumer-killed-midway). Uncomment and ADJUST image/build, port and names.
-  #
-  # app:
-  #   build: ..                                   # ADJUST: or image: my-app:dev
-  #   container_name: chaos-app                   # the scenarios use this name
-  #   environment:
-  #     SPRING_PROFILES_ACTIVE: chaos             # application-chaos.yaml (Chaos Monkey off until enabled)
-  #     # Inside the network, override the profile's URLs (which point to localhost) with the compose names:
-  #     SPRING_DATASOURCE_URL: jdbc:postgresql://toxiproxy:15432/app
-  #     SPRING_DATA_REDIS_HOST: toxiproxy
-  #     SPRING_DATA_REDIS_PORT: 16379
-  #     SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
-  #     SHIPPING_URL: http://toxiproxy:8666        # ADJUST: the project's property for the shipping URL
-  #   ports:
-  #     - "127.0.0.1:8080:8080"
-  #   stop_grace_period: 30s                      # > spring.lifecycle.timeout-per-shutdown-phase, otherwise docker kills it before it drains
-  #   depends_on:
-  #     postgres: { condition: service_healthy }
-  #     toxiproxy: { condition: service_started }
-  #     kafka: { condition: service_started }
-  #   networks: [chaos]
-  #
-  # Separate consumer (consumer-killed-midway scenario): same block with container_name: chaos-worker.
+  # The containerized app lives in the docker-compose.app.yaml overlay (needed for the scenarios with
+  # faults[].type: docker on the app, such as graceful-shutdown and consumer-killed-midway).
+  # Separate consumer (consumer-killed-midway): repeat the service there with container_name: chaos-worker.
 
 networks:
   chaos:
