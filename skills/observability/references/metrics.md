@@ -157,7 +157,7 @@ An exemplar is a point in the metric that carries the `trace_id` of a real measu
 | 1 | **Does it exist?** | console exporter, `/metrics` endpoint (or `/actuator/prometheus`), or the local stack | instrument created but SDK/registry not configured; metric created only inside the handler (it only appears after the 1st call) |
 | 2 | **Right name, type and unit?** | the `# TYPE` line and the final exported name (`checkout_orders_created_total`, `..._seconds_bucket`) | `_total_total` (`MET-05`); counter became a gauge; unit in ms (`MET-09`) |
 | 3 | **Complete distribution?** | histogram with `_bucket{le=…}` series and a boundary at the SLO threshold | only `_count`/`_sum`/`_max` (`MET-10`); buckets in ms with unit `s` (`MET-02`) |
-| 4 | **Expected tags and values?** | labels of each series; values within the catalog list (`attributes.yaml`) | ID, path or e-mail in a label (`MET-01`, `ATR-01`); different keys under the same name (`MET-11`) |
+| 4 | **Expected tags and values?** | labels of each series; values within the catalog list (`attributes.yaml`) | ID, path or e-mail in a label (`MET-01`, `ATR-01`); different keys under the same name (`MET-11`); a required tag missing (`ATR-05`) — `lint_metrics.py --exposition <url>` |
 | 5 | **Does the value move when exercised?** | call the endpoint/job and watch the value change (counter goes up by 1, histogram gains 1 in `_count`) | increment on the wrong path (only on success, never on error); `error.type` missing when it fails |
 | 6 | **Does it reach the backend, within budget?** | `up{job=…}` and `rate(<metric>[5m])` in Prometheus/Grafana; series count | target not being scraped; wrong temporality (`MET-07`); series above the budget (`cost-and-cardinality.md`) |
 

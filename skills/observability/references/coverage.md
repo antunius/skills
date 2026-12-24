@@ -47,6 +47,8 @@ For each row of the inventory:
 
 ## 4. Attributes per protocol and per signal
 
+The attributes marked ✅ in the Metric column are **required**: a metric without them is a finding (`ATR-05`). The machine-readable version, with the Micrometer and Feign equivalents, is `templates/required-tags.yaml`, used by `lint_metrics.py`.
+
 OpenTelemetry semconv names. ✅ = yes, ❌ = never, "redacted" = only after removing secrets.
 
 ### HTTP — inbound (server)

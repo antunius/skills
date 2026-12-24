@@ -378,7 +378,8 @@ class A { void x() {
   obs.lowCardinalityKeyValue("outcome", o);
 } }
 """})
-        self.assertEqual(["outcome", "product"], metrics["orders.processing"].tags)
+        # "error" is added by the Observation handler itself
+        self.assertEqual(["error", "outcome", "product"], metrics["orders.processing"].tags)
 
     def test_spellings_across_the_project(self):
         _, f = self.project({"A.java": """import io.micrometer.core.instrument.*;
@@ -420,6 +421,117 @@ class A { void x() { r.counter("checkout.orders.created", "method", m); r.counte
     def test_empty_scan_says_nothing_was_validated(self):
         _, out, _ = run(lint_metrics.main, ["--scan", self.tmp])
         self.assertIn("nothing was validated", out)
+
+
+class TestRequiredTags(unittest.TestCase):
+    """ATR-05: the tags that are missing, not only the ones that are wrong."""
+
+    EXPOSITION = """# TYPE http_server_requests_seconds histogram
+http_server_requests_seconds_bucket{env="prod",method="GET",status="200",outcome="SUCCESS",exception="none",le="0.1"} 3 # {trace_id="abc"} 0.05
+http_server_requests_seconds_count{env="prod",method="GET",status="200",outcome="SUCCESS",exception="none"} 3
+# TYPE http_client_requests_seconds summary
+http_client_requests_seconds_count{env="prod",http_method="GET",http_url="/v1/stock/{id}",http_status_code="200",clientName="com.x.StockClient"} 3
+# TYPE jvm_memory_used_bytes gauge
+jvm_memory_used_bytes{env="prod",id="heap"} 3
+# TYPE orders_created_total counter
+orders_created_total{env="prod",channel="web"} 1
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.rules = obs_yaml.load(read(os.path.join(TEMPLATES, "required-tags.yaml")))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def lint(self, text, definitions=None, **kw):
+        metrics, findings = lint_metrics.lint_exposition(text, lint_metrics.Requirements(self.rules, definitions), **kw)
+        return {m.name: m for m in metrics}, {(f.target, f.code) for f in findings}
+
+    def test_library_metric_without_required_tag(self):
+        metrics, f = self.lint(self.EXPOSITION)
+        self.assertIn(("http_server_requests_seconds → uri", "ATR-05"), f)
+        self.assertEqual(["uri"], metrics["http_server_requests_seconds"].missing_tags)
+
+    def test_feign_default_names_satisfy_the_rule(self):
+        metrics, f = self.lint(self.EXPOSITION)
+        self.assertEqual([], metrics["http_client_requests_seconds"].missing_tags)
+        self.assertFalse([x for x in f if x[0].startswith("http_client") and x[1] != "UNRESOLVED"])
+
+    def test_error_tag_never_seen_is_not_an_error(self):
+        _, f = self.lint(self.EXPOSITION)
+        self.assertIn(("http_server_requests_seconds → exception", "UNRESOLVED"), f)
+        self.assertNotIn(("http_server_requests_seconds → exception", "ATR-05"), f)
+        _, f = self.lint(self.EXPOSITION.replace('exception="none"', 'exception="IllegalStateException"'))
+        self.assertNotIn(("http_server_requests_seconds → exception", "UNRESOLVED"), f)
+
+    def test_tag_missing_in_part_of_the_series(self):
+        text = ('# TYPE x_jobs_total counter\nx_jobs_total{result="ok"} 1\nx_jobs_total 2\n')
+        metrics, f = self.lint(text, {"metrics": [{"name": "x.jobs", "attributes": {"result": 2}}]})
+        self.assertIn(("x_jobs_total → result", "ATR-05"), f)
+
+    def test_common_tags(self):
+        _, f = self.lint(self.EXPOSITION)
+        self.assertIn(("every metric → service.name", "UNRESOLVED"), f)       # the scrape may add it
+        self.assertNotIn(("every metric → deployment.environment.name", "UNRESOLVED"), f)
+        _, f = self.lint(self.EXPOSITION, scrape_labels=["job"])
+        self.assertNotIn(("every metric → service.name", "ATR-05"), f)
+        self.assertIn(("every metric → service.version", "ATR-05"), f)
+        _, f = self.lint(self.EXPOSITION + 'target_info{service_version="1"} 1\n', scrape_labels=["job"])
+        self.assertNotIn(("every metric → service.version", "ATR-05"), f)
+
+    def test_own_metrics_come_from_the_definitions(self):
+        defs = {"metrics": [{"name": "orders.created", "attributes": {"payment.method": 4, "error.type": 5}},
+                            {"name": "orders.amount", "unit": "BRL"}, {"name": "orders.lost"}]}
+        text = self.EXPOSITION + "# TYPE orders_amount_BRL gauge\norders_amount_BRL 1\n# TYPE other_total counter\nother_total 1\n"
+        _, f = self.lint(text, defs)
+        self.assertIn(("orders_created_total → payment.method", "ATR-05"), f)
+        self.assertIn(("orders_created_total → error.type", "UNRESOLVED"), f)
+        self.assertIn(("orders_created_total → channel", "ATR-03"), f)         # emitted, not declared
+        self.assertIn(("other_total", "UNDECLARED"), f)
+        self.assertIn(("orders.lost", "UNRESOLVED"), f)                         # declared, not exported
+        self.assertFalse([x for x in f if x[0].startswith("orders_amount_BRL")])
+
+    def test_raw_path_and_library_metrics(self):
+        text = self.EXPOSITION.replace("/v1/stock/{id}", "/v1/stock/123")
+        metrics, f = self.lint(text)
+        self.assertIn(("http_client_requests_seconds → http_url", "ATR-01"), f)
+        self.assertEqual("library", metrics["jvm_memory_used_bytes"].verdict)
+
+    def test_scan_checks_missing_tags(self):
+        write(os.path.join(self.tmp, "src", "A.java"), """import io.micrometer.core.instrument.*;
+class A { void x() { r.counter("checkout.orders.created", "method", m); r.counter("checkout.orders.paid", tags); } }
+""")
+        os.makedirs(os.path.join(self.tmp, "observability"))
+        write(os.path.join(self.tmp, "observability", "metrics.yaml"),
+              "metrics:\n  - name: checkout.orders.created\n    attributes: {method: 3, channel: 2}\n"
+              "  - name: checkout.orders.paid\n    attributes: {method: 3}\n")
+        code, out, _ = run(lint_metrics.main, ["--scan", os.path.join(self.tmp, "src"), "--inventory"])
+        self.assertEqual(1, code)
+        self.assertRegex(out, r"ATR-05 +checkout.orders.created → channel")
+        self.assertNotRegex(out, r"ATR-05 +checkout.orders.paid")                # tags unreadable: by hand, no guess
+        self.assertIn("run --exposition", out)
+
+    def test_cli_exposition(self):
+        path = os.path.join(self.tmp, "m.txt")
+        write(path, self.EXPOSITION)
+        code, out, _ = run(lint_metrics.main, ["--exposition", path, "--inventory"])
+        self.assertEqual(1, code)
+        self.assertIn("| `uri` |", out)
+        write(path, "<html></html>")
+        code, _, err = run(lint_metrics.main, ["--exposition", path])
+        self.assertEqual(1, code)
+        self.assertIn("no metric found", err)
+
+    def test_project_rules_override_the_template(self):
+        os.makedirs(os.path.join(self.tmp, "observability"))
+        write(os.path.join(self.tmp, "observability", "required-tags.yaml"), "common: [team]\nmetrics: []\n")
+        write(os.path.join(self.tmp, "A.py"), "x = 1\n")
+        path = os.path.join(self.tmp, "m.txt")
+        write(path, self.EXPOSITION)
+        _, out, _ = run(lint_metrics.main, ["--scan", self.tmp, "--exposition", path, "--scrape-labels", ""])
+        self.assertRegex(out, r"ATR-05 +every metric → team")
+        self.assertNotIn("→ uri", out)
 
 
 # --------------------------------------------------------------------------- Fake Grafana
