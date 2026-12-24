@@ -4,7 +4,7 @@
 # With protection: server.shutdown=graceful + spring.lifecycle.timeout-per-shutdown-phase + stop_grace_period
 # longer than the drain; readiness OUT_OF_SERVICE on receiving the signal.
 # The latency toxic on Postgres only serves to keep the requests IN FLIGHT at the moment of the signal.
-# Prerequisite: app running in compose as chaos-app (commented "app" service in docker-compose.chaos.yaml).
+# Prerequisite: app running in compose as chaos-app (docker-compose.app.yaml overlay).
 name: graceful-shutdown
 description: "SIGTERM 1 s after 20 slow requests start; all of them must finish successfully and be written"
 maturity: L2

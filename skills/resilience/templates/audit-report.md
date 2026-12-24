@@ -113,6 +113,18 @@ What must remain true under failure; each one becomes `invariants:` in the scena
 | 2 | `http-latency.yaml` | <shipping at 3 s → p99 < 2 s with estimated shipping, error < 1%> | no order without shipping | `R2` |
 | 3 | `dual-write-broker-down.yaml` | <Kafka stopped → POST ok and 0 orphans after 30 s> | orphans = 0 | `R3` |
 
+## Experiment results
+
+> Only what was **actually executed**. If it did not run, write "not tested" and the reason. Environment: `references/environment.md`.
+
+| # | Finding | Result | Baseline (error / p99) | Under failure (error / p99) | Invariant | Report |
+|---|---|---|---|---|---|---|
+| 1 | `R1` | <proven / held / not tested: reason> | <0% / 120 ms> | <0% / 480 ms> | <20 charges, expected 1> | `experiments/<YYYY-MM-DD-target>.md` |
+| 2 | `R2` | | | | | |
+| 3 | `R3` | | | | | |
+
+**Differences in the local environment:** <stubs, schema, data or versions that differ from the real ones and may change the result>
+
 ## Next steps
 
 - <run experiment 1 (before) → fix → run again (after)>

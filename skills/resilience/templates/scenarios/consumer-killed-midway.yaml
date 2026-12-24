@@ -3,7 +3,7 @@
 # comes back (undo = start). The partition redelivers from the last committed offset.
 # Without protection: effects applied twice (redelivery) or lost (offset committed before the effect).
 # With protection: inbox in the same transaction as the effect + offset commit after the effect.
-# Prerequisite: worker running as the chaos-worker container (see the commented "app" service in the compose).
+# Prerequisite: worker running as the chaos-worker container (copy the "app" service of docker-compose.app.yaml).
 name: consumer-killed-midway
 description: "Kafka worker receives SIGKILL 3 s after the load starts and restarts; no effect duplicated or lost"
 maturity: L2

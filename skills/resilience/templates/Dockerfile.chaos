@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1
+# LOCAL image of the app for the experiments, when the project has no Dockerfile. NOT a production image.
+# Copy to resilience/Dockerfile.chaos together with Dockerfile.chaos.dockerignore (same directory).
+# Build context = project root. Requires BuildKit (the default in current Docker).
+#
+#   BUILD_TOOL    maven | gradle
+#   JAVA_VERSION  the project's (java.version in the pom, toolchain in build.gradle)
+#   MODULE        "." or the path of the module that builds the executable jar (e.g. services/checkout)
+ARG BUILD_TOOL=maven
+ARG JAVA_VERSION=17
+
+FROM maven:3.9-eclipse-temurin-${JAVA_VERSION} AS build-maven
+ARG MODULE=.
+WORKDIR /src
+COPY . .
+# Private repository: pass settings.xml as the "maven_settings" secret; it does not stay in the image.
+RUN --mount=type=cache,target=/root/.m2/repository \
+    --mount=type=secret,id=maven_settings \
+    set -eu; \
+    settings=""; \
+    if [ -f /run/secrets/maven_settings ]; then settings="-s /run/secrets/maven_settings"; fi; \
+    mvn -B -q $settings -pl "$MODULE" -am -DskipTests package; \
+    mkdir /out; cp "$MODULE"/target/*.jar /out/
+
+# Uses the project's wrapper: the Gradle version has to be its own.
+FROM eclipse-temurin:${JAVA_VERSION}-jdk AS build-gradle
+ARG MODULE=.
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/root/.gradle \
+    set -eu; \
+    task="bootJar"; \
+    if [ "$MODULE" != "." ]; then task=":$(echo "$MODULE" | tr / :):bootJar"; fi; \
+    sh ./gradlew --no-daemon "$task"; \
+    mkdir /out; cp "$MODULE"/build/libs/*.jar /out/
+
+# Only the stage chosen in BUILD_TOOL is built.
+FROM build-${BUILD_TOOL} AS build
+RUN set -eu; cd /out; \
+    rm -f ./*-plain.jar ./*-sources.jar ./*-javadoc.jar ./*-tests.jar; \
+    if [ "$(ls -1 | wc -l)" -ne 1 ]; then echo "expected 1 executable jar, found:"; ls -1; exit 1; fi; \
+    mv ./*.jar /app.jar
+
+FROM eclipse-temurin:${JAVA_VERSION}-jre
+WORKDIR /app
+COPY --from=build /app.jar app.jar
+USER 10001
+EXPOSE 8080
+# Exec form: java is PID 1 and receives SIGTERM (needed for the graceful-shutdown scenario).
+ENTRYPOINT ["java", "-jar", "app.jar"]

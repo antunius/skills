@@ -9,7 +9,7 @@
 # The dependency de.codecentric:chaos-monkey-spring-boot must be on the classpath (check the version
 # compatible with your Spring Boot). Without it, the "chaos:" block below is simply ignored.
 #
-# Addresses below = app running ON THE HOST. App in compose: the "app" service in docker-compose.chaos.yaml
+# Addresses below = app running ON THE HOST. App in compose: the "app" service in docker-compose.app.yaml
 # overrides them with toxiproxy:15432 etc. through environment variables.
 
 spring:

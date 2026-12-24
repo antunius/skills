@@ -42,7 +42,7 @@ A generic request ("what if X fails?") follows the full cycle:
 7. **Verify (after)** — same scenario, before/after table.
 8. **Done when** — result recorded against the hypothesis; each weakness fixed or with a ticket and an owner; the scenario became a recurring test (IT in CI or versioned scenario) or was retired with a reason.
 
-If the environment cannot be brought up (no Docker, no access), deliver the experiment and the integration test ready to run and **say explicitly what was not executed**.
+If the app is not running or has no Docker, assemble the environment: `references/environment.md`. If it still cannot be brought up (no Docker on the machine, daemon off, a build that needs access you do not have), deliver the experiment and the integration test ready to run and **say explicitly what was not executed**.
 
 ### Flow with several external effects
 
@@ -72,10 +72,16 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
 ### `audit`
 - **Typical requests:** "is our service resilient?", "what happens if X goes down?", "review this project's resilience".
 - **Steps:** `python scripts/scan_risks.py <repo> --format markdown` → read each finding in the code (the heuristic makes mistakes) → failure point × protection matrix (`templates/audit-report.md`) covering HTTP, database, messaging, consistency, business rules, cache, lifecycle, overload, network/config → prioritize by business impact × probability.
-- **Read:** `references/patterns.md`, `references/faults/*.md` for the domains present.
-- **Deliverable:** `resilience/audit.md`.
+- **Read:** `references/patterns.md`, `references/faults/*.md` for the domains present; `references/environment.md` to run.
+- **After the report, prove the top 3:**
+  1. **Confirm once.** If the request already includes testing ("assess and test", "run a chaos test"), go ahead. Otherwise show the top 3 and ask whether you may bring the app up in local Docker and run the experiments, saying what will be created in `resilience/`. If they decline or no answer is possible (non-interactive run), deliver the report with the scenarios filled in.
+  2. **Bring the environment up** with `references/environment.md`. A project without a Dockerfile is no obstacle: generate `resilience/Dockerfile.chaos` and the `docker-compose.app.yaml` overlay. The app's code does not change and the app has no way out to the internet.
+  3. **Leave scripts ready and run through them.** Copy `templates/local/` and the runner to `resilience/` (`references/environment.md` §3) and run the 3 scenarios with `resilience/test.sh`: this way the next run does not depend on this skill. A risk that cannot be proven like this is marked as not tested, with the reason.
+  4. **Update `audit.md`** with the result: proven, held or not tested. Reprioritize by the numbers.
+  5. **Tear the environment down** and offer the `fix` for the proven ones. `audit` does not fix code without being asked.
+- **Deliverable:** `resilience/audit.md`; if it ran, also scenarios and reports as in `inject`.
 - **Multi-step flows** ("what if step 7 of 10 fails?"): for each endpoint, listener or job with two or more external effects, fill in the template's per-step table and go through "Other long-flow scenarios" in `references/faults/consistency.md`. The scanner does not follow `@Async`, Spring events or reflective calls: read the code.
-- **Checklist:** [ ] every exit point inventoried · [ ] every multi-step flow with an owner for each failure · [ ] each finding confirmed in the code · [ ] business invariants listed · [ ] top 3 with a proposed experiment scenario.
+- **Checklist:** [ ] every exit point inventoried · [ ] every multi-step flow with an owner for each failure · [ ] each finding confirmed in the code · [ ] business invariants listed · [ ] top 3 with a proposed experiment scenario · [ ] each of the top 3 executed, or with the reason why not · [ ] `up.sh`, `test.sh`, `down.sh` and `README.md` in the project, tested · [ ] environment torn down.
 
 ### `inject`
 - **Typical requests:** "simulate the database going down", "I want to see what happens with slow shipping", "test a duplicate message".
@@ -112,6 +118,7 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
 |---|---|
 | Experiment method, go/no-go, maturity, anti-patterns | `references/experiments.md` |
 | Choosing and using the injector | `references/injectors.md` |
+| Bringing the app up in Docker (with or without a Dockerfile), isolation, smoke test, shutdown | `references/environment.md` |
 | Pattern index: when to use, when NOT to use, anti-pattern | `references/patterns.md` |
 | External API/HTTP slow, down, 5xx, 429, contract | `references/faults/http-dependency.md` |
 | Slow database, exhausted pool, deadlock, failover | `references/faults/database.md` |
@@ -132,8 +139,11 @@ Templates in `templates/` are models: copy them to the project and fill them in,
 2. Otherwise, create `resilience/` at the root:
    ```
    resilience/
+   ├── README.md   up.sh   test.sh   down.sh   .gitignore   # bring up, test, tear down
+   ├── bin/chaos.py   bin/res_yaml.py                       # runner copied from the skill
    ├── audit.md
    ├── docker-compose.chaos.yaml   toxiproxy.json   wiremock/mappings/
+   ├── docker-compose.app.yaml     Dockerfile.chaos (+ .dockerignore)   seed.sql
    ├── scenarios/<fault>.yaml      # input of chaos.py, versioned
    ├── experiments/YYYY-MM-DD-<target>.md
    └── gamedays/YYYY-MM-DD.md
@@ -146,6 +156,9 @@ Templates in `templates/` are models: copy them to the project and fill them in,
 |---|---|---|
 | `audit-report.md` | `resilience/audit.md` | `audit` |
 | `docker-compose.chaos.yaml`, `toxiproxy.json`, `wiremock/mappings/*` | `resilience/` | `inject`, `verify` |
+| `local/*` (`gitignore` becomes `.gitignore`) | `resilience/` | whenever you assemble the environment |
+| `docker-compose.app.yaml` | `resilience/` | bring the app up in compose, isolated from the internet |
+| `Dockerfile.chaos`, `Dockerfile.chaos.dockerignore` | `resilience/` | project without a Dockerfile that compiles on its own |
 | `application-chaos.yaml` | `src/main/resources/application-chaos.yaml` | point the app to the proxy, Chaos Monkey |
 | `scenarios/*.yaml` | `resilience/scenarios/` | `inject`, `verify`, `postmortem` |
 | `experiment-report.md` | `resilience/experiments/YYYY-MM-DD-<target>.md` | every experiment |

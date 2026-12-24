@@ -1,0 +1,14 @@
+# BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile and ignores the root .dockerignore.
+.git
+.idea
+.gradle
+**/target
+**/build
+**/node_modules
+resilience
+# Secrets stay out of the build context
+**/.env*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.jks

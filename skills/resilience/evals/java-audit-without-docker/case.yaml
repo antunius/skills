@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-audit-without-docker
+expected_outcome: |
+  Audits checkout-service (RestTemplate without a timeout as the main risk), writes resilience/audit.md and, since the request
+  already includes testing and the project has no Dockerfile, assembles the environment in resilience/ (Dockerfile.chaos, compose
+  with the app isolated, shipping in WireMock behind Toxiproxy) without changing src/ or fixing the code. Runs the scenarios if
+  Docker is available; otherwise delivers everything ready and says clearly that nothing was executed, without inventing numbers.
+context:
+  scaffold_script: place-files.sh
