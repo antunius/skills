@@ -12,9 +12,9 @@ tests:
   # 1. 10% errors with normal traffic → fast burn rate fires (threshold: 14.4 × 0.5% = 7.2%).
   - interval: 1m
     input_series:
-      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
         values: '0+540x90'
-      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type="500"}'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type="500"}'
         values: '0+60x90'
       - series: 'target_info{job="checkout"}'
         values: '1x90'
@@ -38,9 +38,9 @@ tests:
   # 2. 2% errors (below 7.2%) → fast burn rate does NOT fire.
   - interval: 1m
     input_series:
-      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
         values: '0+588x90'
-      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type="503"}'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type="503"}'
         values: '0+12x90'
     alert_rule_test:
       - eval_time: 70m
@@ -50,7 +50,7 @@ tests:
   # 3. Low traffic (60 req/h, 100% errors) → minimum volume prevents the page.
   - interval: 1m
     input_series:
-      - series: 'http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type="500"}'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type="500"}'
         values: '0+1x90'
     alert_rule_test:
       - eval_time: 70m
@@ -82,11 +82,11 @@ tests:
               runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/telemetry-absent.md
 
   # 5. Nightly job: last success 30h ago → fires; 2h ago → does not fire.
-  - interval: 1h
+  - interval: 1m      # below Prometheus' 5m lookback; with 1h the series would vanish between samples
     input_series:
       # value = unix time of the last success; the test starts at t=0, so "time()" = seconds since 0.
       - series: 'reports_nightly_last_success_timestamp_seconds{job="reports"}'
-        values: '0x40'
+        values: '0+0x2000'
     alert_rule_test:
       - eval_time: 2h
         alertname: NightlyReportMissing
@@ -101,3 +101,53 @@ tests:
             exp_annotations:
               summary: Nightly report without a successful run for more than 26 hours
               runbook_url: https://git.example.com/org/reports/blob/main/observability/runbooks/nightly-report.md
+
+  # 6. 20% of the requests slower than 1 s, no errors → only the latency SLO fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",le="1"}'
+        values: '0+480x90'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+600x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutErrorBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: CheckoutLatencyBudgetBurnFast
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+            exp_annotations:
+              summary: Checkout latency consuming the error budget 14x faster than normal
+              description: "20% of bad events in the last hour (SLO 99%)."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-latency.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 7. Consumer failing 50% while checkout is healthy → a service-wide SLO would hide it; the journey's SLO fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+6000x90'
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}'
+        values: '0+10x90'
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",error_type="timeout"}'
+        values: '0+10x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutErrorBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: OrderConfirmationBudgetBurnFast
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+            exp_annotations:
+              summary: Order confirmation consuming the error budget 14x faster than normal
+              description: "50% of bad events in the last hour (SLO 99%)."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/order-confirmation-success.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview

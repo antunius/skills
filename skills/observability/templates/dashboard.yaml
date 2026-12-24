@@ -23,16 +23,26 @@ env_label: deployment_environment_name       # becomes the $env variable; never 
 environments: [production, staging]          # the first one is the default
 version_label: service_version               # optional: $version variable (only if the label is promoted)
 
+# Sets the default metric, endpoint labels and error filter of 'inbound' and of each dependency:
+#   otel        http_server_request_duration_seconds, http_request_method + http_route, error_type!=""
+#   micrometer  http_server_requests_seconds, method + uri, 5xx (Spring Boot; outbound: non-2xx/3xx or no response)
+# To override in any entry: metric (base name, without _bucket/_count), endpoint_labels: [..], error_match: '..'
+convention: otel
+
 inbound:
-  metric: http_server_request_duration_seconds   # inbound histogram (base name, without _bucket/_count)
-  route_label: http_route
   latency_threshold: 1                           # s — latency SLO threshold; becomes a line in the graph
 
 slos:                                            # OpenSLO (templates/slo.yaml), relative to this file
-  - ../slo/checkout.yaml
+  - ../slo                                       # a file or the whole folder (one file per journey)
 
-# One entry per outbound dependency in coverage.md; critical ones first.
-# kind: http | db | messaging (sets the semconv metric) — or give metric: <histogram base name>.
+# One entry per outbound client in coverage.md — every Feign client, RestClient, database, queue. Each one becomes a row
+# with rate, error rate and p95/p99 PER ENDPOINT; non-critical ones start collapsed.
+# kind (otel): http | feign | db | messaging · kind (micrometer): http | feign — for the others give metric,
+# endpoint_labels and error_match.
+#   - name: payments (Feign)              # micrometer, Feign's default keys (languages/java-kotlin.md §5.1)
+#     kind: feign
+#     critical: true
+#     match: clientName="com.example.orders.PaymentClient"
 dependencies:
   - name: Stripe API
     kind: http
@@ -48,6 +58,8 @@ dependencies:
     match: messaging_destination_name="orders",messaging_operation_type="send"
 
 # Free panels (same format in saturation and panels). {{selector}} becomes selector + $env (+ $version).
+#   Only what is the service's: every metric uses {{selector}}, a label with the service's name, or a resource of its own
+#   declared in service_filter (e.g. service_filter: queue="orders"). Proxy metrics are refused (DSH-07).
 #   title, unit and description (what to look for) required; viz: timeseries | stat | gauge | table
 #   expr: <PromQL>  or  queries: [{expr: ..., legend: ...}];  thresholds: [{value: 0.8, color: red}];  width: 1–24
 # Saturation examples for Kubernetes (cAdvisor) and connection pool (semconv) — adjust to your labels.

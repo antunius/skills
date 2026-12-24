@@ -2,17 +2,20 @@
 # or "data source-managed" in Grafana). For Grafana-managed alerts, see alert-rules.grafana.yaml.
 #
 # Copy to observability/alerts/<service>.rules.yaml and replace:
-#   job="checkout", http_route="/checkout"  → your service/journey
+#   job="checkout" + http_request_method="POST",http_route="/checkout" → your service + the journey's operation
+#                                             (keep the operation filter: without it the alert covers the whole service)
 #   0.005 (= 1 − SLO 99.5%)                 → 1 − your target (from slo.yaml)
 #   > 100 (minimum volume per hour)         → minimum volume of the service
 #   runbook/dashboard URLs, team, queue/job metric names
 # If the SLO is provisional, change severity: page to ticket.
+# Check: python scripts/lint_rules.py observability/ --summary
 # Tests: alert-rules.test.yaml  (promtool test rules alert-rules.test.yaml)
 # References: references/alerting.md, references/slo.md
 #
 # What each group does (neutral description, to translate to other backends):
 #   slo-recording   → SLI error rate over 5 windows + request volume in the last hour
 #   slo-alerts      → burn rate with two windows: 14.4× (1h/5m) page, 6× (6h/30m) page, 1× (3d/6h) ticket
+#   proxy-complement → what the service cannot see, with the label signal_source: proxy
 #   absence         → watchdog always firing; service stopped sending telemetry; scheduled job without a success
 #   saturation      → age of the oldest message, DLQ receiving, cardinality explosion,
 #                     Collector dropping data, TLS certificate about to expire
@@ -23,26 +26,60 @@ groups:
     rules:
       - record: slo:checkout_availability:error_ratio_rate5m
         expr: |
-          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[5m]))
-          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[5m]))
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[5m]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[5m]))
       - record: slo:checkout_availability:error_ratio_rate30m
         expr: |
-          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[30m]))
-          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[30m]))
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[30m]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[30m]))
       - record: slo:checkout_availability:error_ratio_rate1h
         expr: |
-          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[1h]))
-          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[1h]))
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[1h]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[1h]))
       - record: slo:checkout_availability:error_ratio_rate6h
         expr: |
-          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[6h]))
-          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[6h]))
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[6h]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[6h]))
       - record: slo:checkout_availability:error_ratio_rate3d
         expr: |
-          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[3d]))
-          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[3d]))
+          sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[3d]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[3d]))
       - record: slo:checkout_availability:requests_1h
-        expr: sum(increase(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[1h]))
+        expr: sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[1h]))
+      - record: slo:checkout_latency:error_ratio_rate5m
+        expr: |
+          1 - sum(rate(http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",le="1"}[5m]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[5m]))
+      - record: slo:checkout_latency:error_ratio_rate1h
+        expr: |
+          1 - sum(rate(http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",le="1"}[1h]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[1h]))
+      - record: slo:checkout_latency:error_ratio_rate6h
+        expr: |
+          1 - sum(rate(http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",le="1"}[6h]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[6h]))
+      - record: slo:checkout_latency:error_ratio_rate3d
+        expr: |
+          1 - sum(rate(http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",le="1"}[3d]))
+          / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[3d]))
+      - record: slo:order_confirmation_success:error_ratio_rate5m
+        expr: |
+          sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",error_type!=""}[5m]))
+          / sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}[5m]))
+      - record: slo:order_confirmation_success:error_ratio_rate1h
+        expr: |
+          sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",error_type!=""}[1h]))
+          / sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}[1h]))
+      - record: slo:order_confirmation_success:error_ratio_rate6h
+        expr: |
+          sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",error_type!=""}[6h]))
+          / sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}[6h]))
+      - record: slo:order_confirmation_success:error_ratio_rate3d
+        expr: |
+          sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",error_type!=""}[3d]))
+          / sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}[3d]))
+      - record: slo:order_confirmation_success:messages_1h
+        expr: sum(increase(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}[1h]))
 
   - name: checkout-slo-alerts
     rules:
@@ -91,6 +128,69 @@ groups:
           summary: Checkout consuming the error budget above the sustainable pace
           description: "Error rate of {{ $value | humanizePercentage }} over the last 3 days (SLO 99.5%)."
           runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      # One set per SLO, latency included (ALR-11). The 6x pair (6h/30m) follows the model above.
+      - alert: CheckoutLatencyBudgetBurnFast
+        expr: |
+          slo:checkout_latency:error_ratio_rate1h > (14.4 * 0.01)
+          and slo:checkout_latency:error_ratio_rate5m > (14.4 * 0.01)
+          and on() slo:checkout_availability:requests_1h > 100
+        for: 2m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+        annotations:
+          summary: Checkout latency consuming the error budget 14x faster than normal
+          description: "{{ $value | humanizePercentage }} of bad events in the last hour (SLO 99%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-latency.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutLatencyBudgetBurnTicket
+        expr: |
+          slo:checkout_latency:error_ratio_rate3d > (1 * 0.01)
+          and slo:checkout_latency:error_ratio_rate6h > (1 * 0.01)
+        for: 1h
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+        annotations:
+          summary: Checkout latency consuming the error budget above the sustainable pace
+          description: "{{ $value | humanizePercentage }} of bad events in the last 3 days (SLO 99%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-latency.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: OrderConfirmationBudgetBurnFast
+        expr: |
+          slo:order_confirmation_success:error_ratio_rate1h > (14.4 * 0.01)
+          and slo:order_confirmation_success:error_ratio_rate5m > (14.4 * 0.01)
+          and on() slo:order_confirmation_success:messages_1h > 100
+        for: 2m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+        annotations:
+          summary: Order confirmation consuming the error budget 14x faster than normal
+          description: "{{ $value | humanizePercentage }} of bad events in the last hour (SLO 99%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/order-confirmation-success.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: OrderConfirmationBudgetBurnTicket
+        expr: |
+          slo:order_confirmation_success:error_ratio_rate3d > (1 * 0.01)
+          and slo:order_confirmation_success:error_ratio_rate6h > (1 * 0.01)
+        for: 1h
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+        annotations:
+          summary: Order confirmation consuming the error budget above the sustainable pace
+          description: "{{ $value | humanizePercentage }} of bad events in the last 3 days (SLO 99%)."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/order-confirmation-success.md
           dashboard_url: https://grafana.example.com/d/checkout-overview
 
   - name: absence
@@ -192,3 +292,21 @@ groups:
         annotations:
           summary: "Certificate for {{ $labels.instance }} expires in less than 14 days"
           runbook_url: https://git.example.com/org/platform/blob/main/observability/runbooks/tls.md
+
+  # Complement to the service's alerts, only for what the service cannot see: requests that never reached it.
+  # Never the source of an SLI or burn rate (SLO-07, ALR-10). The query filters the service's backend — without the
+  # filter it adds up the whole application. Delete this group if there is no proxy.
+  - name: proxy-complement
+    rules:
+      - alert: CheckoutNoBackendAvailable
+        expr: sum(haproxy_backend_active_servers{proxy="checkout"}) == 0
+        for: 2m
+        labels:
+          severity: ticket
+          signal_source: proxy
+          team: payments
+          service: checkout
+        annotations:
+          summary: The proxy has no checkout instance available
+          description: Requests get a 503 from the proxy and do not show in the service's metrics.
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/no-backend.md

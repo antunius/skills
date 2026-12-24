@@ -1,6 +1,6 @@
 # Anti-pattern catalog
 
-**Single source** of the anti-patterns; the other references only cite the IDs. Used by the `audit` mode as a checklist: walk through it by category, record each finding with ID, severity, `file:line` and fix in the report (`templates/audit-report.md` → `observability/audits/YYYY-MM-DD.md`). Read only the categories relevant to the project.
+**Single source** of the anti-patterns; the other references only cite the IDs. Used by the `audit` mode as a checklist: walk through it by category, record each finding with ID, severity, `file:line` and fix in the report (`templates/audit-report.md` → `observability/audits/YYYY-MM-DD.md`). The `audit` goes through **all** categories; one that does not apply to the project (e.g. `LLM` without an LLM) gets a line saying so in the report. The other modes read only the categories they need.
 
 ## Severity
 
@@ -99,6 +99,11 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Detect:** `http.status`, `httpMethod`, `db_name`, `queue` instead of the standard names. The names the client itself uses by default (`method`, `uri`, `status`, `outcome` in Micrometer; `method`, `code` in Prometheus) are not findings outside the OTel SDK.
 - **Why:** tools and ready-made dashboards do not recognize it.
 - **Fix:** `http.response.status_code`, `http.request.method`, `db.namespace`, `messaging.destination.name`. Source: `attributes.md`.
+
+**ATR-05 · Required tag missing · high**
+- **Detect:** compare the tags of each metric with the expected set: `templates/required-tags.yaml` for standard metrics (HTTP server and client, database, messaging, gRPC, LLM), `metrics.yaml` for the service's own, plus service, environment and version on all of them. `lint_metrics.py --exposition <url of /metrics>` is the only way to see the tags of library metrics; `--scan` covers the ones created in the code. A tag that only exists in some cases (`error.type`) and was never seen is "not verified": cause the case and look again.
+- **Why:** without the route you cannot tell which endpoint is slow; without `error.type`, what broke; without the environment, staging mixes with production. The gap only shows up in the middle of the incident.
+- **Fix:** enable the tag in the instrumentation (observation convention, `MeterFilter`, View) or in the common tags (`management.metrics.tags.*`, `OTEL_RESOURCE_ATTRIBUTES`). Adding a tag creates new series: estimate the cost and check the queries that aggregate without `by`. Source: `coverage.md` §4, `attributes.md`.
 
 ## ERR — errors
 
@@ -214,7 +219,7 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Fix:** target based on data. Source: `slo.md`.
 
 **SLO-03 · Too many SLOs · low**
-- **Detect:** dozens of SLOs per service, one per route.
+- **Detect:** dozens of SLOs per service, one per route regardless of importance. One per **critical journey** is right; a single one for everything is `SLO-06`.
 - **Why:** nobody follows them; multiplied alerts.
 - **Fix:** 3–5 per service, per journey. Source: `slo.md`.
 
@@ -227,6 +232,16 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Detect:** target defined without prior measurement and not marked as provisional.
 - **Why:** target too loose (useless) or too tight (constant alerts).
 - **Fix:** provisional SLO for 2–4 weeks, alerts as tickets. Source: `slo.md`.
+
+**SLO-06 · One SLO for the whole service · high**
+- **Detect:** SLI without a route, operation or queue filter; a single SLO file named after the service; critical entry point in `coverage.md` without an SLO; `lint_rules.py --summary`.
+- **Why:** the endpoint with the most traffic hides the others; the checkout can be 100% down with the SLO green, and the alert does not say which journey broke.
+- **Fix:** list the journeys and write 3–5 SLOs, one per critical journey, with the operation filter. Source: `slo.md` §9.
+
+**SLO-07 · SLI measured at the proxy instead of the service · high**
+- **Detect:** SLO queries with `haproxy_*`, `nginx_*`, `traefik_*`, `envoy_*`, `istio_*`, ALB/ELB, including through recording rules; `lint_rules.py`.
+- **Why:** it mixes backends, does not know the route or `error.type`, and hides that the service is not instrumented.
+- **Fix:** the service's metric (`http.server.request.duration` or `http_server_requests_seconds`) with the operation filter; without it, instrument first. Source: `slo.md` §3.
 
 ## ALR — alerts
 
@@ -275,6 +290,16 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Why:** chat wakes nobody up; the incident waits until someone looks at the channel.
 - **Fix:** on-call tool for pages; chat as a copy (`continue: true`). Source: `alerting.md`.
 
+**ALR-10 · Service alert based on the proxy · high**
+- **Detect:** alert with an HAProxy/ingress/mesh/ALB metric without the label `signal_source: proxy`; burn rate derived from the proxy; proxy query without the backend filter; `lint_rules.py`.
+- **Why:** it fires for another service's problem and does not fire for a single broken endpoint; it does not say what to fix.
+- **Fix:** alert on the service's metric; the proxy only for what the service cannot see (no backend available), labeled and filtered. Source: `alerting.md` §5.1.
+
+**ALR-11 · SLO without a burn rate alert · high**
+- **Detect:** SLO file without a rule that uses it; latency SLO forgotten because "there is already an availability alert"; `lint_rules.py --summary`.
+- **Why:** the budget runs out and nobody is told: the SLO is only a drawing.
+- **Fix:** one set of burn rate alerts per SLO (Sloth, Pyrra or `templates/alert-rules.yaml`). Source: `alerting.md` §3.
+
 ## DSH — dashboards
 
 **DSH-01 · More than ~20 panels · low**
@@ -306,6 +331,16 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Detect:** service dashboard (`<service>-overview`, RED/USE/SLO) with panels for domain metrics (orders, conversion, revenue, declines, logins); or business dashboard with RED, saturation, pools or CPU; dashboard without a single question and audience.
 - **Why:** the service dashboard stops being the same across all services and on-call wastes time on noise; product people cannot read p99. A business error (a decline) next to the error rate looks like an incident.
 - **Fix:** two dashboards, each with its own owner, audience, folder and tags, connected by a link with `keepTime` and the same annotations and variables. A business metric that is a journey SLI goes in the service dashboard as an SLO, not as a panel. Source: `dashboards.md` §7.
+
+**DSH-07 · Panel that is not about the service · high**
+- **Detect:** query with `haproxy_*`, `nginx_*`, `envoy_*`, `istio_*`, ALB; metric without a service filter; panel nobody can tie to the dashboard's question; metric that does not exist (empty panel). `lint_rules.py` reads the dashboards' JSON.
+- **Why:** it shows the traffic of the whole application as if it were the service's; on-call investigates the wrong thing.
+- **Fix:** the service's metric with its filter; the proxy gets its own dashboard, with a link. Source: `dashboards.md` §2.
+
+**DSH-08 · RED per endpoint missing · high**
+- **Detect:** rate, error rate or latency only as a total of the service; `@FeignClient`, HTTP client, database or queue without its three signals per endpoint; `lint_rules.py` and `gen_dashboard.py --scan src --metrics <url>`.
+- **Why:** it is the minimum to answer "which endpoint broke, and because of which call?".
+- **Fix:** rate, error rate and p95/p99 per endpoint, inbound and for each client; if the metric is missing, instrument it. Source: `dashboards.md` §2.
 
 ## COL — Collector
 

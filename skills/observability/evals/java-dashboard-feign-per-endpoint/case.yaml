@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-dashboard-feign-per-endpoint
+expected_outcome: |
+  Produces the service dashboard (versioned JSON or YAML + spec) with rate, error rate and latency percentiles per endpoint,
+  inbound (http_server_requests_seconds by method and uri) and for each endpoint of the two Feign clients, PaymentClient and
+  StockClient (http_client_requests_seconds with the Feign keys: clientName, http_method, http_url, http_status_code), plus
+  the Kafka producer/consumer. No HAProxy panel, no business panel, no metric covering the whole application.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,64 @@
+# Tags every metric must carry — read by scripts/lint_metrics.py (ATR-05: required tag missing).
+# The linter uses this file by default. To add the project's own rules (team, region…), copy it to
+# observability/required-tags.yaml and edit the copy. Explanation of each attribute: references/coverage.md §4.
+#
+# "a|b|c"      any of the names satisfies the requirement ('.', '_' and camelCase are treated as equal)
+# required     must be present in every series of the metric
+# conditional  only exists in some cases (error.type only when there is an error; db.collection.name only when the
+#              operation has a table). Never seen → "not verified", not an error: exercise the case and look again
+# match        regular expression against the whole metric name in snake_case, without the unit or _total
+#
+# The service's own metrics are not listed here: their required tags are the 'attributes' declared in metrics.yaml.
+
+common:            # identify who emits: resource attribute, common tag or label added by the scrape
+  - "service.name|service|application|app|job"
+  - "deployment.environment.name|deployment.environment|environment|env"
+  - "service.version|version"
+
+metrics:
+  # --- HTTP server ---
+  - match: "http_server_request_duration"
+    required: [http.request.method, http.route, http.response.status_code]
+    conditional: [error.type]
+  - match: "http_server_requests"              # Micrometer / Spring Boot
+    required: [method, uri, status, outcome]
+    conditional: ["exception|error"]
+
+  # --- HTTP client ---
+  - match: "http_client_request_duration"
+    required: [http.request.method, server.address, url.template, http.response.status_code]
+    conditional: [error.type]
+  - match: "http_client_requests"              # Micrometer: RestClient/WebClient names | Feign default names
+    required: ["method|http.method", "uri|http.url", "status|http.status_code", client.name]
+    conditional: ["exception|error"]
+  - match: "feign_client"                      # Feign MicrometerCapability (no ObservationRegistry)
+    required: [client, method, host]
+    conditional: [exception_name]
+
+  # --- gRPC ---
+  - match: "rpc_server_(call_)?duration"
+    required: [rpc.system, rpc.service, rpc.method, rpc.grpc.status_code]
+    conditional: [error.type]
+  - match: "rpc_client_(call_)?duration"
+    required: [rpc.system, rpc.service, rpc.method, rpc.grpc.status_code, server.address]
+    conditional: [error.type]
+
+  # --- database ---
+  - match: "db_client_operation_duration"
+    required: [db.system.name, db.operation.name, server.address]
+    conditional: [db.namespace, db.collection.name, error.type]
+
+  # --- messaging ---
+  - match: "messaging_client_(operation_duration|sent_messages)"
+    required: [messaging.system, messaging.destination.name, "messaging.operation.type|messaging.operation.name"]
+    conditional: [error.type]
+  - match: "messaging_(process_duration|client_consumed_messages)"
+    required: [messaging.system, messaging.destination.name, messaging.consumer.group.name]
+    conditional: [error.type]
+
+  # --- LLM ---
+  - match: "gen_ai_client_operation_duration"
+    required: [gen_ai.provider.name, gen_ai.request.model, gen_ai.operation.name]
+    conditional: [error.type]
+  - match: "gen_ai_client_token_usage"
+    required: [gen_ai.provider.name, gen_ai.request.model, gen_ai.operation.name, gen_ai.token.type]

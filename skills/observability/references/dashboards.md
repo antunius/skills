@@ -33,11 +33,20 @@ Hierarchy: **overview → component → debug**, with links between the levels. 
 
 **Mandatory and identical for every service**, generated from `coverage.md`. Whoever is on call opens any service and knows where to look. Specific dashboards are a complement, not a replacement. **Technical signals only**: business metrics go to the journey's business dashboard (section 7), and only a link to it leaves from here. From top to bottom:
 
-1. **SLOs** — status of each SLO, remaining budget, current burn rate.
-2. **Inbound RED** — request rate, error rate by `error.type`, p50/p95/p99 latency (per route, top-k).
-3. **RED of outbound dependencies** — one row per dependency in `coverage.md` (rate, errors, latency), critical ones first.
+1. **SLOs** — status of each SLO, remaining budget, current burn rate (one series per journey).
+2. **Inbound RED per endpoint** — rate, error rate and p95/p99 latency **for each method + route** (top-k, variable `$route`); errors by type; latency heatmap.
+3. **Outbound RED per endpoint** — one row per client in `coverage.md` (each Feign client, HTTP client, database, queue) with rate, error rate and p95/p99 **for each endpoint or operation**. Critical ones first; the others in collapsed rows, which do not count towards `DSH-01`.
 4. **Saturation** — CPU, memory, connection pools, threads/event loop, age of the oldest message (if there is a queue).
 5. **Links** — to traces filtered by service, service logs, runbooks and the journey's business dashboard (if there is one).
+
+**Rate, errors and latency per endpoint, inbound and outbound, are the minimum** (`DSH-08`). Before drawing, list every controller and every client method; each one appears in a panel or in the list of gaps, with the instrumentation that is missing.
+
+**Only what belongs to the service** (`DSH-07`):
+
+- Every query filters the service (`job`, `application`, its container, its queue). A metric that adds up the whole application is not a panel of this dashboard.
+- HAProxy, ingress, gateway and mesh metrics do not replace the service's: leave a link to the proxy's dashboard.
+- A panel only goes in if the metric exists: check against `/metrics` (`gen_dashboard.py --metrics`) or in Prometheus. Without access, list the queries that were not verified.
+- Each panel answers the dashboard's question ("is the service healthy? if not, where?"). If you cannot say what the on-call engineer does with it, leave it out.
 
 Deploys annotated on every chart. The ready-made neutral specification is in `templates/dashboard-spec.md`.
 
@@ -123,4 +132,4 @@ The same two ways as in `alerting.md`: as code through the project's pipeline (d
 
 ## 12. Anti-patterns
 
-Details in `anti-patterns.md`: `DSH-01` (more than 20 panels), `DSH-02` (mixed environments), `DSH-03` (panel without a unit), `DSH-04` (count without a rate), `DSH-05` (edited only in the UI), `DSH-06` (business and service in the same dashboard), `MET-03` (average latency).
+Details in `anti-patterns.md`: `DSH-01` (more than 20 panels), `DSH-02` (mixed environments), `DSH-03` (panel without a unit), `DSH-04` (count without a rate), `DSH-05` (edited only in the UI), `DSH-06` (business and service in the same dashboard), `DSH-07` (panel that is not about the service), `DSH-08` (RED per endpoint missing), `MET-03` (average latency).

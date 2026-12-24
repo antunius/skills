@@ -95,6 +95,34 @@ CheckoutService(MeterRegistry registry) {
 - `@Timed`/`@Counted` only work with `TimedAspect`/`CountedAspect` registered as beans (Spring Boot 3.2+ registers them with `management.observations.annotations.enabled=true`); use `@Timed(value = "…", histogram = true)`.
 - Histogram through a property, without touching the code: `management.metrics.distribution.percentiles-histogram.checkout.payment.duration=true` (matches by prefix) and `management.metrics.distribution.slo.checkout.payment.duration=300ms`.
 
+### 5.1 Feign and other HTTP clients
+
+Every client method needs rate, error rate and latency **per endpoint** (`DSH-08`). The names depend on how it is instrumented; check with `curl -s localhost:8080/actuator/prometheus | grep -E '^(http_client|feign)'` before writing a query.
+
+| Instrumentation | Prometheus metric | Client · endpoint · status labels | Error |
+|---|---|---|---|
+| OTel agent | `http_client_request_duration_seconds` | `server_address` · `http_request_method` (`url_template` only if available) · `http_response_status_code` | `error_type!=""` |
+| Spring Cloud OpenFeign + `feign-micrometer` with Actuator (`MicrometerObservationCapability`) | `http_client_requests_seconds` | `clientName` (interface, with package) · `http_method`, `http_url` (template) · `http_status_code` | `http_status_code!~"[123].."` (`CLIENT_ERROR` = no response) |
+| Same, with `SpringCompatibleFeignObservationConvention` (Feign ≥ 13.19, opt-in, experimental) | `http_client_requests_seconds` | `client_name` (host) · `method`, `uri` · `status` | `outcome!~"SUCCESS\|REDIRECTION\|INFORMATIONAL"` |
+| `RestClient`, `RestTemplate`, `WebClient` (built from Spring's injected builder) | `http_client_requests_seconds` | `client_name` (host) · `method`, `uri` · `status` | same as above |
+| Feign without an `ObservationRegistry` (`MicrometerCapability`) | `feign_Client_seconds` and variations | `client` · `method` (Java method) · `host` | separate response code counter; prefer the observation |
+
+- **Without `io.github.openfeign:feign-micrometer` on the classpath, Feign emits no metric at all.** It is the most common gap: add the dependency, do not look for the number at the proxy.
+- **Percentiles** need `management.metrics.distribution.percentiles-histogram.http.client.requests=true` (`MET-10`).
+- **Feign and `RestClient`/`WebClient` in the same application** use the same name with different keys: the Prometheus registry keeps the first and drops the other (`MET-11`). Align with the Spring-compatible convention (check that your Spring Cloud version brings Feign ≥ 13.19) or with a common `ObservationConvention`.
+- `http_url` must be the template (`/v1/stock/{sku}`). A method that receives a `URI` or builds the path by hand brings the raw value (`ATR-01`).
+- The Feign observation measures each HTTP attempt; retries add up. The circuit breaker appears in `resilience4j_circuitbreaker_*`.
+
+```promql
+# rate, error rate and p95 of each endpoint of a Feign client (default keys)
+sum by (http_method, http_url) (rate(http_client_requests_seconds_count{application="orders", clientName="com.example.orders.PaymentClient"}[5m]))
+sum by (http_method, http_url) (rate(http_client_requests_seconds_count{application="orders", clientName="com.example.orders.PaymentClient", http_status_code!~"[123].."}[5m]))
+  / sum by (http_method, http_url) (rate(http_client_requests_seconds_count{application="orders", clientName="com.example.orders.PaymentClient"}[5m]))
+histogram_quantile(0.95, sum by (le, http_method, http_url) (rate(http_client_requests_seconds_bucket{application="orders", clientName="com.example.orders.PaymentClient"}[5m])))
+```
+
+In `gen_dashboard.py`: `convention: micrometer` and `kind: feign` (or `kind: http` with the Spring-compatible keys).
+
 **Views and temporality** with the agent: `otel.instrumentation.*` properties, `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`; the buckets of the agent's HTTP metrics already follow semconv. Custom Views: agent extension or manual SDK (check the "extensions" documentation).
 
 ## 6. Traces
