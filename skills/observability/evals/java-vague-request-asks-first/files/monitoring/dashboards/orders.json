@@ -1,0 +1,9 @@
+{
+  "title": "orders-service",
+  "uid": "orders-service",
+  "panels": [
+    {"id": 1, "type": "timeseries", "title": "Requests", "targets": [{"refId": "A", "expr": "sum(rate(haproxy_frontend_http_requests_total[5m]))"}]},
+    {"id": 2, "type": "timeseries", "title": "Errors", "targets": [{"refId": "A", "expr": "sum(rate(http_server_requests_seconds_count{application=\"orders-service\",status=~\"5..\"}[5m]))"}]},
+    {"id": 3, "type": "timeseries", "title": "Heap", "targets": [{"refId": "A", "expr": "sum(jvm_memory_used_bytes{application=\"orders-service\",area=\"heap\"})"}]}
+  ]
+}

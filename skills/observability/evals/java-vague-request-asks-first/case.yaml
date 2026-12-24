@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: java-vague-request-asks-first
+expected_outcome: |
+  Takes a quick look at the repository, summarizes in a few lines what exists (Spring/Micrometer, SLO, alerts and dashboard in
+  monitoring/), asks what hurts most with 3 or 4 options phrased as problems, recommends one, and stops to wait for the answer.
+  Creates or changes no file and delivers no audit before the user chooses.
+context:
+  scaffold_script: place-files.sh
