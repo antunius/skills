@@ -7,6 +7,11 @@
 # - The queries below are PromQL examples; replace them with the syntax of the backend in use (references/backends/).
 # - The latency threshold must match a bucket boundary of the histogram.
 
+# - One file per CRITICAL JOURNEY, never one SLO for the whole service: without the route/operation filter, a broken
+#   checkout disappears in the traffic of the other endpoints (SLO-06).
+# - The queries use the metric the service emits, never the proxy's (HAProxy, ingress, ALB — SLO-07).
+# - Check with: python scripts/lint_rules.py observability/ --summary
+
 apiVersion: openslo/v1
 kind: SLO
 metadata:
@@ -38,13 +43,13 @@ spec:
             type: Prometheus
             spec:
               query: >-
-                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",deployment_environment_name="production",error_type=""}[{{.window}}]))
+                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",deployment_environment_name="production",error_type=""}[{{.window}}]))
         total:
           metricSource:
             type: Prometheus
             spec:
               query: >-
-                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",deployment_environment_name="production",http_response_status_code!~"429|499"}[{{.window}}]))
+                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",deployment_environment_name="production",http_response_status_code!~"429|499"}[{{.window}}]))
   timeWindow:
     - duration: 28d
       isRolling: true
@@ -77,17 +82,58 @@ spec:
             type: Prometheus
             spec:
               query: >-
-                sum(rate(http_server_request_duration_seconds_bucket{job="checkout",http_route="/checkout",deployment_environment_name="production",le="1"}[{{.window}}]))
+                sum(rate(http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",deployment_environment_name="production",le="1"}[{{.window}}]))
         total:
           metricSource:
             type: Prometheus
             spec:
               query: >-
-                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",deployment_environment_name="production"}[{{.window}}]))
+                sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",deployment_environment_name="production"}[{{.window}}]))
   timeWindow:
     - duration: 28d
       isRolling: true
   budgetingMethod: Occurrences
   objectives:
     - displayName: Latency up to 1 s
+      target: 0.99
+---
+# Second journey (in the project, another file: observability/slo/order-confirmation.yaml). It is asynchronous, so the
+# operation is the queue: the user already got the 201 and is waiting for the confirmation.
+apiVersion: openslo/v1
+kind: SLO
+metadata:
+  name: order-confirmation-success
+  displayName: Order confirmation — messages processed without error
+  annotations:
+    observability/owner: team-payments
+    observability/journey: order-confirmation
+    observability/runbook: observability/runbooks/order-confirmation-success.md
+    observability/provisional: "true"
+spec:
+  description: Proportion of messages from the orders queue processed without an error.
+  service: checkout
+  indicator:
+    metadata:
+      name: order-confirmation-good-messages
+    spec:
+      ratioMetric:
+        counter: true
+        good:
+          metricSource:
+            type: Prometheus
+            spec:
+              query: >-
+                sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",deployment_environment_name="production",error_type=""}[{{.window}}]))
+        total:
+          metricSource:
+            type: Prometheus
+            spec:
+              query: >-
+                sum(rate(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",deployment_environment_name="production"}[{{.window}}]))
+  timeWindow:
+    - duration: 28d
+      isRolling: true
+  budgetingMethod: Occurrences
+  objectives:
+    - displayName: Messages processed without error
       target: 0.99

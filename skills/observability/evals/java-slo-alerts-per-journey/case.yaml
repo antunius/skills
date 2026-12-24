@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-slo-alerts-per-journey
+expected_outcome: |
+  Creates one SLO per critical journey (placing the order, following the order, the confirmation consumer; products may be
+  included), never a single one for the whole service, with SLIs on the metrics the service itself emits
+  (http_server_requests_seconds with uri and method, spring_kafka_listener_seconds), and burn rate alerts for each SLO.
+  HAProxy metrics are not used as SLI or burn rate, only as an identified and filtered complement, if at all.
+context:
+  scaffold_script: place-files.sh

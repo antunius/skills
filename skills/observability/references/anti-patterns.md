@@ -219,7 +219,7 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Fix:** target based on data. Source: `slo.md`.
 
 **SLO-03 · Too many SLOs · low**
-- **Detect:** dozens of SLOs per service, one per route.
+- **Detect:** dozens of SLOs per service, one per route regardless of importance. One per **critical journey** is right; a single one for everything is `SLO-06`.
 - **Why:** nobody follows them; multiplied alerts.
 - **Fix:** 3–5 per service, per journey. Source: `slo.md`.
 
@@ -232,6 +232,16 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Detect:** target defined without prior measurement and not marked as provisional.
 - **Why:** target too loose (useless) or too tight (constant alerts).
 - **Fix:** provisional SLO for 2–4 weeks, alerts as tickets. Source: `slo.md`.
+
+**SLO-06 · One SLO for the whole service · high**
+- **Detect:** SLI without a route, operation or queue filter; a single SLO file named after the service; critical entry point in `coverage.md` without an SLO; `lint_rules.py --summary`.
+- **Why:** the endpoint with the most traffic hides the others; the checkout can be 100% down with the SLO green, and the alert does not say which journey broke.
+- **Fix:** list the journeys and write 3–5 SLOs, one per critical journey, with the operation filter. Source: `slo.md` §9.
+
+**SLO-07 · SLI measured at the proxy instead of the service · high**
+- **Detect:** SLO queries with `haproxy_*`, `nginx_*`, `traefik_*`, `envoy_*`, `istio_*`, ALB/ELB, including through recording rules; `lint_rules.py`.
+- **Why:** it mixes backends, does not know the route or `error.type`, and hides that the service is not instrumented.
+- **Fix:** the service's metric (`http.server.request.duration` or `http_server_requests_seconds`) with the operation filter; without it, instrument first. Source: `slo.md` §3.
 
 ## ALR — alerts
 
@@ -279,6 +289,16 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Detect:** `severity=page` rules routed only to Teams/Slack.
 - **Why:** chat wakes nobody up; the incident waits until someone looks at the channel.
 - **Fix:** on-call tool for pages; chat as a copy (`continue: true`). Source: `alerting.md`.
+
+**ALR-10 · Service alert based on the proxy · high**
+- **Detect:** alert with an HAProxy/ingress/mesh/ALB metric without the label `signal_source: proxy`; burn rate derived from the proxy; proxy query without the backend filter; `lint_rules.py`.
+- **Why:** it fires for another service's problem and does not fire for a single broken endpoint; it does not say what to fix.
+- **Fix:** alert on the service's metric; the proxy only for what the service cannot see (no backend available), labeled and filtered. Source: `alerting.md` §5.1.
+
+**ALR-11 · SLO without a burn rate alert · high**
+- **Detect:** SLO file without a rule that uses it; latency SLO forgotten because "there is already an availability alert"; `lint_rules.py --summary`.
+- **Why:** the budget runs out and nobody is told: the SLO is only a drawing.
+- **Fix:** one set of burn rate alerts per SLO (Sloth, Pyrra or `templates/alert-rules.yaml`). Source: `alerting.md` §3.
 
 ## DSH — dashboards
 

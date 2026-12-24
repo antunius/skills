@@ -1,0 +1,155 @@
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+import lint_rules  # noqa: E402
+from test_scripts import TEMPLATES, run, write  # noqa: E402
+
+GOOD = 'sum(rate(http_server_requests_seconds_count{application="orders",%sstatus!~"5.."}[{{.window}}]))'
+TOTAL = 'sum(rate(http_server_requests_seconds_count{application="orders"%s}[{{.window}}]))'
+
+
+def slo(name="place-order", good=None, total=None, journey="place-order", route='uri="/orders"'):
+    good = good or GOOD % (route + "," if route else "")
+    total = total or TOTAL % ("," + route if route else "")
+    note = f"\n  annotations: {{observability/journey: {journey}}}" if journey else ""
+    return f"""apiVersion: openslo/v1
+kind: SLO
+metadata:
+  name: {name}{note}
+spec:
+  service: orders
+  indicator:
+    spec:
+      ratioMetric:
+        good: {{metricSource: {{spec: {{query: '{good}'}}}}}}
+        total: {{metricSource: {{spec: {{query: '{total}'}}}}}}
+"""
+
+
+def rules(expr, name="PlaceOrderBurnFast", labels="severity: page, team: orders", record="", notes="runbook_url: x"):
+    return f"""groups:
+  - name: g
+    rules:{record}
+      - alert: {name}
+        expr: '{expr}'
+        labels: {{{labels}}}
+        annotations: {{{notes}}}
+"""
+
+
+BURN = ('slo:place_order:error_ratio_rate1h > (14.4 * 0.005) and slo:place_order:error_ratio_rate5m > (14.4 * 0.005) '
+        'and on() slo:place_order:requests_1h > 100')
+
+
+class TestLintRules(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def lint(self, **files):
+        for name, text in files.items():
+            write(os.path.join(self.tmp, name + (".md" if name == "coverage" else ".yaml")), text)
+        project, findings = lint_rules.load_project([self.tmp])
+        return {(f.target, f.code) for f in findings + lint_rules.lint(project)}
+
+    def test_templates_are_clean(self):
+        paths = [os.path.join(TEMPLATES, f) for f in ("slo.yaml", "alert-rules.yaml", "alert-rules.grafana.yaml")]
+        code, out, _ = run(lint_rules.main, paths)
+        self.assertEqual(0, code, out)
+        self.assertIn("0 error(s), 0 warning(s)", out)
+
+    def test_good_project(self):
+        self.assertEqual(set(), self.lint(slo=slo(), rules=rules(BURN)))
+
+    def test_slo_for_the_whole_service(self):
+        f = self.lint(slo=slo(name="orders", route="", journey=""))
+        self.assertIn(("orders", "SLO-06"), f)
+        for not_a_filter in ('uri=~".*"', 'uri!="/health"', 'method="POST"'):
+            self.assertIn(("place-order", "SLO-06"), self.lint(slo=slo(route=not_a_filter)), not_a_filter)
+
+    def test_domain_metric_is_already_a_journey(self):
+        q = "sum(rate(orders_notifications_total[{{.window}}]))"
+        self.assertNotIn(("place-order", "SLO-06"), self.lint(slo=slo(good=q, total=q)))
+
+    def test_sli_on_the_proxy(self):
+        q = 'sum(rate(haproxy_backend_http_responses_total{proxy="orders"}[{{.window}}]))'
+        self.assertIn(("place-order", "SLO-07"), self.lint(slo=slo(good=q, total=q)))
+
+    def test_proxy_behind_a_recording_rule(self):
+        record = "\n      - {record: 'orders:errors:rate5m', expr: 'sum(rate(haproxy_backend_http_responses_total[5m]))'}"
+        f = self.lint(slo=slo(good="orders:errors:rate5m", total="orders:errors:rate5m"),
+                      rules=rules("orders:errors:rate5m > 1", name="OrdersErrors", record=record))
+        self.assertIn(("place-order", "SLO-07"), f)
+        self.assertIn(("OrdersErrors", "ALR-10"), f)
+
+    def test_proxy_alert_as_complement(self):
+        expr = 'sum(haproxy_backend_active_servers{proxy="orders"}) == 0'
+        labeled = "severity: ticket, team: orders, signal_source: proxy"
+        self.assertIn(("X", "ALR-10"), self.lint(rules=rules(expr, name="X")))
+        self.assertEqual(set(), self.lint(rules=rules(expr, name="X", labels=labeled)))
+        whole_app = "sum(haproxy_backend_active_servers) == 0"
+        self.assertIn(("X", "ALR-10"), self.lint(rules=rules(whole_app, name="X", labels=labeled)))
+        self.assertIn(("XBurnFast", "ALR-10"), self.lint(rules=rules(expr, name="XBurnFast", labels=labeled)))
+
+    def test_proxy_name_in_a_label_value_is_not_a_proxy_metric(self):
+        expr = 'rate(container_cpu_usage_seconds_total{container="nginx_app"}[5m]) > 1'
+        self.assertEqual(set(), self.lint(rules=rules(expr, name="X")))
+
+    def test_the_proxy_team_monitors_the_proxy(self):
+        expr = "sum(rate(haproxy_process_failed_total[5m])) > 1"
+        self.assertEqual(set(), self.lint(rules=rules(expr, name="X", labels="severity: page, team: infra, service: haproxy")))
+
+    def test_slo_without_burn_rate(self):
+        self.assertIn(("place-order", "ALR-11"), self.lint(slo=slo()))
+        # the volume clause of another SLO's alert does not count as coverage
+        other = BURN.replace("place_order:error", "follow_order:error")
+        self.assertIn(("place-order", "ALR-11"), self.lint(slo=slo(), rules=rules(other, name="FollowOrderBurnFast")))
+
+    def test_inline_burn_rate_matches_by_metric_and_operation(self):
+        expr = ('(sum(rate(http_server_requests_seconds_count{uri="%s",status=~"5.."}[1h])) / '
+                'sum(rate(http_server_requests_seconds_count{uri="%s"}[1h]))) / (1 - 0.995) > 14.4')
+        self.assertNotIn(("place-order", "ALR-11"),
+                         self.lint(slo=slo(), rules=rules(expr.replace("%s", "/orders"), name="OrdersBudget")))
+        self.assertIn(("place-order", "ALR-11"),
+                      self.lint(slo=slo(), rules=rules(expr.replace("%s", "/carts"), name="CartsBudget")))
+
+    def test_runbook_owner_and_volume(self):
+        f = self.lint(rules=rules(BURN.split(" and on()")[0], labels="severity: page", notes="summary: x"))
+        self.assertIn(("PlaceOrderBurnFast", "ALR-02"), f)
+        self.assertIn(("PlaceOrderBurnFast", "ALR-04"), f)
+
+    def test_critical_entry_point_without_slo(self):
+        coverage = ("| Point | Type | Crit. | SLO |\n|---|---|:-:|:-:|\n| `POST /orders` | inbound HTTP | C | ❌ |\n"
+                    "| `GET /a` | inbound HTTP | N | — |\n| Stripe | outbound HTTP | C | — |\n| `GET /b` | inbound HTTP | C | ✅ |\n")
+        self.assertEqual({("`POST /orders`", "SLO-06")}, self.lint(coverage=coverage))
+
+    def test_sloth(self):
+        text = ('version: prometheus/v1\nservice: orders\nslos:\n  - name: orders\n    sli:\n      events:\n'
+                "        error_query: 'sum(rate(haproxy_backend_http_responses_total[{{.window}}]))'\n"
+                "        total_query: 'sum(rate(haproxy_backend_http_responses_total[{{.window}}]))'\n    alerting: {name: X}\n")
+        f = self.lint(sloth=text)
+        self.assertIn(("orders", "SLO-07"), f)
+        self.assertNotIn(("orders", "ALR-11"), f)
+
+    def test_cli(self):
+        write(os.path.join(self.tmp, "slo.yaml"), slo())
+        write(os.path.join(self.tmp, "helm.yaml"), "groups:\n  {{- range .Values.x }}\n  - a: [\n")
+        code, out, _ = run(lint_rules.main, [self.tmp, "--summary"])
+        self.assertEqual(1, code)
+        self.assertIn("| place-order | orders | place-order | `http_server_requests_seconds_count` | `uri=/orders` | — (none) |", out)
+        self.assertIn("could not be read", out)
+        _, out, _ = run(lint_rules.main, [self.tmp, "--format", "json"])
+        self.assertEqual(1, json.loads(out)["slos"])
+
+
+if __name__ == "__main__":
+    unittest.main()

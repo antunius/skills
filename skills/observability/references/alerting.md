@@ -76,6 +76,21 @@ Silence is the hardest failure mode to notice.
 - **Scheduled job that did not run:** `now − last success > interval × N` (`async-and-batch.md`).
 - **Watchdog:** an alert that is **always firing** on purpose, routed to a dead man's switch service; if it **stops** arriving, the alerting pipeline is broken.
 
+## 5.1 Signal source: the service, not the proxy
+
+Every alert about a service uses the metric **the service emits**, filtered by the journey's operation. HAProxy, NGINX, ingress, Envoy/Istio and ALB metrics are not a shortcut for when the service's metric is missing (`ALR-10`): they add up every backend, do not know the route or the `error.type`, and the on-call engineer cannot tell which endpoint broke.
+
+The proxy is valid **only as a complement**, for what the service cannot see:
+
+| Case | Example (native HAProxy exporter) |
+|---|---|
+| no instance available | `sum(haproxy_backend_active_servers{proxy="checkout"}) == 0` |
+| connections refused before reaching the service | `sum(rate(haproxy_backend_connection_errors_total{proxy="checkout"}[5m])) > 0` |
+
+Conditions: label `signal_source: proxy`; a filter for **the service's backend**, never the whole application; not a burn rate; and the equivalent alert on the service's metric exists. If the service went down entirely, the absence alert already covers it.
+
+If the service does not emit the metric the alert needs, stop and say so: propose the instrumentation, and leave the alert pending.
+
 ## 6. Anatomy of a rule
 
 ```yaml
@@ -175,4 +190,4 @@ Incident process and postmortems are out of scope; what matters for this skill: 
 
 ## 17. Anti-patterns
 
-Details in `anti-patterns.md`: `ALR-01` (page on a cause, e.g. CPU > 80%), `ALR-02` (no runbook or no owner), `ALR-03` (flapping), `ALR-04` (no minimum traffic volume), `ALR-05` (one incident generating dozens of alerts), `ALR-06` (job that did not run without an absence alert), `ALR-07` (legacy Teams webhook), `ALR-08` (page to chat only), `ALR-09` (service without an absence alert), `ASY-03` (DLQ without an alert).
+Details in `anti-patterns.md`: `ALR-01` (page on a cause, e.g. CPU > 80%), `ALR-02` (no runbook or no owner), `ALR-03` (flapping), `ALR-04` (no minimum traffic volume), `ALR-05` (one incident generating dozens of alerts), `ALR-06` (job that did not run without an absence alert), `ALR-07` (legacy Teams webhook), `ALR-08` (page to chat only), `ALR-09` (service without an absence alert), `ALR-10` (alert based on the proxy), `ALR-11` (SLO without a burn rate alert), `ASY-03` (DLQ without an alert).

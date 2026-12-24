@@ -14,7 +14,7 @@ Requirements: Python >= 3.11 and the SDK at a PINNED version:
 Do not install it without a version: PyPI has old releases with an epoch (e.g. 1769699998!10.1.0, made for
 Grafana 10.1) that pip considers "newer". YAML validation and query linting do not need the SDK.
 
-Rows generated (references/dashboards.md, section 2): SLOs (SLI, remaining budget, burn rate 1h/6h per SLO) →
+Rows generated (references/dashboards.md, section 2): SLOs (SLI, remaining budget, burn rate 1h/6h: 4 panels, one series per SLO) →
 inbound RED (rate by route, errors by error.type, p50/p95/p99, heatmap, slowest routes) → one line per
 dependency (errors and p95, critical ones first) → saturation → specific panels. Variables $env (+ $version),
 deploy annotations (tags deploy + service) and links at the top.
@@ -379,9 +379,11 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
                 p = p.thresholds_style(cb.GraphThresholdsStyleConfig().mode(common.GraphThresholdsStyleMode.LINE))
         return finish(p, title, desc, unit, w, h)
 
-    def single(kind, title, desc, unit, query, w, steps, h=6, **extra):
-        p = sdk[kind].Panel().with_target(query).reduce_options(
+    def single(kind, title, desc, unit, queries, w, steps, h=6, **extra):
+        p = sdk[kind].Panel().reduce_options(
             cb.ReduceDataOptions().calcs(["lastNotNull"]).values(False))
+        for b in queries:
+            p = p.with_target(b)
         if steps:
             p = p.thresholds(thresholds(steps))
         for k, v in extra.items():
@@ -427,23 +429,23 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
     # Row 1 — SLOs
     if slos:
         d = d.with_row(row("SLOs"))
-        for slo in slos:
-            sq = slo_queries(slo)
-            budget_note = (f"Target {slo.target:.4g} over {slo.window}. SLO queries (they do not follow $env). "
-                           f"A long window is expensive: prefer recording rules (dashboards.md, section 10).")
-            d = d.with_panel(single(
-                "stat", f"{slo.title} ({slo.window})", f"Below the target = budget exhausted. {budget_note}",
-                "percentunit", q(sq["sli"]), 6, [(None, "red"), (slo.target, "green")], decimals=3))
-            d = d.with_panel(single(
-                "gauge", f"{slo.title} — remaining budget",
-                "Below 25%: follow the SLO's error budget policy. Negative = exhausted.",
-                "percentunit", q(sq["budget"]), 6, [(None, "red"), (0, "orange"), (0.25, "green")],
-                max=1))
+        # One panel per question, one series per SLO: with SLOs per journey, panels per SLO would not fit (DSH-01).
+        sq = [(slo, slo_queries(slo), chr(65 + i)) for i, slo in enumerate(slos[:26])]
+        d = d.with_panel(single(
+            "stat", "SLI per SLO", "Compare with the target in the name. SLO queries do not follow $env. A long window is "
+            "expensive: prefer recording rules (dashboards.md, section 10).", "percentunit",
+            [q(x["sli"], f"{slo.title} (target {slo.target * 100:g}%, {slo.window})", ref) for slo, x, ref in sq],
+            12, None, decimals=3))
+        d = d.with_panel(single(
+            "gauge", "Remaining budget per SLO",
+            "Below 25%: follow the SLO's error budget policy. Negative = exhausted.", "percentunit",
+            [q(x["budget"], slo.title, ref) for slo, x, ref in sq], 12,
+            [(None, "red"), (0, "orange"), (0.25, "green")], max=1))
+        for window, key, limit in (("1h", "burn_1h", BURN_FAST), ("6h", "burn_6h", BURN_SLOW)):
             d = d.with_panel(ts(
-                f"{slo.title} — burn rate",
-                f"Above {BURN_FAST:g} (1h) or {BURN_SLOW:g} (6h) = the SLO's page alerts.",
-                "x", [q(sq["burn_1h"], "1h", "A"), q(sq["burn_6h"], "6h", "B")], w=12, h=6,
-                steps=[(None, "green"), (BURN_SLOW, "orange"), (BURN_FAST, "red")], line=True))
+                f"Burn rate {window} per SLO", f"The line that goes above {limit:g} is the journey that is paging.",
+                "x", [q(x[key], slo.title, ref) for slo, x, ref in sq], w=12, h=6,
+                steps=[(None, "green"), (limit, "red")], line=True))
     elif cfg.get("slos"):
         warnings.append("no usable SLO found — SLO row omitted")
     else:
@@ -510,7 +512,7 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
                 d = d.with_panel(ts(p["title"], p["description"], p["unit"], targets, w=w,
                                     steps=steps, line=bool(steps)))
             elif viz in ("stat", "gauge"):
-                d = d.with_panel(single(viz, p["title"], p["description"], p["unit"], targets[0], w, steps))
+                d = d.with_panel(single(viz, p["title"], p["description"], p["unit"], targets[:1], w, steps))
             else:
                 tb = sdk["table"].Panel()
                 for t in targets:

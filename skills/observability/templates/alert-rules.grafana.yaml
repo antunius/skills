@@ -26,10 +26,10 @@ groups:
               instant: true
               expr: |
                 (
-                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[1h]))
-                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[1h]))
+                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[1h]))
+                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[1h]))
                 ) / (1 - 0.995)
-                and on() sum(increase(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[1h])) > 100
+                and on() sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[1h])) > 100
           - refId: B
             relativeTimeRange: { from: 300, to: 0 }
             datasourceUid: prometheus
@@ -38,8 +38,8 @@ groups:
               instant: true
               expr: |
                 (
-                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[5m]))
-                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[5m]))
+                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[5m]))
+                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[5m]))
                 ) / (1 - 0.995)
           - refId: C
             datasourceUid: __expr__
@@ -74,8 +74,8 @@ groups:
               instant: true
               expr: |
                 (
-                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[3d]))
-                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[3d]))
+                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[3d]))
+                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[3d]))
                 ) / (1 - 0.995)
           - refId: B
             relativeTimeRange: { from: 21600, to: 0 }
@@ -85,8 +85,8 @@ groups:
               instant: true
               expr: |
                 (
-                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout",error_type!=""}[6h]))
-                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_route="/checkout"}[6h]))
+                  sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type!=""}[6h]))
+                  / sum(rate(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[6h]))
                 ) / (1 - 0.995)
           - refId: C
             datasourceUid: __expr__

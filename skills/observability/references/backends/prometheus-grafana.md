@@ -85,10 +85,18 @@ histogram_quantile(0.99, sum(rate(http_server_request_duration_seconds{job="chec
 sum(rate(http_server_request_duration_seconds_bucket{job="checkout", http_route="/checkout", le="1"}[28d]))
   / sum(rate(http_server_request_duration_seconds_count{job="checkout", http_route="/checkout"}[28d]))
 
-# 5. Burn rate (SLO 99.5%) over the 1h window
+# The same SLIs with Micrometer / Spring Boot (POST /orders): there is no error_type; the server's error is 5xx
+1 - (
+  sum(rate(http_server_requests_seconds_count{application="orders", method="POST", uri="/orders", status=~"5.."}[28d]))
+  / sum(rate(http_server_requests_seconds_count{application="orders", method="POST", uri="/orders", status!~"429|499"}[28d]))
+)
+sum(rate(http_server_requests_seconds_bucket{application="orders", method="POST", uri="/orders", le="1.0"}[28d]))
+  / sum(rate(http_server_requests_seconds_count{application="orders", method="POST", uri="/orders"}[28d]))
+
+# 5. Burn rate (SLO 99.5%) over the 1h window — always with the journey's route/operation, never the whole service
 (
-  sum(rate(http_server_request_duration_seconds_count{job="checkout", error_type!=""}[1h]))
-  / sum(rate(http_server_request_duration_seconds_count{job="checkout"}[1h]))
+  sum(rate(http_server_request_duration_seconds_count{job="checkout", http_route="/checkout", error_type!=""}[1h]))
+  / sum(rate(http_server_request_duration_seconds_count{job="checkout", http_route="/checkout"}[1h]))
 ) / (1 - 0.995)
 
 # 6. Slowest routes (p95)
