@@ -90,13 +90,13 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Why:** messages contain IDs and values; unlimited cardinality and possible PII.
 - **Fix:** status as a string, qualified class name, `timeout`, `_OTHER`. Source: `errors.md`.
 
-**ATR-03 · Inconsistent names across services · medium**
-- **Detect:** `userId`, `user_id`, `user.id` in the same project; values `HIT`/`hit`/`true`.
+**ATR-03 · Tag name outside the convention or inconsistent · medium**
+- **Detect:** key that breaks the convention of the client in use (OTel and Micrometer: lowercase, dots between namespaces, `snake_case` inside them; Prometheus client: `snake_case`), such as `paymentMethod` or `Status`; the same concept with more than one spelling (`userId`, `user_id`, `user.id`), in one project or across services; key outside the catalog; values `HIT`/`hit`/`true`; `lint_metrics.py --scan --inventory`. Check **every** tag of **every** metric, not a sample.
 - **Why:** queries and links between signals break at the boundaries.
 - **Fix:** `observability/attributes.yaml` catalog + lint. Source: `attributes.md`.
 
 **ATR-04 · Custom attribute that duplicates semconv · low**
-- **Detect:** `http.status`, `httpMethod`, `db_name`, `queue` instead of the standard names.
+- **Detect:** `http.status`, `httpMethod`, `db_name`, `queue` instead of the standard names. The names the client itself uses by default (`method`, `uri`, `status`, `outcome` in Micrometer; `method`, `code` in Prometheus) are not findings outside the OTel SDK.
 - **Why:** tools and ready-made dashboards do not recognize it.
 - **Fix:** `http.response.status_code`, `http.request.method`, `db.namespace`, `messaging.destination.name`. Source: `attributes.md`.
 

@@ -143,7 +143,8 @@ An exemplar is a point in the metric that carries the `trace_id` of a real measu
 
 ## 11. Project with existing metrics
 
-- Keep the existing standard (e.g. the Prometheus client's `http_requests_total`). Consistency within the project is worth more than semconv.
+- Keep the existing standard (e.g. the Prometheus client's `http_requests_total`). Consistency within the project is worth more than semconv **when creating a new metric**.
+- Keeping is not approving: in an `audit`, every name or tag outside the convention of the client in use is a finding, even if it is old and the whole project does the same. Record it with the correct name and the migration plan; do not rename it.
 - Never rename without a **migration plan**: emit both for a period, migrate dashboards and alerts, remove the old one.
 - New metrics follow semconv only if the project already uses the OTel SDK; otherwise, follow the convention of the client in use.
 
@@ -162,7 +163,7 @@ An exemplar is a point in the metric that carries the `trace_id` of a real measu
 
 Automate what you can:
 - **Unit test** with an in-memory reader/registry: run the operation, collect and check name, unit, attributes and value — including on the error path (code in `languages/`).
-- **`scripts/lint_metrics.py`** on the definitions (`observability/metrics.yaml`) and `--scan src/` on the code: catches names outside the convention, units, inconsistent buckets, Timer without a histogram, high-cardinality labels, inconsistent tags and budget overruns.
+- **`scripts/lint_metrics.py`** on the definitions (`observability/metrics.yaml`) and `--scan src/` on the code: catches names outside the convention, units, inconsistent buckets, Timer without a histogram, tags outside the convention or the catalog, high-cardinality labels, inconsistent tags and budget overruns. `--inventory` lists every metric with its tags and verdict; `UNRESOLVED` marks what the scan could not read and you must check by hand.
 - In the response, show the real output of the steps you ran (the metric's line in `/metrics`, the query) and say which ones you did **not** run.
 
 ## 13. Anti-patterns

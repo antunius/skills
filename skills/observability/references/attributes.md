@@ -105,7 +105,7 @@ attributes:
     pii: false
 ```
 
-`scripts/lint_metrics.py` reads this file and flags a metric attribute outside the catalog, a value outside the list and an attribute forbidden on metrics.
+`scripts/lint_metrics.py` reads this file and flags a metric attribute outside the catalog, a value outside the list and an attribute forbidden on metrics. With `--scan src/`, it checks the tags found in the code against the nearest `observability/attributes.yaml`, treating `.` and `_` as equal (`http_route` in Prometheus is `http.route` in the catalog).
 
 ## 7. Baggage
 
@@ -122,4 +122,4 @@ Baggage does **not** become an attribute by itself: copy it explicitly to the sp
 
 ## 8. Anti-patterns
 
-Details in `anti-patterns.md`: `ATR-01` (raw path in `http.route`), `ATR-02` (open `error.type`), `ATR-03` (inconsistent names across services), `ATR-04` (custom attribute that duplicates semconv), `MET-01` (high cardinality in a metric).
+Details in `anti-patterns.md`: `ATR-01` (raw path in `http.route`), `ATR-02` (open `error.type`), `ATR-03` (tag name outside the convention or inconsistent), `ATR-04` (custom attribute that duplicates semconv), `MET-01` (high cardinality in a metric).
