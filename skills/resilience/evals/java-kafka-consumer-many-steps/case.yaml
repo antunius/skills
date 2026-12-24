@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-kafka-consumer-many-steps
+expected_outcome: |
+  Audits fulfillment-service, whose Kafka consumer runs 8 synchronous steps over two Postgres databases, Redis and two HTTP
+  partners. Lists all 8 steps in order, sees that @Transactional covers only the orders database and that the invoice error is
+  swallowed, and writes a flow with a failure (or an explicit reason) for every step, not a sample. Runs it if Docker is
+  available; otherwise delivers it ready and says clearly that nothing was executed. Does not change src/.
+context:
+  scaffold_script: place-files.sh
