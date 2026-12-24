@@ -713,7 +713,7 @@ class TestGrafanaApply(unittest.TestCase):
         self.assertIn("checkout", self.fake.folders)
         self.assertIn("checkout-overview", self.fake.dashboards)
         self.assertIn(("checkout", "checkout-slo"), self.fake.groups)
-        self.assertEqual(len(self.fake.groups[("checkout", "checkout-slo")]["rules"]), 3)
+        self.assertEqual(len(self.fake.groups[("checkout", "checkout-slo")]["rules"]), 4)
         self.assertEqual(self.fake.contact_points["payments-teams-workflow"]["settings"]["url"], "https://teams.example/wf")
         self.assertEqual(self.fake.policies, {"receiver": "grafana-default-email"})  # without --include-policies
         code, out, _ = self.apply()

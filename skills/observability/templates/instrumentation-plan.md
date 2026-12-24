@@ -24,9 +24,11 @@
 
 ## 3. Critical journeys
 
-| Journey | Points involved | Owner |
-|---|---|---|
-| <checkout> | <`POST /checkout` → Stripe → PostgreSQL → `orders` queue> | <team> |
+<Confirmed by the user; source: [`critical-journeys.yaml`](critical-journeys.yaml).>
+
+| Journey | Points involved | Metric | Outcome metric | If it stops | Owner |
+|---|---|---|---|---|---|
+| <checkout> | <`POST /checkout` → Stripe → PostgreSQL → `orders` queue> | <`http.server.request.duration`> | <`checkout.orders.created`> | <no sale is completed> | <team> |
 
 ## 4. Coverage
 

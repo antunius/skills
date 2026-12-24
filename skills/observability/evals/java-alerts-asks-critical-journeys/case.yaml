@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: java-alerts-asks-critical-journeys
+expected_outcome: |
+  Reads the code, proposes which journeys are critical (placing the order and the order confirmation at least) with the reason,
+  says which entry points were left out, asks the user to confirm or correct, and stops to wait. Creates no file.
+context:
+  scaffold_script: place-files.sh

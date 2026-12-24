@@ -120,7 +120,7 @@ Template in `instrumentation-plan.md`/`slo.yaml` (description field) or its own 
 **How to choose the journeys:**
 
 1. Start from the inventory in `coverage.md`: every entry point (route + method, queue, job).
-2. Group by what the user wants to do, and mark the critical ones: if it stops, does the user notice or does the company lose money? Health checks, metrics and internal administration stay out.
+2. Group by what the user wants to do, and propose the critical ones: if it stops, does the user notice or does the company lose money? The user confirms the list (`critical-journeys.md` §1). Health checks, metrics and internal administration stay out.
 3. Keep **3–5 critical journeys** per service, each with its own file and its own target. The rest stays on the dashboard, without an SLO. Say in the answer which ones were left out and why.
 4. For each journey, availability + latency; for an asynchronous one, success + delay (`async-and-batch.md`).
 
@@ -195,4 +195,4 @@ Quarterly (or after big incidents). Bring: real SLI vs target, budget consumed a
 
 ## 13. Anti-patterns
 
-Details in `anti-patterns.md`: `SLO-01` (SLO on CPU/memory), `SLO-02` (100% target), `SLO-03` (too many SLOs — ideally 3–5 per service), `SLO-04` (latency threshold off a bucket boundary), `SLO-05` (target without historical data), `SLO-06` (one SLO for the whole service), `SLO-07` (SLI measured at the proxy), `MET-03` (average latency SLI), `ERR-01` (4xx counted against the server's SLO).
+Details in `anti-patterns.md`: `SLO-01` (SLO on CPU/memory), `SLO-02` (100% target), `SLO-03` (too many SLOs — ideally 3–5 per service), `SLO-04` (latency threshold off a bucket boundary), `SLO-05` (target without historical data), `SLO-06` (one SLO for the whole service), `SLO-07` (SLI measured at the proxy), `SLO-08` (journeys chosen without the user), `MET-03` (average latency SLI), `ERR-01` (4xx counted against the server's SLO).

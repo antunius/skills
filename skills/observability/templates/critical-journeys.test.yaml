@@ -1,0 +1,301 @@
+# Unit tests for critical-journeys.rules.yaml: every alert fires and does not fire.
+# Run: promtool test rules critical-journeys.test.yaml   (or the docker command in alert-rules.test.yaml)
+# The tests with a week of history evaluate thousands of minutes; keep these rules in their own file, or they get slow.
+
+rule_files:
+  - critical-journeys.rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # 1. Two weeks of checkout in a single timeline (one test, because each week evaluates 10080 minutes):
+  #    week 1: traffic from minute 0 to 400, then quiet · week 2: zero until 200, traffic until 400, quiet,
+  #    and the series disappears at 600 · week 3: nothing.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+10x400 4000x9879 4010+10x199 6000x200 stale'
+    alert_rule_test:
+      - eval_time: 10180m      # zero, and last week had traffic → fires
+        alertname: CheckoutStopped
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: stopped
+            exp_annotations:
+              summary: No checkout request in the last 10 minutes, when there should be some
+              description: "Normal for this time of the week: about 100 requests in 10 minutes. Now: zero."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stopped.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+      - eval_time: 10430m      # normal traffic
+        alertname: CheckoutStopped
+        exp_alerts: []
+      - eval_time: 10780m      # zero, but last week it was also quiet at this time
+        alertname: CheckoutStopped
+        exp_alerts: []
+      - eval_time: 20260m      # last week was an incident, two weeks ago was normal, the series is gone → fires
+        alertname: CheckoutStopped
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: stopped
+            exp_annotations:
+              summary: No checkout request in the last 10 minutes, when there should be some
+              description: "Normal for this time of the week: about 100 requests in 10 minutes. Now: zero."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stopped.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 2. Probe healthy → does not fire; probe failing → fires.
+  - interval: 1m
+    input_series:
+      - series: 'probe_success{job="synthetic-checkout"}'
+        values: '1x20 0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CheckoutProbeFailing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: CheckoutProbeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: stopped
+            exp_annotations:
+              summary: The synthetic checkout fails from every location
+              description: "The scripted checkout did not complete from any location, or the probe itself stopped running."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stopped.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 3. The probe itself does not run → fires (absent() copies the job label).
+  - interval: 1m
+    input_series:
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CheckoutProbeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: stopped
+              job: synthetic-checkout
+            exp_annotations:
+              summary: The synthetic checkout fails from every location
+              description: "The scripted checkout did not complete from any location, or the probe itself stopped running."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stopped.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 4. One request per minute, all failing: too little for the burn rate (test 3 of alert-rules.test.yaml), enough for CheckoutAllFailing.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type="500"}'
+        values: '0+1x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutAllFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: all_failing
+            exp_annotations:
+              summary: Every checkout request is failing
+              description: "15 requests in 15 minutes and none succeeded."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 5. One success among the failures → CheckoutAllFailing does NOT fire.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type="500"}'
+        values: '0+1x90'
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+1x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutAllFailing
+        exp_alerts: []
+
+  # 6. Requests succeed but no order is created → fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+2x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutNoOrderCreated
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: no_outcome
+            exp_annotations:
+              summary: Checkout answers without errors but no order is created
+              description: "30 requests without a server error in 15 minutes and no order created."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-no-order.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+      - eval_time: 70m
+        alertname: CheckoutAllFailing
+        exp_alerts: []
+
+  # 7. Orders being created → does NOT fire.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+2x90'
+      - series: 'checkout_orders_created_total{job="checkout"}'
+        values: '0+1x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutNoOrderCreated
+        exp_alerts: []
+
+  # 8. 80% above 5 s → fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+10x90'
+      - series: 'http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",le="5"}'
+        values: '0+2x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutTooSlow
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: slow
+            exp_annotations:
+              summary: Most checkout requests take longer than the client waits
+              description: "80% of the requests took more than 5 s in the last 15 minutes."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-latency.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 9. 10% above 5 s → does NOT fire (the latency SLO takes care of it).
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+10x90'
+      - series: 'http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",le="5"}'
+        values: '0+9x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutTooSlow
+        exp_alerts: []
+
+  # 10. Every call to Stripe failing → fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_client_request_duration_seconds_count{job="checkout",server_address="api.stripe.com",error_type="timeout"}'
+        values: '0+2x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutStripeDown
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: dependency
+            exp_annotations:
+              summary: Every call from checkout to Stripe is failing
+              description: "20 calls in 10 minutes and none succeeded."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stripe-down.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 11. Stripe with some errors → does NOT fire.
+  - interval: 1m
+    input_series:
+      - series: 'http_client_request_duration_seconds_count{job="checkout",server_address="api.stripe.com",error_type="timeout"}'
+        values: '0+2x90'
+      - series: 'http_client_request_duration_seconds_count{job="checkout",server_address="api.stripe.com"}'
+        values: '0+2x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: CheckoutStripeDown
+        exp_alerts: []
+
+  # 12. Consumer stopped with messages waiting → the stop fires.
+  - interval: 1m
+    input_series:
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}'
+        values: '0+5x30 150x60'
+      - series: 'orders_queue_oldest_message_age_seconds'
+        values: '0x30 0+60x60'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: OrderConfirmationStopped
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: order-confirmation
+              failure_case: stopped
+            exp_annotations:
+              summary: Messages are waiting and no order confirmation is processed
+              description: "Oldest message waiting for 39m 0s; nothing processed in 10 minutes."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/order-confirmation-stopped.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 13. Empty queue: zero processed is legitimate → nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}'
+        values: '150x90'
+      - series: 'orders_queue_oldest_message_age_seconds'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: OrderConfirmationStopped
+        exp_alerts: []
+
+  # 14. Every message failing → fires.
+  - interval: 1m
+    input_series:
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",error_type="timeout"}'
+        values: '0+1x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: OrderConfirmationAllFailing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: order-confirmation
+              failure_case: all_failing
+            exp_annotations:
+              summary: Every order confirmation is failing
+              description: "15 messages in 15 minutes and none processed without error."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/order-confirmation-success.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 15. Half of the messages failing → does NOT fire; only the burn rate (test 7 of alert-rules.test.yaml).
+  - interval: 1m
+    input_series:
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",error_type="timeout"}'
+        values: '0+1x90'
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}'
+        values: '0+1x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: OrderConfirmationAllFailing
+        exp_alerts: []

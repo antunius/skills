@@ -10,6 +10,7 @@
 # If the SLO is provisional, change severity: page to ticket.
 # Check: python scripts/lint_rules.py observability/ --summary
 # Tests: alert-rules.test.yaml  (promtool test rules alert-rules.test.yaml)
+# Extreme failures of each critical journey (zero requests, everything failing…): critical-journeys.rules.yaml
 # References: references/alerting.md, references/slo.md
 #
 # What each group does (neutral description, to translate to other backends):
@@ -213,6 +214,7 @@ groups:
           severity: ticket
           team: payments
           service: checkout
+          failure_case: telemetry
         annotations:
           summary: Checkout stopped sending telemetry
           runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/telemetry-absent.md
@@ -240,6 +242,8 @@ groups:
           severity: page
           team: payments
           service: checkout
+          journey: order-confirmation
+          failure_case: backlog
         annotations:
           summary: Oldest message in the orders queue waiting for more than 5 minutes
           description: "Current age: {{ $value | humanizeDuration }}."
