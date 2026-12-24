@@ -32,7 +32,7 @@ import scan_risks  # noqa: E402
 
 ALL_RULES = {
     "RES-HTTP-01", "RES-HTTP-02", "RES-RETRY-01", "RES-RETRY-02", "RES-CB-01", "RES-CONS-01", "RES-CONS-02",
-    "RES-CONS-03", "RES-CONS-04", "RES-CONS-05", "RES-MSG-01",
+    "RES-CONS-03", "RES-CONS-04", "RES-CONS-05", "RES-CONS-06", "RES-MSG-01",
     "RES-MSG-02", "RES-MSG-03", "RES-BIZ-01", "RES-BIZ-02", "RES-BIZ-03", "RES-LIFE-01", "RES-LIFE-02",
     "RES-DB-01", "RES-DB-02", "RES-CACHE-01", "RES-KAFKA-01",
 }
@@ -168,6 +168,7 @@ class TestScanSampleRepo(unittest.TestCase):
         self.assertRule("RES-CONS-03", "CheckoutService.java", "medium")
         self.assertRule("RES-CONS-04", "CheckoutService.java", "medium")
         self.assertRule("RES-CONS-05", "CheckoutService.java", "medium")
+        self.assertRule("RES-CONS-06", "ShipmentListener.java", "high")
 
     def test_business_rules(self):
         self.assertRule("RES-BIZ-01", "OrderController.java", "medium")
@@ -417,6 +418,164 @@ class S { StockClient stock; PaymentClient payment; void f(Event e) { %s } }""" 
 }""")
         self.clients()
         self.assertIn(("RES-CONS-02", "high"), [(f.id, f.severity) for f in self.cons()])
+
+    # ---- long flow with several stores (RES-CONS-06, --flows)
+    LISTENER = """class L { private final Flow flow;
+    @KafkaListener(topics = "orders") public void on(OrderEvent e) { flow.process(e); } }"""
+
+    def flows(self) -> List[scan_risks.Flow]:
+        s = scan_risks.Scanner(self.tmp)
+        s.scan()
+        return s.flows()
+
+    def multi(self) -> List[scan_risks.Finding]:
+        return [f for f in self.found() if f.id == "RES-CONS-06"]
+
+    def test_synchronous_flow_with_every_store_in_order(self):
+        self.java("L.java", self.LISTENER)
+        self.java("StockService.java", """class StockService { private final StockRepository repo;
+            public void decrease(OrderEvent e) { repo.save(x(e)); } }""")
+        self.java("Flow.java", """class Flow {
+    private final OrderRepository orders; private final StockService stock; private final MongoTemplate mongo;
+    private final JdbcClient legacy; private final StringRedisTemplate redis; private final S3Client s3;
+    private final KafkaTemplate<String, String> kafka; private final JavaMailSender mail; private final RestClient rest;
+    @Transactional public void process(OrderEvent e) {
+        if (orders.existsById(e.id())) return;
+        orders.save(a(e));
+        stock.decrease(e);
+        mongo.insert(c(e));
+        legacy.sql("insert into x values (?)").param(e.id()).update();
+        redis.opsForValue().set(e.id(), "x");
+        rest.post().uri("/charges").retrieve();
+        s3.putObject(r(e), body(e));
+        kafka.send("done", e.id());
+        mail.send(msg(e));
+        legacy.sql("select 1").query(Integer.class).single();
+        redis.opsForValue().get(e.id());
+    } }""")
+        (flow,) = self.flows()
+        self.assertEqual((flow.entry, flow.trigger), ("L.on", "KafkaListener"))
+        self.assertEqual([st.store for st in flow.steps], ["database", "database", "mongo", "database", "redis", "http", "s3",
+                                                           "messaging", "mail"])
+        self.assertEqual(flow.steps[1].via, "Flow.process → StockService.decrease")
+        self.assertEqual(flow.steps[1].transaction, flow.steps[0].transaction)      # propagates to the called bean
+        self.assertEqual(flow.units(), 7)                                           # the 3 database writes are one commit
+        (hit,) = self.multi()
+        self.assertEqual(hit.severity, "high")
+        self.assertIn("9 writes in 7 separate commits", hit.message)
+
+    def test_two_databases_in_one_transactional_method(self):
+        self.java("Cfg.java", """package x;
+@EnableJpaRepositories(basePackages = "x.orders", transactionManagerRef = "ordersTm")
+class A {}
+@EnableJpaRepositories(basePackages = "x.ledger", transactionManagerRef = "ledgerTm")
+class B {}""")
+        self.java("O.java", "package x.orders;\ninterface OrderRepository extends JpaRepository<Order, Long> {}")
+        self.java("G.java", "package x.ledger;\ninterface EntryRepository extends JpaRepository<Entry, Long> {}")
+        self.java("L.java", """class L { private final OrderRepository orders; private final EntryRepository entries;
+            @KafkaListener(topics = "t") @Transactional void on(Event e) { orders.save(a(e)); entries.save(b(e)); } }""")
+        (flow,) = self.flows()
+        self.assertEqual([st.store for st in flow.steps], ["database:ordersTm", "database:ledgerTm"])
+        self.assertIn("@Transactional covers only one database", self.multi()[0].message)
+
+    def test_two_databases_in_handwritten_repositories(self):
+        self.java("Cfg.java", """class Cfg { @Bean @Primary DataSource ordersDataSource(DataSourceProperties p) { return x(p); }
+            @Bean DataSource ledgerDataSource(@Qualifier("ledger") DataSourceProperties p) { return x(p); } }""")
+        for name, field in (("Orders", "ordersJdbc"), ("Ledger", "ledgerJdbc")):
+            self.java(name + "Repository.java", """class %sRepository { private final JdbcTemplate %s;
+                void store(Event e) { %s.update("insert into t values (?)", e.id()); } }""" % (name, field, field))
+        self.java("L.java", """class L { private final OrdersRepository orders; private final LedgerRepository ledger;
+            @KafkaListener(topics = "t") @Transactional void on(Event e) { orders.store(e); ledger.store(e); } }""")
+        self.assertEqual([st.store for st in self.flows()[0].steps], ["database:ordersJdbc", "database:ledgerJdbc"])
+        self.assertEqual(len(self.multi()), 1)
+
+    def test_same_database_with_and_without_transaction(self):
+        code = """class L { private final ARepository a; private final BRepository b;
+            @KafkaListener(topics = "t") %s void on(Event e) { a.save(x(e)); b.save(y(e)); } }"""
+        self.java("L.java", code % "@Transactional")
+        self.assertEqual(self.multi(), [])
+        self.assertEqual(self.flows()[0].units(), 1)            # still in the inventory
+        self.java("L.java", code % "")
+        self.assertEqual([f.severity for f in self.multi()], ["high"])
+
+    def test_reads_and_single_write_are_not_a_flow(self):
+        self.java("L.java", """class L { private final ARepository a; private final MongoTemplate mongo;
+            @KafkaListener(topics = "t") void on(Event e) { a.findById(e.id()); mongo.findOne(q(e), X.class); a.save(x(e)); } }""")
+        self.assertEqual((self.flows(), self.multi()), ([], []))
+
+    def test_flow_through_spring_event_handler_list_and_method_reference(self):
+        step = """@Service class S%d implements Step { private final A%dRepository repo;
+            %s public void run(OrderEvent e) { repo.save(x(e)); } }"""
+        self.java("Step.java", "interface Step { void run(OrderEvent e); }")
+        for body, header in (("steps.forEach(s -> s.run(e));", ""), ("for (Step s : steps) { s.run(e); }", ""),
+                             ("publisher.publishEvent(e);", "@EventListener"),
+                             ("run(s0::run); run(s1::run);", "")):
+            with self.subTest(body=body):
+                for i in range(2):
+                    self.java("S%d.java" % i, step % (i, i, header))
+                self.java("L.java", """class L { private final List<Step> steps; private final ApplicationEventPublisher publisher;
+                    private final S0 s0; private final S1 s1;
+                    @KafkaListener(topics = "t") public void on(OrderEvent e) { %s } }""" % body)
+                (flow,) = self.flows()
+                self.assertEqual([st.label for st in flow.steps], ["A0Repository.save", "A1Repository.save"])
+
+    def test_mapper_is_a_store_only_in_mybatis(self):
+        self.java("L.java", """class L { private final JsonMapper json; private final StockMapper stock; private final ARepository a;
+            @KafkaListener(topics = "t") void on(Event e) { json.writeValueAsString(e); stock.decrease(e.id()); a.save(x(e)); } }""")
+        self.assertEqual(self.flows(), [])
+        self.java("StockMapper.java", "import org.apache.ibatis.annotations.Mapper;\n@Mapper interface StockMapper { int decrease(Long id); }")
+        self.assertEqual([st.label for st in self.flows()[0].steps], ["StockMapper.decrease", "ARepository.save"])
+
+    def test_dual_write_across_classes(self):
+        self.java("C.java", """class C { private final ARepository a; private final ObjectProvider<Publisher> publisher;
+            @PostMapping("/x") void f(E e) { a.save(x(e)); publisher.ifAvailable(p -> p.created(e)); } }""")
+        self.java("Publisher.java", """class Publisher { private final KafkaTemplate<String, String> t;
+            void created(E e) { t.send("out", e.id()); } }""")
+        self.assertEqual([f.severity for f in self.multi()], ["medium"])
+
+    def test_flow_marks_saga_loop_and_exclusive_branches(self):
+        code = """class L { private final ARepository a; private final MongoTemplate mongo; %s
+            @KafkaListener(topics = "t") void on(Event e) { %s } }"""
+        self.java("L.java", code % ("SagaRepository sagas;", "a.save(x(e)); mongo.insert(y(e));"))
+        self.assertTrue(self.flows()[0].durable)
+        self.assertEqual(self.multi(), [])
+        self.java("L.java", code % ("", "a.save(x(e)); for (Item i : e.items()) { mongo.insert(i); }"))
+        self.assertEqual([st.loop for st in self.flows()[0].steps], [False, True])
+        self.java("L.java", code % ("", "if (e.ok()) { a.save(x(e)); } else { mongo.insert(y(e)); }"))
+        self.assertEqual(self.flows(), [])
+
+    def test_swallowed_error_in_any_store(self):
+        code = """class S { private final %s dep; void f(Event e) {
+            try { dep.%s; } catch (%s x) { log.error("failed", x); } } }"""
+        for typ, call, exc, expected in (
+                ("LedgerRepository", "save(x(e))", "Exception", ["medium"]), ("MongoTemplate", "insert(e)", "Exception", ["medium"]),
+                ("JavaMailSender", "send(m(e))", "Exception", ["low"]), ("LedgerRepository", "findById(e.id())", "Exception", []),
+                ("InboxRepository", "save(x(e))", "DataIntegrityViolationException", [])):
+            with self.subTest(typ=typ, exc=exc):
+                self.java("S.java", code % (typ, call, exc))
+                self.assertEqual([f.severity for f in self.found() if f.id == "RES-CONS-05"], expected)
+
+    def test_fallback_that_pretends_success(self):
+        code = """class S { private final RestClient rest;
+            @CircuitBreaker(name = "p", fallbackMethod = "fb") Receipt pay(Order o) { rest.post().uri("/c").retrieve(); return r; }
+            Receipt fb(Order o, Exception x) { %s } }"""
+        self.java("S.java", code % "return new Receipt(o.id());")
+        self.assertEqual([f.id for f in self.found() if f.id.startswith("RES-CONS")], ["RES-CONS-05"])
+        self.java("S.java", code % "return Receipt.pending(o.id());")
+        self.assertEqual([f for f in self.found() if f.id.startswith("RES-CONS")], [])
+
+    def test_flows_cli(self):
+        self.java("L.java", """class L { private final ARepository a; private final MongoTemplate mongo;
+            @KafkaListener(topics = "t") void on(Event e) { a.save(x(e)); mongo.insert(y(e)); } }""")
+        for fmt, expected in (("text", "2 steps, 2 separate commits"), ("markdown", "| 2 | MongoTemplate.insert | mongo |")):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(scan_risks.main([self.tmp, "--flows", "--format", fmt]), 0)
+            self.assertIn(expected, out.getvalue())
+        out = io.StringIO()
+        with redirect_stdout(out):
+            scan_risks.main([self.tmp, "--flows", "--format", "json"])
+        self.assertEqual(json.loads(out.getvalue())["flows"][0]["separate_commits"], 2)
 
     def test_saga_template_is_clean(self):
         folder = os.path.join(TEMPLATES, "patterns", "saga")
