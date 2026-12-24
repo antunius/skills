@@ -88,6 +88,30 @@ The order becomes: compensable → point of no return → retriable. Just reorde
 
 **How to verify:** after the kill and the restart, run the resumption job (or wait) and check: no intermediate state older than the timeout (`select count(*) from saga where status not in ('COMPLETED','COMPENSATED') and created_at < now() - interval '5 minutes'` = 0) and the invariants above.
 
+## Several databases in the same consumer
+
+**Symptom:** the order is in one database and the entry is missing in the other, or appears twice; the message went to the DLT with half of the steps applied.
+
+**How to inject:** make each step fail, one at a time: `resilience/flows/<flow>.yaml` and `test.sh --flow <flow>` (`injectors.md` §9).
+
+**What breaks without protection:** `@Transactional` opens a transaction in **one** transaction manager. The other database, Redis, Mongo and S3 commit each write on the spot, and the rollback does not reach them. When step 7 fails, the first database goes back and the others keep steps 1–6; the redelivery applies them again. The scanner reports it as `RES-CONS-06`, and `--flows` shows which transaction covers each step.
+
+**Correct pattern,** from the cheapest to the most expensive:
+
+| Situation | What to use |
+|---|---|
+| All the steps can go to the same database | one transaction with the inbox; nothing else |
+| The other stores accept a unique key | idempotent write per step (`unique (message_id, step)`, upsert by key, `SET` instead of `INCR`) and let the redelivery repeat everything |
+| A step is expensive or cannot repeat | inbox + progress per step: before each step check whether it is done, and record it in the **same** database and transaction as the step's effect |
+| A step can be left for later | outbox in the first database; another consumer applies the step |
+| A step can be refused, or has to be undone | saga (`templates/patterns/saga/`) |
+
+Reordering helps: what may be refused first, what cannot be undone last, and the commit of the main database at the end only if all the previous steps are idempotent.
+
+**Common mistake when applying it:** `ChainedTransactionManager` or a second `@Transactional` seen as atomic (a crash between the two commits still splits them); recording the progress in a database other than the one of the effect (the crash falls between the two); an inbox in the first database that commits before the others (the redelivery is ignored and the flow stays halfway); `INCR` or `insert` without a key in a step that repeats; XA for a store that does not support it.
+
+**How to verify:** all the scenarios of the flow `HELD`: each effect exactly once after failure, crash and redelivery, and no `SILENT SUCCESS`.
+
 ## Unknown result and failing compensation
 
 **Symptom:** charge made and order cancelled; double refund; a reservation that "comes back to life" after the cancellation; saga stopped in `COMPENSATING`.

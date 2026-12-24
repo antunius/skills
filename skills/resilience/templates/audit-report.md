@@ -48,15 +48,18 @@ Legend: ✅ present and correct · ⚠️ present with a problem · ❌ missing 
 | `P6` lifecycle | — | — | — | — | — | — | — | — | — | ❌ no `server.shutdown=graceful` |
 | `P7` POST with an effect | — | — | ❌ no Idempotency-Key | — | — | — | — | — | ❌ check-then-act | — |
 
-## Flows with more than one external effect
+## Flows with several steps
 
-One table per endpoint, listener or job that calls two or more systems (`RES-CONS-02`). A step without an answer in the last column is a finding.
+One table per endpoint, listener or job with two or more writes in separate commits (`RES-CONS-02`, `RES-CONS-06`; inventory from `scan_risks.py --flows`). **Every step has a line**, in order. A step without an answer in the "who completes" column is a finding; a step without a result is an open item, with the reason.
 
-| Flow (file:line) | Step | Type (compensable / point of no return / retriable / accessory) | Idempotent at the destination? | If it fails or crashes right after, who completes or undoes it? |
-|---|---|---|---|---|
-| `CheckoutService.java:27` | 1. reserve stock | compensable | ❌ | nobody: stuck reservation |
-| | 2. charge | point of no return | ✅ Idempotency-Key | nobody: charged without an order |
-| | 3. send e-mail | accessory | — | an error takes down the sale; move to the outbox |
+**`<CheckoutListener.on>`** (`<file:line>`) — steps tested: `<7 of 8>` · crash midway: `<yes>` · duplicate message: `<yes>` · flow: `flows/<checkout>.yaml`
+
+| Step | Store | Type (compensable / point of no return / retriable / accessory) | Idempotent at the destination? | If it fails or crashes right after, who completes or undoes it? | Failure injected | Result |
+|---|---|---|---|---|---|---|
+| 1. reserve stock | `<orders database>` | compensable | ❌ | nobody: stuck reservation | error, timeout | <REFUTED: 2 reservations> |
+| 2. charge | `<payment, HTTP>` | point of no return | ✅ Idempotency-Key | nobody: charged without an order | 503, lost response, error in a 200 | <SILENT SUCCESS on the error in a 200> |
+| 3. send e-mail | `<SMTP>` | accessory | — | an error takes down the sale; move to the outbox | — | <not tested: no local SMTP> |
+| *whole flow* | | | | | crash, duplicate, error on the commit, long outage | <crash REFUTED, others HELD> |
 
 ## Prioritized findings
 
