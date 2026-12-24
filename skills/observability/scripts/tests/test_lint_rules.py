@@ -48,6 +48,10 @@ BURN = ('slo:place_order:error_ratio_rate1h > (14.4 * 0.005) and slo:place_order
         'and on() slo:place_order:requests_1h > 100')
 
 
+ZERO = 'sum(rate(http_server_requests_seconds_count{uri="/orders"}[10m] offset 1w)) > 0 and on() ' \
+       '(sum(rate(http_server_requests_seconds_count{uri="/orders"}[10m])) or vector(0)) == 0'
+
+
 class TestLintRules(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -62,13 +66,50 @@ class TestLintRules(unittest.TestCase):
         return {(f.target, f.code) for f in findings + lint_rules.lint(project)}
 
     def test_templates_are_clean(self):
-        paths = [os.path.join(TEMPLATES, f) for f in ("slo.yaml", "alert-rules.yaml", "alert-rules.grafana.yaml")]
+        paths = [os.path.join(TEMPLATES, f) for f in (
+            "slo.yaml", "alert-rules.yaml", "alert-rules.test.yaml", "alert-rules.grafana.yaml", "critical-journeys.yaml",
+            "critical-journeys.rules.yaml", "critical-journeys.test.yaml")]
         code, out, _ = run(lint_rules.main, paths)
         self.assertEqual(0, code, out)
         self.assertIn("0 error(s), 0 warning(s)", out)
 
     def test_good_project(self):
-        self.assertEqual(set(), self.lint(slo=slo(), rules=rules(BURN)))
+        self.assertEqual(set(), self.lint(slo=slo(), rules=rules(BURN), zero=rules(ZERO, name="PlaceOrderZero")))
+
+    def test_journey_without_a_zero_alert(self):
+        self.assertEqual({("place-order", "ALR-12")}, self.lint(slo=slo(), rules=rules(BURN)))
+        # another endpoint going to zero, or zero successes, does not say that this journey stopped
+        for wrong in (ZERO.replace("/orders", "/carts"), ZERO.replace('uri="/orders"', 'uri="/orders",status="200"')):
+            self.assertIn(("place-order", "ALR-12"), self.lint(slo=slo(), rules=rules(BURN), zero=rules(wrong, name="Zero")), wrong)
+
+    def test_critical_journeys_file(self):
+        na = "{all_failing: r, no_outcome: r, slow: r, dependency: r, backlog: r, telemetry: r}"
+        text = "critical_journeys:\n  - {name: place-order, service: orders, metric: m, confirmed: true, not_applicable: %s}\n"
+        base = dict(slo=slo(), rules=rules(BURN), zero=rules(ZERO, name="PlaceOrderZero"))
+        self.assertEqual(set(), self.lint(journeys=text % na, **base))
+        self.assertEqual({("place-order", "ALR-13")}, self.lint(journeys=text % na.replace("slow: r, ", ""), **base))
+        self.assertEqual({("place-order", "ALR-13")}, self.lint(journeys=text % na.replace("slow: r", "slow: ''"), **base))
+        self.assertEqual({("place-order", "ALR-13")}, self.lint(journeys=text % na.replace("}", ", typo: r}"), **base))
+        self.assertEqual({("place-order", "SLO-08"), ("place-order", "MET-12")}, self.lint(
+            journeys=(text % na).replace("metric: m, confirmed: true", "confirmed: false"), **base))
+
+    def test_zero_is_never_not_applicable(self):
+        text = "critical_journeys:\n  - {name: refund, service: orders, metric: m, confirmed: true, not_applicable: {stopped: r}}\n"
+        f = self.lint(journeys=text)
+        self.assertIn(("refund", "ALR-12"), f)
+        self.assertIn(("refund", "SLO-06"), f)
+
+    def test_failure_case_labels_and_tests(self):
+        labels = "severity: page, team: orders, service: orders, journey: place-order, failure_case: %s"
+        text = "critical_journeys:\n  - {name: place-order, service: orders, metric: m, confirmed: true}\n"
+        cases = {c: rules("sum(a_b) > 1", name="A_" + c, labels=labels % c) for c in lint_rules.FAILURE_CASES}
+        # telemetry is one per service: it does not need the journey label
+        cases["telemetry"] = cases["telemetry"].replace("journey: place-order, ", "")
+        f = self.lint(slo=slo(), rules=rules(BURN), journeys=text, **cases)
+        self.assertEqual({("A_" + c, "ALR-14") for c in cases}, f)
+        checks = "".join("      - {eval_time: 1m, alertname: A_%s, exp_alerts: %s}\n" % (c, e) for c in cases
+                         for e in ("[]", "[{exp_labels: {a: b}}]"))
+        self.assertEqual(set(), self.lint(unit="tests:\n  - interval: 1m\n    alert_rule_test:\n" + checks))
 
     def test_slo_for_the_whole_service(self):
         f = self.lint(slo=slo(name="orders", route="", journey=""))

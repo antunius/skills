@@ -76,6 +76,7 @@ tests:
               severity: ticket
               team: payments
               service: checkout
+              failure_case: telemetry
               job: checkout
             exp_annotations:
               summary: Checkout stopped sending telemetry
@@ -151,3 +152,53 @@ tests:
               description: "50% of bad events in the last hour (SLO 99%)."
               runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/order-confirmation-success.md
               dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 8. Traffic drops to zero with the process up → nothing here fires, neither the burn rate nor the telemetry alert.
+  #    That hole is closed by CheckoutStopped, in critical-journeys.rules.yaml.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+10x30 300x120'
+      - series: 'target_info{job="checkout"}'
+        values: '1x150'
+    alert_rule_test:
+      - eval_time: 120m
+        alertname: CheckoutErrorBudgetBurnFast
+        exp_alerts: []
+      - eval_time: 120m
+        alertname: CheckoutTelemetryAbsent
+        exp_alerts: []
+
+  # 9. Consumer stopped with messages waiting → the backlog fires.
+  - interval: 1m
+    input_series:
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}'
+        values: '0+5x30 150x60'
+      - series: 'orders_queue_oldest_message_age_seconds'
+        values: '0x30 0+60x60'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: OrdersQueueOldestMessageTooOld
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              team: payments
+              service: checkout
+              journey: order-confirmation
+              failure_case: backlog
+            exp_annotations:
+              summary: Oldest message in the orders queue waiting for more than 5 minutes
+              description: "Current age: 39m 0s."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/orders-queue-lag.md
+
+  # 10. Empty queue: zero processed is legitimate → nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}'
+        values: '150x90'
+      - series: 'orders_queue_oldest_message_age_seconds'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: OrdersQueueOldestMessageTooOld
+        exp_alerts: []

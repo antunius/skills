@@ -5,7 +5,7 @@
     python lint_rules.py observability/ --summary             # + one row per SLO: journey, source, operation, alert
     python lint_rules.py observability/slo/checkout.yaml monitoring/rules/ [--format json]
 
-Reads OpenSLO and Sloth SLOs, Prometheus rules (files or PrometheusRule), Grafana-managed rules and Grafana dashboards (JSON), following
+Reads critical-journeys.yaml, OpenSLO and Sloth SLOs, Prometheus rules (files or PrometheusRule), Grafana-managed rules and Grafana dashboards (JSON), following
 recording rules down to the source metric. Files in other formats are ignored. Checks:
 
   SLO-06  SLO for the whole service: a transport metric (http_*, rpc_*, messaging_*…) without a route, operation or
@@ -14,6 +14,10 @@ recording rules down to the source metric. Files in other formats are ignored. C
   ALR-10  alert on a proxy metric that is not an identified complement (label signal_source: proxy), that is a burn
           rate, or that covers every backend behind the proxy
   ALR-11  SLO without a burn rate alert
+  ALR-12  critical journey without an alert for when its volume goes to zero
+  ALR-13  critical journey with an extreme failure case without an alert (labels journey + failure_case)
+  ALR-14  alert for a failure case without a 'fires' and a 'does not fire' test
+  MET-12  critical journey without a metric · SLO-08  critical journeys not confirmed by the user
   DSH-07  dashboard panel on a proxy metric, or on a metric without any filter (the whole application)
   DSH-08  service dashboard without rate, error rate and latency per endpoint, inbound or outbound
   ALR-02  alert without runbook_url or team · ALR-04  burn rate page without a minimum traffic volume
@@ -52,6 +56,13 @@ SELECTOR = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)\s*\{((?:[^\"{}]|\"(?:[^\"\\]|
 MATCHER = re.compile(r"([a-zA-Z_]\w*)\s*(=~|!~|!=|=)\s*\"((?:[^\"\\]|\\.)*)\"")
 BARE = re.compile(r"\b([a-zA-Z_:][a-zA-Z0-9_:]*)\b(?!\s*[({\"=!])")
 QUERY_KEYS = ("expr", "query", "error_query", "total_query", "error_ratio_query")
+# extreme failures every critical journey needs an alert for (templates/critical-journeys.yaml)
+FAILURE_CASES = {
+    "stopped": "the volume goes to zero", "all_failing": "every attempt fails",
+    "no_outcome": "attempts succeed without the business result", "slow": "stuck or slower than the client waits",
+    "dependency": "a critical dependency fails on every call", "backlog": "work waits and nobody processes it",
+    "telemetry": "the service stops reporting",
+}
 SKIP_DIRS = {".git", "node_modules", "vendor", "target", "build", ".venv"}
 
 
@@ -73,6 +84,7 @@ class Alert:
     annotations: Dict[str, Any]
     location: str
     expanded: str = ""
+    prometheus: bool = False            # promtool can test it (Grafana-managed rules have no unit tests)
 
 
 @dataclass
@@ -83,7 +95,19 @@ class Dashboard:
 
 
 @dataclass
+class Journey:
+    name: str
+    service: str
+    metric: str
+    confirmed: bool
+    not_applicable: Dict[str, Any]
+    location: str
+
+
+@dataclass
 class Project:
+    journeys: List[Journey] = field(default_factory=list)
+    tested: Dict[str, set] = field(default_factory=dict)    # alert → {True: a test where it fires, False: where it does not}
     dashboards: List[Dashboard] = field(default_factory=list)
     slos: List[Slo] = field(default_factory=list)
     alerts: List[Alert] = field(default_factory=list)
@@ -112,7 +136,18 @@ def _map(value: Any) -> Dict[str, Any]:
 
 
 def _read_doc(doc: Any, path: str, project: Project) -> None:
-    if not isinstance(doc, dict) or "tests" in doc:     # promtool tests repeat the expressions
+    if not isinstance(doc, dict):
+        return
+    if "tests" in doc:                  # promtool tests: only which alerts they cover
+        for test in doc["tests"] if isinstance(doc["tests"], list) else []:
+            for check in _map(test).get("alert_rule_test") or []:
+                check = _map(check)
+                project.tested.setdefault(str(check.get("alertname")), set()).add(bool(check.get("exp_alerts")))
+        return
+    if isinstance(doc.get("critical_journeys"), list):
+        for j in filter(lambda x: isinstance(x, dict), doc["critical_journeys"]):
+            project.journeys.append(Journey(str(j.get("name") or "?"), str(j.get("service") or ""), str(j.get("metric") or ""),
+                                            j.get("confirmed") is True, _map(j.get("not_applicable")), path))
         return
     if doc.get("kind") == "SLO":
         meta, spec = _map(doc.get("metadata")), _map(doc.get("spec"))
@@ -137,7 +172,8 @@ def _read_doc(doc: Any, path: str, project: Project) -> None:
                 project.records[str(rule["record"])] = str(rule.get("expr") or "")
             elif rule.get("alert") or rule.get("title"):
                 project.alerts.append(Alert(str(rule.get("alert") or rule.get("title")), list(_queries(rule)),
-                                            _map(rule.get("labels")), _map(rule.get("annotations")), path))
+                                            _map(rule.get("labels")), _map(rule.get("annotations")), path,
+                                            prometheus=bool(rule.get("alert"))))
 
 
 def _read_coverage(text: str, path: str, project: Project) -> None:
@@ -191,7 +227,7 @@ def load_project(paths: List[str]) -> Tuple[Project, List[Finding]]:
         if path.endswith(".json"):
             _read_dashboard(text, path, project)
             continue
-        relevant = re.search(r"^\s*(kind:\s*[\"']?SLO|slos:|groups:)", text, re.M)
+        relevant = re.search(r"^\s*(kind:\s*[\"']?SLO|slos:|groups:|tests:|critical_journeys:)", text, re.M)
         if not relevant:
             continue
         try:
@@ -395,6 +431,79 @@ def _has_minimum_volume(alert: Alert) -> bool:
     return any(map(_is_volume, _clauses(alert)))
 
 
+def _watches_for_zero(alert: Alert, slos: List[Slo], project: Project) -> bool:
+    """Without the labels: '<volume of the same operation> == 0', absent() or 'time since the last success'."""
+    if is_burn(alert) or alert.labels.get("failure_case"):
+        return False
+    found = selectors(alert.expanded)
+    if any(k in ("error_type", "status", "outcome", "http_response_status_code") for _, labels in found for k in labels):
+        return False                    # "zero successes" is all_failing, not zero volume
+    if not re.search(r"==\s*0(?![.\d])|\babsent(_over_time)?\s*\(|\btime\(\)\s*-", _unquote(alert.expanded)):
+        return False
+    wanted = set().union(*(_signature(expand(q, project.records)) for s in slos for q in s.queries))
+    return bool(wanted & _signature(alert.expanded))
+
+
+def case_alerts(journey: str, service: str, case: str, project: Project) -> List[Alert]:
+    out = []
+    for a in project.alerts:
+        if a.labels.get("failure_case") == case and (a.labels.get("journey") == journey or (
+                case == "telemetry" and not a.labels.get("journey") and service and a.labels.get("service") == service)):
+            out.append(a)
+        elif case == "stopped" and _watches_for_zero(a, [s for s in project.slos if s.journey == journey], project):
+            out.append(a)
+    return out
+
+
+def lint_journeys(project: Project) -> List[Finding]:
+    out: List[Finding] = []
+    listed = {j.name for j in project.journeys}
+    for j in project.journeys:
+        if not j.confirmed:
+            out.append(Finding(WARNING, "SLO-08", j.name, "critical journey not confirmed by the user; ask, then set "
+                               "confirmed: true", j.location))
+        if not j.metric:
+            out.append(Finding(ERROR, "MET-12", j.name, "critical journey without a metric: nobody can tell whether it "
+                               "works; instrument it first", j.location))
+        if not any(s.journey == j.name for s in project.slos):
+            out.append(Finding(ERROR, "SLO-06", j.name, "critical journey without its own SLO", j.location))
+        for case in sorted(set(j.not_applicable) - set(FAILURE_CASES)):
+            out.append(Finding(ERROR, "ALR-13", j.name, f"not_applicable has an unknown case '{case}'; valid: "
+                               f"{', '.join(FAILURE_CASES)}", j.location))
+        for case, meaning in FAILURE_CASES.items():
+            if case_alerts(j.name, j.service, case, project):
+                continue
+            if case == "stopped":
+                out.append(Finding(ERROR, "ALR-12", j.name, "no alert for when it goes to zero (failure_case: stopped); for "
+                                   "low traffic use a synthetic probe, never not_applicable", j.location))
+            elif not str(j.not_applicable.get(case) or "").strip():
+                out.append(Finding(ERROR, "ALR-13", j.name, f"no alert for failure_case: {case} ({meaning}); create it or "
+                                   "give the reason in not_applicable", j.location))
+    # SLOs whose journey is not in the list (or a project without critical-journeys.yaml): at least the zero alert
+    for name in sorted({s.journey for s in project.slos if s.journey} - listed):
+        slo = next(s for s in project.slos if s.journey == name)
+        if not case_alerts(name, slo.service, "stopped", project):
+            out.append(Finding(ERROR, "ALR-12", name, "no alert for when it goes to zero: without requests there is no error "
+                               "rate, and the burn rate stays silent", slo.location))
+    for a in project.alerts:
+        if a.prometheus and a.labels.get("failure_case"):
+            missing = [text for fires, text in ((True, "'fires'"), (False, "'does not fire'"))
+                       if fires not in project.tested.get(a.name, set())]
+            if missing:
+                out.append(Finding(WARNING, "ALR-14", a.name, f"without a {' and a '.join(missing)} test (promtool test rules)",
+                                   a.location))
+    return out
+
+
+def journeys_table(project: Project) -> str:
+    rows = ["| Critical journey | Confirmed | " + " | ".join(FAILURE_CASES) + " |", "|---" * (len(FAILURE_CASES) + 2) + "|"]
+    for j in project.journeys:
+        cells = [", ".join(a.name for a in case_alerts(j.name, j.service, c, project)) or
+                 ("n/a" if c != "stopped" and j.not_applicable.get(c) else "❌") for c in FAILURE_CASES]
+        rows.append(f"| {j.name} | {'yes' if j.confirmed else 'no'} | " + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
 def lint(project: Project) -> List[Finding]:
     findings: List[Finding] = []
     for a in project.alerts:
@@ -403,6 +512,7 @@ def lint(project: Project) -> List[Finding]:
         findings += lint_slo(slo, project)
     for a in project.alerts:
         findings += lint_alert(a)
+    findings += lint_journeys(project)
     for d in project.dashboards:
         findings += lint_dashboard(d, project)
     for point, path in project.uncovered:
@@ -426,7 +536,7 @@ def summary_table(project: Project) -> str:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="SLO and alert linter (observability skill).")
     ap.add_argument("paths", nargs="+", help="files or folders with SLOs, alert rules and coverage.md")
-    ap.add_argument("--summary", action="store_true", help="one row per SLO: journey, source metric, operation, alerts")
+    ap.add_argument("--summary", action="store_true", help="one row per SLO, and one per critical journey with the alert of each failure case")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     args = ap.parse_args(argv)
     for p in args.paths:
@@ -437,16 +547,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     findings += lint(project)
     findings.sort(key=lambda f: (f.severity != ERROR, f.code, f.target))
     errors = sum(1 for f in findings if f.severity == ERROR)
-    counts = {"slos": len(project.slos), "alerts": len(project.alerts), "dashboards": len(project.dashboards)}
+    counts = {"journeys": len(project.journeys), "slos": len(project.slos), "alerts": len(project.alerts), "dashboards": len(project.dashboards)}
     if args.format == "json":
         print(json.dumps({"errors": errors, "warnings": len(findings) - errors, **counts,
                           "findings": [asdict(f) for f in findings]}, ensure_ascii=False, indent=2))
     else:
         if args.summary:
             print(summary_table(project) + "\n")
+            if project.journeys:
+                print(journeys_table(project) + "\n")
         for f in findings:
             print(f.text())
-        print(f"\n{counts['slos']} SLO(s), {counts['alerts']} alert(s) and {counts['dashboards']} dashboard(s) read" +
+        print(f"\n{counts['journeys']} critical journey(s), {counts['slos']} SLO(s), {counts['alerts']} alert(s) and {counts['dashboards']} dashboard(s) read" +
               ("" if any(counts.values()) else " — nothing was validated; check the path"))
         print(f"{errors} error(s), {len(findings) - errors} warning(s)")
     return 1 if errors else 0

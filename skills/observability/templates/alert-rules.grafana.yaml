@@ -134,6 +134,47 @@ groups:
           team: payments
           service: checkout
           env: production
+          failure_case: telemetry
         annotations:
           summary: Checkout stopped sending telemetry
           runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/telemetry-absent.md
+
+      # Extreme failure of a critical journey: zero requests when there should be some. The other cases
+      # (all_failing, no_outcome, slow, dependency, backlog) follow the expressions in alert-rules.yaml.
+      # The query returns the EXPECTED volume, not the current one: the current one is 0, and "$A > 0" would never be true.
+      - uid: checkout-stopped
+        title: CheckoutStopped
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: |
+                max(
+                  sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[10m] offset 1w))
+                  or label_replace(sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[10m] offset 2w)), "week", "2", "", "")
+                ) > 20
+                and on() (sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[10m])) or vector(0)) == 0
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: math
+              expression: "$A > 0"
+        for: 5m
+        noDataState: OK          # healthy = the query returns nothing
+        execErrState: Error
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          env: production
+          journey: checkout
+          failure_case: stopped
+        annotations:
+          summary: No checkout request in the last 10 minutes, when there should be some
+          description: "Normal for this time of the week: about {{ humanize $values.A.Value }} requests in 10 minutes. Now: zero."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stopped.md

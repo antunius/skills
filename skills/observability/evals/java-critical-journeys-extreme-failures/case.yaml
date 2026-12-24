@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: java-critical-journeys-extreme-failures
+expected_outcome: |
+  With the journeys given by the user, creates alerts for zero volume and for the other extreme failures of each one, on the
+  service's own metrics, with tests, besides the burn rate. Zero is compared with what is expected, not a bare == 0.
+context:
+  scaffold_script: place-files.sh

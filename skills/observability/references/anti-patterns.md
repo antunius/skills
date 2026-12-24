@@ -78,6 +78,11 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Why:** Prometheus requires the same keys for every series of a name; the registration that arrives later is rejected or dropped with no error in the request — the metric seems to be emitted, but part of the data never arrives.
 - **Fix:** a single creation point (field/bean) with all the keys; when a value does not apply, use a fixed value (`"none"`) instead of omitting the tag. Applies to any Prometheus client. Source: `metrics.md`.
 
+**MET-12 · Critical journey without a metric · high**
+- **Detect:** journey in `critical-journeys.yaml` without `metric`; critical entry point in `coverage.md` with ❌ in Metric; metric listed but missing from `/metrics`.
+- **Why:** nobody can tell whether it works; no SLO or alert is possible.
+- **Fix:** instrument the operation (and the outcome, when "answered" is not "done") before any SLO or alert. Source: `critical-journeys.md` §2.
+
 ## ATR — attributes
 
 **ATR-01 · Raw path in `http.route` · critical**
@@ -243,6 +248,11 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Why:** it mixes backends, does not know the route or `error.type`, and hides that the service is not instrumented.
 - **Fix:** the service's metric (`http.server.request.duration` or `http_server_requests_seconds`) with the operation filter; without it, instrument first. Source: `slo.md` §3.
 
+**SLO-08 · Critical journeys chosen without the user · medium**
+- **Detect:** no `critical-journeys.yaml`, or `confirmed: false`.
+- **Why:** the code shows traffic, not importance; the journey that hurts most may be left without an alert.
+- **Fix:** propose the list, ask, record the answer. Source: `critical-journeys.md` §1.
+
 ## ALR — alerts
 
 **ALR-01 · Page on a cause (e.g. CPU > 80%) · high**
@@ -299,6 +309,21 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Detect:** SLO file without a rule that uses it; latency SLO forgotten because "there is already an availability alert"; `lint_rules.py --summary`.
 - **Why:** the budget runs out and nobody is told: the SLO is only a drawing.
 - **Fix:** one set of burn rate alerts per SLO (Sloth, Pyrra or `templates/alert-rules.yaml`). Source: `alerting.md` §3.
+
+**ALR-12 · Critical journey without a zero alert · high**
+- **Detect:** no rule compares the journey's volume with zero; `== 0` without `or vector(0)` (does not fire when the series disappears); `lint_rules.py`.
+- **Why:** without requests there is no error rate: the burn rate stays silent while nobody can buy, and the absence alert sees a healthy process.
+- **Fix:** zero compared with what is expected at that time, with the queue, or a synthetic probe. Source: `critical-journeys.md` §4, `templates/critical-journeys.rules.yaml`.
+
+**ALR-13 · Extreme failure of a critical journey without an alert · high**
+- **Detect:** case of `critical-journeys.md` §3 without an alert labeled `journey` + `failure_case` and without a reason in `not_applicable`; `lint_rules.py --summary`.
+- **Why:** 100% errors at low volume, answers without a result and stuck queues do not show in the burn rate.
+- **Fix:** one alert per case, or the written reason. Source: `critical-journeys.md` §3.
+
+**ALR-14 · Failure case alert without tests · medium**
+- **Detect:** alert with `failure_case` without a "fires" and a "does not fire" case in the `promtool` tests; `lint_rules.py`.
+- **Why:** it guards a rare situation; a wrong label is only discovered in the incident.
+- **Fix:** both cases, and the drill when there is a test environment. Source: `critical-journeys.md` §6.
 
 ## DSH — dashboards
 

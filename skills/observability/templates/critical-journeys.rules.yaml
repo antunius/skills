@@ -1,0 +1,173 @@
+# Extreme failures of the critical journeys, in the Prometheus format. Copy to observability/alerts/critical-journeys.rules.yaml
+# and keep one block per journey of critical-journeys.yaml.
+#
+# Replace: job/route/queue (the journey's operation), checkout_orders_created_total (the outcome metric),
+#   le="5" (timeout of whoever calls), > 20 / >= 5 (volumes), dependency address, URLs, team.
+# Labels journey + failure_case are read by scripts/lint_rules.py; the cases are explained in critical-journeys.yaml.
+# The backlog and telemetry cases live in alert-rules.yaml (OrdersQueueOldestMessageTooOld, CheckoutTelemetryAbsent).
+# Tests: critical-journeys.test.yaml · References: references/critical-journeys.md
+
+groups:
+  # Extreme failures of each critical journey. The burn rate stays silent in all of them: without requests there is no
+  # error rate, and with few requests the minimum volume holds the alert back. They do not depend on the SLO target,
+  # so they can be a page even while the SLO is provisional. Tests: every alert here fires and does not fire.
+  - name: checkout-critical-journeys
+    interval: 1m
+    rules:
+      # What is normal for this time of the week: the larger of the same 10 minutes 1 and 2 weeks ago, so that an
+      # incident last week does not hide today's. Needs 1 week of history; until then use the probe below.
+      - record: journey:checkout:expected_requests:increase10m
+        expr: |
+          max(
+            sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[10m] offset 1w))
+            or label_replace(sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[10m] offset 2w)), "week", "2", "", "")
+          )
+
+      - alert: CheckoutStopped
+        # "or vector(0)" matters: when the series disappears, sum() returns nothing, and nothing == 0 never fires.
+        # A request that hangs is only counted when it ends, so a stuck service also shows up here.
+        expr: |
+          journey:checkout:expected_requests:increase10m > 20
+          and on() (sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[10m])) or vector(0)) == 0
+        for: 5m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: stopped
+        annotations:
+          summary: No checkout request in the last 10 minutes, when there should be some
+          description: "Normal for this time of the week: about {{ $value | humanize }} requests in 10 minutes. Now: zero."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stopped.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutProbeFailing
+        # For traffic: low, or without history: zero requests is normal there, so a scripted request makes the traffic.
+        # Delete it if there is no probe for this journey.
+        expr: |
+          max(probe_success{job="synthetic-checkout"}) == 0
+          or absent(probe_success{job="synthetic-checkout"})
+        for: 5m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: stopped
+        annotations:
+          summary: The synthetic checkout fails from every location
+          description: "The scripted checkout did not complete from any location, or the probe itself stopped running."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stopped.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutAllFailing
+        # Low volume on purpose: 5 failures and no success at all is not noise.
+        expr: |
+          sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[15m])) >= 5
+          unless on() sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type=""}[15m])) > 0
+        for: 2m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: all_failing
+        annotations:
+          summary: Every checkout request is failing
+          description: "{{ $value | humanize }} requests in 15 minutes and none succeeded."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-availability.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutNoOrderCreated
+        # The technical signal is green (2xx or 4xx) and the business result does not happen: every card declined,
+        # a validation that refuses everyone, a write that is skipped.
+        expr: |
+          sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type=""}[15m])) >= 20
+          unless on() sum(increase(checkout_orders_created_total{job="checkout"}[15m])) > 0
+        for: 2m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: no_outcome
+        annotations:
+          summary: Checkout answers without errors but no order is created
+          description: "{{ $value | humanize }} requests without a server error in 15 minutes and no order created."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-no-order.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutTooSlow
+        # 5 s = the timeout of whoever calls. Use a bucket boundary (SLO-04).
+        expr: |
+          1 - sum(increase(http_server_request_duration_seconds_bucket{job="checkout",http_request_method="POST",http_route="/checkout",le="5"}[15m]))
+            / sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[15m])) > 0.5
+          and on() sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}[15m])) >= 5
+        for: 2m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: slow
+        annotations:
+          summary: Most checkout requests take longer than the client waits
+          description: "{{ $value | humanizePercentage }} of the requests took more than 5 s in the last 15 minutes."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-latency.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutStripeDown
+        # Ticket: it names the cause; CheckoutAllFailing is the page. Make it a page if a fallback hides the failure from users.
+        # With a circuit breaker the calls stop when it opens: alert on its open state too.
+        expr: |
+          sum(increase(http_client_request_duration_seconds_count{job="checkout",server_address="api.stripe.com"}[10m])) >= 5
+          unless on() sum(increase(http_client_request_duration_seconds_count{job="checkout",server_address="api.stripe.com",error_type=""}[10m])) > 0
+        for: 2m
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: dependency
+        annotations:
+          summary: Every call from checkout to Stripe is failing
+          description: "{{ $value | humanize }} calls in 10 minutes and none succeeded."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stripe-down.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: OrderConfirmationStopped
+        # For a consumer, compare with the queue, not with last week: an empty queue is a legitimate zero.
+        expr: |
+          max(orders_queue_oldest_message_age_seconds) > 60
+          and on() (sum(increase(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}[10m])) or vector(0)) == 0
+        for: 2m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          journey: order-confirmation
+          failure_case: stopped
+        annotations:
+          summary: Messages are waiting and no order confirmation is processed
+          description: "Oldest message waiting for {{ $value | humanizeDuration }}; nothing processed in 10 minutes."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/order-confirmation-stopped.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: OrderConfirmationAllFailing
+        # Same rule as the checkout, on the consumer's metric.
+        expr: |
+          sum(increase(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders"}[15m])) >= 5
+          unless on() sum(increase(messaging_process_duration_seconds_count{job="checkout",messaging_destination_name="orders",error_type=""}[15m])) > 0
+        for: 2m
+        labels:
+          severity: page
+          team: payments
+          service: checkout
+          journey: order-confirmation
+          failure_case: all_failing
+        annotations:
+          summary: Every order confirmation is failing
+          description: "{{ $value | humanize }} messages in 15 minutes and none processed without error."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/order-confirmation-success.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview

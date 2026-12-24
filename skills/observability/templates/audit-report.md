@@ -66,6 +66,12 @@ One row per **critical journey** (not per file found), completed from `lint_rule
 |---|---|---|---|---|---|
 | place an order | `POST /orders` | — | — | — | no SLO of its own; `orders-availability` covers the whole service (`SLO-06`) |
 
+**Extreme failures** (second table of `lint_rules.py --summary`; journeys confirmed by the user: <yes/no>):
+
+| Critical journey | stopped | all_failing | no_outcome | slow | dependency | backlog | telemetry |
+|---|---|---|---|---|---|---|---|
+| place an order | ❌ `ALR-12` | ❌ `ALR-13` | ❌ | ❌ | ❌ | n/a: synchronous | ✅ |
+
 **Alerts and dashboards on proxy metrics:** <alert or panel — metric — service query that replaces it>
 
 ## RED per endpoint

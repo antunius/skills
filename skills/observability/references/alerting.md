@@ -72,6 +72,7 @@ Only when the failure is **imminent and predictable** and does not show in the s
 
 Silence is the hardest failure mode to notice.
 
+- **A critical journey went to zero** with the service up (`ALR-12`): neither the burn rate nor the telemetry alert sees it. How to tell a failure from a quiet hour, and the other extreme failures: `critical-journeys.md`.
 - **Telemetry stopped arriving** (`ALR-09`) from a service that should be emitting (`absent()` or equivalent) → ticket/page depending on criticality.
 - **Scheduled job that did not run:** `now − last success > interval × N` (`async-and-batch.md`).
 - **Watchdog:** an alert that is **always firing** on purpose, routed to a dead man's switch service; if it **stops** arriving, the alerting pipeline is broken.
@@ -134,7 +135,7 @@ One per alert, in `observability/runbooks/`, linked from the rule. Template: `te
 - **Scheduled silence** during maintenance.
 - **`for` and hysteresis** against flapping (on-off).
 - **Rate, not count.**
-- **Minimum traffic volume — mandatory** in error rate and burn rate alerts: add "and the number of events in the window > N" to the condition (configurable per service). One failed request at 3 a.m. is not "100% errors".
+- **Minimum traffic volume — mandatory** in error rate and burn rate alerts: add "and the number of events in the window > N" to the condition (configurable per service). One failed request at 3 a.m. is not "100% errors". The price is silence at low volume, so critical journeys also get the `all_failing` and `stopped` alerts (`critical-journeys.md`).
 
 ## 9. Routing and ownership
 
@@ -190,4 +191,4 @@ Incident process and postmortems are out of scope; what matters for this skill: 
 
 ## 17. Anti-patterns
 
-Details in `anti-patterns.md`: `ALR-01` (page on a cause, e.g. CPU > 80%), `ALR-02` (no runbook or no owner), `ALR-03` (flapping), `ALR-04` (no minimum traffic volume), `ALR-05` (one incident generating dozens of alerts), `ALR-06` (job that did not run without an absence alert), `ALR-07` (legacy Teams webhook), `ALR-08` (page to chat only), `ALR-09` (service without an absence alert), `ALR-10` (alert based on the proxy), `ALR-11` (SLO without a burn rate alert), `ASY-03` (DLQ without an alert).
+Details in `anti-patterns.md`: `ALR-01` (page on a cause, e.g. CPU > 80%), `ALR-02` (no runbook or no owner), `ALR-03` (flapping), `ALR-04` (no minimum traffic volume), `ALR-05` (one incident generating dozens of alerts), `ALR-06` (job that did not run without an absence alert), `ALR-07` (legacy Teams webhook), `ALR-08` (page to chat only), `ALR-09` (service without an absence alert), `ALR-10` (alert based on the proxy), `ALR-11` (SLO without a burn rate alert), `ALR-12` to `ALR-14` (extreme failures of a critical journey), `ASY-03` (DLQ without an alert).

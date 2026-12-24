@@ -1,0 +1,39 @@
+# Critical journeys — copy to observability/critical-journeys.yaml.
+# The list comes from the USER: propose it from the code, ask, and only then set confirmed: true.
+# Read by scripts/lint_rules.py, which requires for each journey: a metric, an SLO and one alert per failure case.
+#
+# Failure cases (label failure_case on the alert, next to the label journey):
+#   stopped      the volume went to zero when there should be some          (never "not applicable")
+#   all_failing  every attempt fails, even with little traffic
+#   no_outcome   attempts "succeed" but the business result does not happen
+#   slow         stuck, or slower than the client is willing to wait
+#   dependency   a critical dependency fails on every call
+#   backlog      work waits in the queue and nobody processes it
+#   telemetry    the service stopped reporting (one per service, no journey label needed)
+#
+# A case that cannot happen goes in not_applicable, with the reason. The reason is reviewed like code.
+# References: references/critical-journeys.md
+
+critical_journeys:
+  - name: checkout
+    confirmed: true                  # false = chosen by the skill, the user has not confirmed yet
+    service: checkout
+    operation: POST /checkout
+    metric: http.server.request.duration
+    outcome_metric: checkout.orders.created   # proof that the business result happened
+    traffic: steady                  # steady | seasonal (quiet hours) | low (minutes without any use are normal)
+    if_it_stops: no sale is completed
+    not_applicable:
+      backlog: synchronous, there is no queue before the answer
+
+  - name: order-confirmation
+    confirmed: true
+    service: checkout
+    operation: consumer of orders
+    metric: messaging.process.duration
+    traffic: steady
+    if_it_stops: the customer does not know whether the order went through
+    not_applicable:
+      no_outcome: the message only counts as processed after the e-mail provider accepts it
+      slow: a slow consumer shows up as backlog
+      dependency: the e-mail provider failing makes every message fail (all_failing)

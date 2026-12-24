@@ -129,6 +129,7 @@ Also: the Prometheus **Status → TSDB Status** page (top metrics and labels); i
 Absence and jobs:
 
 ```promql
+# critical journey at zero when there should be traffic: templates/critical-journeys.rules.yaml
 absent_over_time(up{job="checkout"}[10m])                               # stopped reporting (scrape)
 absent_over_time(target_info{job="checkout"}[10m])                      # stopped sending (OTLP)
 time() - max(nightly_report_last_success_timestamp_seconds) > 26 * 3600 # cron did not run
@@ -249,7 +250,7 @@ groups:
               type: math
               expression: "$A > 14.4 && $B > 14.4"
         for: 2m
-        noDataState: OK                # no traffic (filtered by the minimum volume) is not an alert
+        noDataState: OK                # no traffic is not a burn rate alert; CheckoutStopped covers it
         execErrState: Error
         labels:
           severity: page
