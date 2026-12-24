@@ -55,7 +55,9 @@ Start with the critical journeys (buy, sign in, search, export) and the critical
 | Load balancer / gateway | all requests, including those the service never saw | application details |
 | Server (application) | rich context (route, error) | failures before arriving (DNS, LB, TLS) |
 
-Rule: measure **as close to the user as is feasible**. In practice, server or LB for APIs, complemented by synthetic and RUM.
+Rule: **the SLI of a service uses the metric the service itself emits**, filtered by the journey's operation. It is the only one that knows the route, the `error.type` and which 4xx is a business answer. Synthetic, RUM and the load balancer **complement** it; they do not replace it.
+
+**HAProxy, ingress, API gateway, service mesh, ALB:** do not use their metrics as the SLI (`SLO-07`), even if they are already in Prometheus and the service's are not. They mix every backend, do not know the route template and count the proxy's own errors. If the service does not emit the metric, that is the first gap to close: point it out and propose the instrumentation (`languages/`). What only the proxy sees (no backend available, refused connection) becomes a separate, identified alert (`alerting.md` §5.1).
 
 ## 4. Specification vs implementation
 
@@ -110,9 +112,30 @@ Template in `instrumentation-plan.md`/`slo.yaml` (description field) or its own 
 
 ## 9. SLO per journey vs per service
 
-- **Per journey** (preferred for users): measures what the user feels, spans services.
+- **Per journey** (the default): measures what the user feels, spans services.
+- **Never a single SLO for the whole service** (`SLO-06`): with 95% of the traffic in `GET /products`, a `POST /checkout` failing 100% of the time barely moves the total. Symptoms: SLI without a route/operation filter, one file named after the service.
 - **Per service** (internal, between teams): the platform offers an SLO to the product teams; useful for internal contracts.
 - Composing: a journey's SLO cannot be higher than the product of the SLOs of its critical serial dependencies — use that to negotiate internal targets.
+
+**How to choose the journeys:**
+
+1. Start from the inventory in `coverage.md`: every entry point (route + method, queue, job).
+2. Group by what the user wants to do, and mark the critical ones: if it stops, does the user notice or does the company lose money? Health checks, metrics and internal administration stay out.
+3. Keep **3–5 critical journeys** per service, each with its own file and its own target. The rest stays on the dashboard, without an SLO. Say in the answer which ones were left out and why.
+4. For each journey, availability + latency; for an asynchronous one, success + delay (`async-and-batch.md`).
+
+Example for an orders service with 14 routes and 2 consumers:
+
+| Journey | Operation (SLI filter) | SLIs |
+|---|---|---|
+| place an order | `POST /orders` | availability, latency ≤ 1 s |
+| follow the order | `GET /orders/{id}` | availability, latency ≤ 300 ms |
+| order confirmation | consumer of `orders.created` | processed without error, delay ≤ 60 s |
+| — (no SLO) | catalog admin routes, `/actuator/**`, exports | dashboard only |
+
+With Micrometer the filter is `uri="/orders",method="POST"` on `http_server_requests_seconds` (`backends/prometheus-grafana.md` §4).
+
+Check the result with `python scripts/lint_rules.py observability/ --summary`: one row per SLO, with journey, source metric, operation and alerts.
 
 ## 10. Format and tools
 
@@ -172,4 +195,4 @@ Quarterly (or after big incidents). Bring: real SLI vs target, budget consumed a
 
 ## 13. Anti-patterns
 
-Details in `anti-patterns.md`: `SLO-01` (SLO on CPU/memory), `SLO-02` (100% target), `SLO-03` (too many SLOs — ideally 3–5 per service), `SLO-04` (latency threshold off a bucket boundary), `SLO-05` (target without historical data), `MET-03` (average latency SLI), `ERR-01` (4xx counted against the server's SLO).
+Details in `anti-patterns.md`: `SLO-01` (SLO on CPU/memory), `SLO-02` (100% target), `SLO-03` (too many SLOs — ideally 3–5 per service), `SLO-04` (latency threshold off a bucket boundary), `SLO-05` (target without historical data), `SLO-06` (one SLO for the whole service), `SLO-07` (SLI measured at the proxy), `MET-03` (average latency SLI), `ERR-01` (4xx counted against the server's SLO).

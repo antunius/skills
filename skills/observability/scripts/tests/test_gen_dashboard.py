@@ -208,7 +208,7 @@ class TestBuild(unittest.TestCase):
     def test_queries_follow_rules(self):
         for title, expr in all_exprs(self.dash):
             self.assertEqual(gen_dashboard.lint_expr(expr), [], (title, expr))
-            if "budget" not in title and "burn" not in title and "(28d)" not in title:
+            if "per SLO" not in title:
                 self.assertIn("$env", expr, title)
 
     def test_no_overlap(self):
@@ -239,9 +239,10 @@ class TestBuild(unittest.TestCase):
         hm = by_title["Latency distribution"]
         self.assertFalse(hm["options"]["calculate"])
         self.assertEqual(hm["targets"][0]["format"], "heatmap")
-        burn = by_title["Checkout — availability — burn rate"]
+        burn = by_title["Burn rate 1h per SLO"]
+        self.assertEqual(len(burn["targets"]), len(template_slos()))      # one series per journey SLO
         steps = [s["value"] for s in burn["fieldConfig"]["defaults"]["thresholds"]["steps"]]
-        self.assertEqual(steps, [None, 6.0, 14.4])
+        self.assertEqual(steps, [None, 14.4])
         self.assertEqual(burn["fieldConfig"]["defaults"]["custom"]["thresholdsStyle"]["mode"], "line")
 
     def test_panel_budget_warning(self):
