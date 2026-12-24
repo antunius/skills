@@ -42,7 +42,7 @@ def template_slos():
 
 
 def all_exprs(dash):
-    for p in dash["panels"]:
+    for p in gen_dashboard.all_panels(dash):
         for t in p.get("targets") or []:
             yield p["title"], t["expr"]
 
@@ -64,6 +64,8 @@ class TestConfig(unittest.TestCase):
         cfg = dict(template_config(), dependencies=[{"name": "Redis", "kind": "cache"}])
         self.assertTrue(any("Redis" in e and "kind" in e for e in gen_dashboard.validate(cfg)))
         cfg["dependencies"][0]["metric"] = "redis_client_duration_seconds"
+        self.assertTrue(any("DSH-08" in e for e in gen_dashboard.validate(cfg)))   # which label is the operation?
+        cfg["dependencies"][0].update(endpoint_labels=["command"], error_match='status="error"')
         self.assertEqual(gen_dashboard.validate(cfg), [])
 
     def test_panel_requires_unit_and_description(self):
@@ -72,6 +74,90 @@ class TestConfig(unittest.TestCase):
         self.assertIn("DSH-03", errors)
         self.assertIn("what to look for", errors)
         self.assertIn("viz", errors)
+
+
+FEIGN_CONFIG = obs_yaml.load("""
+service: orders
+selector: application="orders"
+env_label: env
+environments: [production]
+convention: micrometer
+inbound: {}
+dependencies:
+  - {name: payments (Feign), kind: feign, critical: true, match: 'clientName="com.example.PaymentClient"'}
+  - {name: stock (RestClient), kind: http, match: 'client_name="stock.internal"'}
+""")
+FEIGN_CONFIG["inbound"] = {"latency_threshold": 1}
+
+EXPOSITION = """# TYPE http_server_requests_seconds histogram
+http_server_requests_seconds_bucket{method="GET",uri="/orders",status="200",exception="none",le="+Inf"} 1
+http_server_requests_seconds_count{method="GET",uri="/orders",status="200",exception="none"} 1
+# TYPE http_client_requests_seconds summary
+http_client_requests_seconds_count{clientName="com.example.PaymentClient",http_method="POST",http_url="/v1/charges",http_status_code="200"} 1
+"""
+
+
+class TestServiceOnly(unittest.TestCase):
+    """DSH-07 and DSH-08: only the service's signals, and all of the RED per endpoint."""
+
+    def errors(self, expr, **panel):
+        base = {"title": "X", "unit": "short", "description": "x", "expr": expr}
+        return [e for e in gen_dashboard.validate(dict(template_config(), panels=[{**base, **panel}])) if "DSH-07" in e]
+
+    def test_proxy_is_refused(self):
+        for expr in ('sum(rate(haproxy_backend_http_responses_total{proxy="checkout"}[5m]))',
+                     'sum(rate(nginx_ingress_controller_requests{ {{selector}} }[5m]))'):
+            self.assertEqual(1, len(self.errors(expr)), expr)
+        cfg = dict(template_config(), inbound={"metric": "haproxy_backend_response_time_seconds"})
+        self.assertTrue(any("DSH-07" in e for e in gen_dashboard.validate(cfg)))
+
+    def test_query_must_filter_the_service(self):
+        self.assertEqual(1, len(self.errors("sum(rate(jvm_gc_pause_seconds_count[$__rate_interval]))")))
+        self.assertEqual(1, len(self.errors('sum(jvm_memory_used_bytes{area="heap",env="$env"})')))
+        for ok in ("sum(jvm_memory_used_bytes{ {{selector}}, area=\"heap\"})", 'sum(process_cpu_usage{container="checkout-api"})'):
+            self.assertEqual([], self.errors(ok), ok)
+
+    def test_declared_resource(self):
+        expr = 'max(rabbitmq_queue_messages_ready{queue="orders"})'
+        self.assertEqual(1, len(self.errors(expr)))
+        self.assertEqual([], self.errors(expr, service_filter='queue="orders"'))
+
+    def test_micrometer_and_feign_labels(self):
+        self.assertEqual([], gen_dashboard.validate(FEIGN_CONFIG))
+        feign, spring = (gen_dashboard.dependency_queries(FEIGN_CONFIG, d) for d in FEIGN_CONFIG["dependencies"])
+        self.assertIn("sum by (http_method, http_url)", feign["requests"])
+        self.assertIn('http_status_code!~"[123].."', feign["errors"])
+        self.assertIn('clientName="com.example.PaymentClient"', feign["p99"])
+        self.assertIn("sum by (method, uri)", spring["requests"])
+        self.assertIn("outcome!~", spring["errors"])
+        self.assertIn('status=~"5.."', gen_dashboard.red_queries(FEIGN_CONFIG)["errors"])
+        self.assertNotIn("error_type!", json.dumps([feign, spring, gen_dashboard.red_queries(FEIGN_CONFIG)]))
+
+    def test_route_label_of_older_yamls_still_works(self):
+        cfg = dict(template_config(), inbound={"metric": "http_server_request_duration_seconds", "route_label": "path_template"})
+        self.assertEqual(["http_request_method", "path_template"], gen_dashboard.signal(cfg).endpoint_labels)
+
+    def test_invalid_convention(self):
+        self.assertTrue(any("convention" in e for e in gen_dashboard.validate(dict(FEIGN_CONFIG, convention="statsd"))))
+
+    def test_missing_series(self):
+        missing = gen_dashboard.missing_series(FEIGN_CONFIG, EXPOSITION)
+        self.assertEqual(2, len(missing), missing)
+        self.assertIn("payments (Feign): http_client_requests_seconds has no buckets", missing[0])
+        self.assertIn('no series of http_client_requests_seconds with client_name="stock.internal"', missing[1])
+        wrong = dict(FEIGN_CONFIG, dependencies=[{"name": "payments", "kind": "http"}])
+        self.assertIn("has no label method, uri, outcome", " ".join(gen_dashboard.missing_series(wrong, EXPOSITION)))
+
+    def test_feign_clients_left_out(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            write(os.path.join(tmp, "A.java"), '@FeignClient(name = "payments", url = "${x.url}")\npublic interface PaymentClient {}\n')
+            write(os.path.join(tmp, "B.kt"), '@FeignClient("fraud")\ninterface FraudApi\n')
+            missing = gen_dashboard.missing_clients(FEIGN_CONFIG, tmp)
+            self.assertEqual(1, len(missing), missing)
+            self.assertIn("FraudApi (fraud)", missing[0])
+        finally:
+            shutil.rmtree(tmp)
 
 
 class TestBusinessSeparation(unittest.TestCase):
@@ -135,7 +221,7 @@ class TestQueries(unittest.TestCase):
 
     def test_red_and_dependency_queries(self):
         red = gen_dashboard.red_queries(self.cfg)
-        exprs = [red["requests"], red["errors"], red["heatmap"], red["slowest"], *red["latency"].values()]
+        exprs = list(red.values())
         dep = gen_dashboard.dependency_queries(self.cfg, self.cfg["dependencies"][1])
         self.assertIn("db_client_operation_duration_seconds_count", dep["errors"])
         self.assertIn('db_system_name="postgresql"', dep["errors"])
@@ -185,19 +271,20 @@ class TestBuild(unittest.TestCase):
         self.assertIn("managed-by-code", self.dash["tags"])
         self.assertIn("Owner: team-payments", self.dash["description"])
         self.assertEqual(self.dash["graphTooltip"], 1)
-        self.assertEqual([v["name"] for v in self.dash["templating"]["list"]], ["env", "version"])
+        self.assertEqual([v["name"] for v in self.dash["templating"]["list"]], ["env", "version", "route"])
         self.assertEqual(self.dash["templating"]["list"][0]["current"]["value"], "production")
 
     def test_sections_and_types(self):
         rows = [p["title"] for p in self.dash["panels"] if p["type"] == "row"]
-        self.assertEqual(rows, ["SLOs", "Inbound (RED)", "Outbound dependencies", "Saturation"])
+        self.assertEqual(rows, ["SLOs", "Inbound (RED per endpoint)", "Outbound: Stripe API (critical)",
+                                "Outbound: PostgreSQL (critical)", "Outbound: orders (producer) (critical)", "Saturation"])
         types = {p["type"] for p in self.dash["panels"]}
         self.assertTrue({"stat", "gauge", "timeseries", "heatmap", "table"} <= types, types)
         # no legacy panels (Angular)
         self.assertFalse(types & {"graph", "singlestat"})
 
     def test_every_panel_has_unit_description_and_unique_id(self):
-        ids = [p["id"] for p in self.dash["panels"]]
+        ids = [p["id"] for p in gen_dashboard.all_panels(self.dash)]
         self.assertEqual(len(ids), len(set(ids)))
         for p in self.dash["panels"]:
             if p["type"] == "row":
@@ -224,7 +311,7 @@ class TestBuild(unittest.TestCase):
         cfg = template_config()
         cfg["dependencies"].insert(0, {"name": "OpenAI", "kind": "http", "match": 'server_address="api.openai.com"'})
         dash = gen_dashboard.build(cfg, template_slos()).dashboard
-        titles = [p["title"] for p in dash["panels"] if "error rate" in p["title"]]
+        titles = [p["title"] for p in gen_dashboard.all_panels(dash) if "— Error rate" in p["title"]]
         self.assertTrue(titles[-1].startswith("OpenAI"), titles)
 
     def test_annotation_and_links_visible(self):
@@ -247,10 +334,34 @@ class TestBuild(unittest.TestCase):
 
     def test_panel_budget_warning(self):
         cfg = template_config()
-        cfg["dependencies"] = [{"name": f"svc{i}", "kind": "http"} for i in range(5)]
+        cfg["dependencies"] = [{"name": f"svc{i}", "kind": "http", "critical": i < 4} for i in range(9)]
+        result = gen_dashboard.build(cfg, template_slos())
+        self.assertFalse(any("DSH-01" in w for w in result.warnings), result.warnings)      # the excess is collapsed
+        rows = [p for p in result.dashboard["panels"] if p["title"].startswith("Outbound")]
+        self.assertEqual([False] * 2 + [True] * 7, [bool(p["collapsed"]) for p in rows])
+        self.assertTrue(all(len(p["panels"]) == 3 for p in rows[2:]))
+        cfg["panels"] = cfg["saturation"] * 4
         result = gen_dashboard.build(cfg, template_slos())
         self.assertTrue(any("DSH-01" in w for w in result.warnings), result.warnings)
         self.assertFalse(any("DSH-01" in w for w in self.result.warnings), self.result.warnings)
+
+    def test_every_client_has_the_three_signals_per_endpoint(self):
+        for cfg in (template_config(), FEIGN_CONFIG):
+            dash = gen_dashboard.build(cfg, []).dashboard
+            exprs = {}
+            for title, expr in all_exprs(dash):
+                exprs.setdefault(title, []).append(expr)
+            for dep in [None, *cfg["dependencies"]]:
+                prefix = f"{dep['name']} — " if dep else ""
+                by = ", ".join(gen_dashboard.signal(cfg, dep).endpoint_labels)
+                for panel in ("Rate per endpoint", "Error rate per endpoint", "Latency p95 / p99 per endpoint"):
+                    for expr in exprs[prefix + panel]:
+                        self.assertIn(by + ")", expr)
+                self.assertEqual(2, len(exprs[prefix + "Latency p95 / p99 per endpoint"]))
+
+    def test_example_json_is_up_to_date(self):
+        """templates/grafana-dashboard.json = dashboard.yaml + slo.yaml through the generator."""
+        self.assertEqual(gen_dashboard.render(self.dash), read(os.path.join(TEMPLATES, "grafana-dashboard.json")))
 
     def test_deterministic(self):
         again = gen_dashboard.build(template_config(), template_slos()).dashboard
@@ -295,7 +406,7 @@ class TestCli(unittest.TestCase):
         self.assertIn("selector", err)
 
     def test_missing_slo_file_exit_2(self):
-        os.remove(os.path.join(self.obs, "slo", "checkout.yaml"))
+        shutil.rmtree(os.path.join(self.obs, "slo"))
         code, _, err = run(gen_dashboard.main, [self.cfg])
         self.assertEqual(code, 2)
         self.assertIn("SLO not found", err)
