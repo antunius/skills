@@ -478,6 +478,17 @@ class B {}""")
         self.assertEqual([st.store for st in flow.steps], ["database:ordersTm", "database:ledgerTm"])
         self.assertIn("@Transactional covers only one database", self.multi()[0].message)
 
+    def test_two_databases_in_handwritten_repositories(self):
+        self.java("Cfg.java", """class Cfg { @Bean @Primary DataSource ordersDataSource(DataSourceProperties p) { return x(p); }
+            @Bean DataSource ledgerDataSource(@Qualifier("ledger") DataSourceProperties p) { return x(p); } }""")
+        for name, field in (("Orders", "ordersJdbc"), ("Ledger", "ledgerJdbc")):
+            self.java(name + "Repository.java", """class %sRepository { private final JdbcTemplate %s;
+                void store(Event e) { %s.update("insert into t values (?)", e.id()); } }""" % (name, field, field))
+        self.java("L.java", """class L { private final OrdersRepository orders; private final LedgerRepository ledger;
+            @KafkaListener(topics = "t") @Transactional void on(Event e) { orders.store(e); ledger.store(e); } }""")
+        self.assertEqual([st.store for st in self.flows()[0].steps], ["database:ordersJdbc", "database:ledgerJdbc"])
+        self.assertEqual(len(self.multi()), 1)
+
     def test_same_database_with_and_without_transaction(self):
         code = """class L { private final ARepository a; private final BRepository b;
             @KafkaListener(topics = "t") %s void on(Event e) { a.save(x(e)); b.save(y(e)); } }"""

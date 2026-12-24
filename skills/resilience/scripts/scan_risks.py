@@ -23,7 +23,7 @@ import os
 import re
 import sys
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import res_yaml  # noqa: E402
@@ -910,7 +910,7 @@ class Scanner:
             if not writes:
                 return None
             return f"database:{var}" if kind == "database" and self.multi_db else kind
-        if typ and (typ in self.repos or typ in self.repo_store or REPO_TYPE.search(typ)):
+        if typ and (typ in self.repos or typ in self.repo_interfaces or REPO_TYPE.search(typ)):
             if READ_VERB.match(name) or NOT_A_WRITE.match(name):
                 return None
             return self.repo_store.get(typ, "database")
@@ -931,14 +931,21 @@ class Scanner:
                 by_package += [(pkg, ref.group(1) if ref else "") for pkg in packages]
         self.multi_db = beans > 1 or len({ref for _, ref in by_package}) > 1
         self.repo_store: Dict[str, str] = {}
+        self.repo_interfaces: Set[str] = set()
         for src in self.sources:
             package = re.search(r"\bpackage\s+([\w.]+)", src.masked)
             pkg = package.group(1) if package else ""
+            handle = re.search(r"\b(?:(?:NamedParameter)?Jdbc(?:Template|Operations|Client)|EntityManager|DSLContext)\s+(\w+)\s*[;=]",
+                               src.masked)
+            if self.multi_db and handle:              # repository written by hand: the field says which database
+                for m in re.finditer(r"\bclass\s+(\w+)", src.masked):
+                    self.repo_store[m.group(1)] = f"database:{handle.group(1)}"
             for m in re.finditer(r"\binterface\s+(\w+)([^{;]*)", src.masked):
                 parents = m.group(2)
                 head = src.masked[header_start(src.masked, m.start(), 0):m.start()]
                 if re.search(r"@Mapper\b", head) and "ibatis" in src.masked:       # MyBatis; MapStruct uses the same name
                     self.repo_store[m.group(1)] = "database"
+                    self.repo_interfaces.add(m.group(1))
                 kind = next((k for token, k in (("Mongo", "mongo"), ("Elasticsearch", "elasticsearch"), ("Redis", "redis"),
                                                 ("Cassandra", "cassandra"), ("Dynamo", "dynamodb")) if token in parents), None)
                 if kind:
