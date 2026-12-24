@@ -24,8 +24,28 @@ Arguments received: `$ARGUMENTS`
 
 - **First word is a mode** (synonyms and the user's language count: `auditar`, `alertas`, `slos`): run **only** that mode, whole, with its checklist. The rest of the text is the target. Offer the other modes at the end, in one line.
 - **Missing prerequisite** (e.g. `alerts` without an SLO per journey, `slo` without the service's metric): say what is missing and which mode creates it. Do not fill the hole with a general SLO or with the proxy's metric. If the user asked you to decide on your own, create the minimum prerequisite and say so.
-- **No argument, but the conversation has a request:** recognize the mode from the request (see "Modes").
-- **No argument and no request:** ask which mode, with four options — `audit`, `slo`, `alerts`, `dashboard` — and wait. Do not start one on your own.
+- **No argument, but the conversation has a clear request:** recognize the mode from the request (see "Modes").
+- **No argument and no request, or a vague one** ("improve the observability here"): run the opening conversation below before any analysis. Do not start a mode on your own.
+
+### Opening conversation
+
+The user picks the problem to attack; you translate it into modes. People know what hurts, not which mode fixes it.
+
+1. **Take a quick look** at the stack, existing telemetry, SLOs, alerts and dashboards, and summarize it in 2–3 lines. No findings and no files yet: the analysis comes after the choice.
+2. **Ask what hurts most**, with 3–4 options phrased as problems and drawn from what you saw, each with the modes it leads to. Recommend one and say why. Always include "not sure, give me an overview" (`audit`). Then wait.
+
+   | Problem | Leads to |
+   |---|---|
+   | too many alerts, or alerts nobody acts on | `audit` of the alerts → `slo` → `alerts` |
+   | customers notice the problem before we do | `slo` → `alerts` |
+   | it takes too long to find the cause | `plan` → `instrument` → `dashboard` |
+   | there is almost no telemetry | `plan` → `instrument` |
+   | not sure, give me an overview | `audit` |
+
+3. **Narrow the target** with at most two more questions, one at a time: which journey or service, then any constraint that changes the work. Offer the journeys found in the code; skip what the repo or the user already answered.
+4. **Confirm the scope in one line** (modes, order, target) and wait for the yes. Then run only that, each mode whole and with its checklist; what was left out goes in the next steps.
+
+Skip the conversation when the user says to decide alone: choose, say why and proceed (see "Vague request").
 
 ## Core principle
 
@@ -73,7 +93,7 @@ Then read `references/languages/<x>.md` for the stack you found and, if a backen
 
 An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize it from the request.
 
-**Vague request** ("improve the observability here"): no telemetry → `plan` and implement right after; with telemetry → start with `audit`.
+**Vague request** ("improve the observability here"): run the opening conversation (see "How to call"). Only if the user said to decide alone, choose yourself: no telemetry → `plan` and implement right after; with telemetry → start with `audit`.
 
 **Plan before code:** a small change (1–2 files) goes straight in. For a larger change, show a short `instrumentation-plan.md` first and implement in the same response, unless the user asked only for the plan.
 
