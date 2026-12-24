@@ -1,0 +1,33 @@
+spring:
+  application:
+    name: fulfillment-service
+  datasource:
+    url: jdbc:postgresql://orders-db.internal:5432/orders
+    username: fulfillment
+    password: ${ORDERS_DB_PASSWORD:fulfillment}
+  data:
+    redis:
+      host: redis.internal
+      port: 6379
+  kafka:
+    bootstrap-servers: kafka.internal:9092
+    consumer:
+      group-id: fulfillment
+      auto-offset-reset: earliest
+
+ledger:
+  datasource:
+    url: jdbc:postgresql://ledger-db.internal:5432/ledger
+    username: ledger
+    password: ${LEDGER_DB_PASSWORD:ledger}
+
+payment:
+  base-url: http://payment-api.partner.internal:8081
+shipping:
+  base-url: http://shipping-api.carrier.internal:8081
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
