@@ -4,6 +4,8 @@
     python chaos.py scenario validate <scenario.yaml> [--format text|json]
     python chaos.py scenario run <scenario.yaml> [--dry-run] [--allow-remote] [--no-load] [--skip-baseline]
                                                [--format text|json|markdown] [--output FILE]
+    python chaos.py flow validate <flow.yaml>
+    python chaos.py flow expand <flow.yaml> --out scenarios/ [--level essential|full]
     python chaos.py toxic list|add|remove|reset [--toxiproxy URL] ...
 
 The scenario format is that of templates/scenarios/*.yaml (hypothesis, maturity, steady_state, abort, faults, load,
@@ -15,6 +17,10 @@ assertions, invariants). `run` performs:
   4. concurrent load (the `when: during` faults come in after `delay_s`), with automatic abort;
   5. undoes EVERYTHING in reverse order in a `finally` (including on Ctrl+C or an exception);
   6. assertions on the load under failure and business invariants (sql through psql, http + json_path, command).
+
+Long flows (`flow`): one scenario per step and failure. They use, besides the above: `fault_check` (proof, while the fault is
+on, that it hit the step), `settle_s` (how long to wait for redelivery), `effects` (how many times each step was applied),
+`failure_visible` and `success`. A missing effect that shows up nowhere is the verdict "silent-success".
 
 Exit codes — validate: 0 ok, 1 problems, 2 invalid/unreadable YAML. run: 0 hypothesis confirmed,
 1 refuted (assertion, invariant or abort), 2 invalid input, no-go (baseline outside the steady state, remote
@@ -41,6 +47,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flow_plan  # noqa: E402
 import res_yaml  # noqa: E402
 
 MATURITIES = ("L1", "L2", "L3", "L4")
@@ -146,7 +153,7 @@ def validate(scn: Dict[str, Any]) -> List[str]:
                 p.append(f"load.{k} must be an integer >= 1")
         if load.get("idempotency_key", "none") not in ("none", "same", "unique"):
             p.append("load.idempotency_key must be none, same or unique")
-        if method in WRITE_METHODS and not scn.get("invariants"):
+        if method in WRITE_METHODS and not scn.get("invariants") and not scn.get("effects"):
             p.append(f"{method} load without invariants: '200' proves nothing — check the business rule "
                      "(e.g. count of charges per order) after the failure")
 
@@ -156,7 +163,22 @@ def validate(scn: Dict[str, Any]) -> List[str]:
         invs = []
     for i, inv in enumerate(invs):
         p.extend(f"invariants[{i}]: {msg}" for msg in _validate_invariant(inv))
-    if not scn.get("assertions") and not invs:
+    for sect in ("effects", "fault_check", "failure_visible"):
+        items = scn.get(sect) or []
+        if not isinstance(items, list):
+            p.append(f"{sect} must be a list")
+            continue
+        for i, inv in enumerate(items):
+            p.extend(f"{sect}[{i}]: {msg}" for msg in _validate_invariant(inv))
+            if sect == "effects" and isinstance(inv, dict) and "expect" not in inv:
+                p.append(f"effects[{i}]: define expect (how many times it should be applied)")
+    if scn.get("success"):
+        p.extend(f"success: {msg}" for msg in _validate_invariant(scn["success"]))
+    if scn.get("outcome") not in (None, "all-or-nothing"):
+        p.append("outcome only accepts all-or-nothing")
+    if "settle_s" in scn and not _num(scn["settle_s"]):
+        p.append("settle_s must be numeric")
+    if not scn.get("assertions") and not invs and not scn.get("effects"):
         p.append("nothing to verify: define assertions and/or invariants")
     if "hold_after_load_s" in scn and not _num(scn["hold_after_load_s"]):
         p.append("hold_after_load_s must be numeric")
@@ -207,9 +229,11 @@ def _validate_invariant(inv: Any) -> List[str]:
     p: List[str] = []
     if not inv.get("name"):
         p.append("invariant without name")
-    kinds = [k for k in ("sql", "http", "command") if inv.get(k)]
+    kinds = [k for k in ("sql", "http", "command", "wiremock") if inv.get(k)]
     if len(kinds) != 1:
-        p.append("define exactly one of sql, http or command")
+        p.append("define exactly one of sql, http, command or wiremock")
+    if "wiremock" in kinds and not (isinstance(inv["wiremock"], dict) and inv["wiremock"].get("url") and inv["wiremock"].get("path")):
+        p.append("wiremock needs url and path")
     if "sql" in kinds and not inv.get("dsn"):
         p.append("sql invariant without dsn")
     exp = [k for k in ("expect", "expect_min", "expect_max") if k in inv]
@@ -247,6 +271,12 @@ def scenario_urls(scn: Dict[str, Any]) -> List[Tuple[str, str]]:
     for i, inv in enumerate(invs):
         if inv.get("http"):
             urls.append((f"invariants[{i}].http", _split_http(inv["http"])[1]))
+    for sect in ("invariants", "effects", "fault_check", "failure_visible"):
+        for i, inv in enumerate(scn.get(sect) if isinstance(scn.get(sect), list) else []):
+            if isinstance(inv, dict) and isinstance(inv.get("wiremock"), dict):
+                urls.append((f"{sect}[{i}].wiremock", str(inv["wiremock"].get("url"))))
+            if isinstance(inv, dict) and inv.get("http") and sect != "invariants":
+                urls.append((f"{sect}[{i}].http", _split_http(inv["http"])[1]))
     return urls
 
 
@@ -753,7 +783,40 @@ def expectation(inv: Dict[str, Any]) -> str:
     return " and ".join(parts)
 
 
+def wiremock_effects(spec: Dict[str, Any], journal: Dict[str, Any]) -> int:
+    """How many times the partner applied the call, from WireMock's journal. Pure function.
+
+    Only what the healthy stub answered with 2xx counts; calls with the same idempotency key count once, as in a partner
+    that deduplicates. With `stub`, counts the calls that a failure stub answered instead.
+    """
+    count, keys = 0, set()
+    header = str(spec.get("idempotency_header") or "Idempotency-Key").lower()
+    for ev in journal.get("requests") or []:
+        req, name = ev.get("request") or {}, str((ev.get("stubMapping") or {}).get("name") or "")
+        path = str(req.get("url") or "").split("?")[0]
+        if str(req.get("method")) != str(spec.get("method", "POST")) or not re.fullmatch(str(spec["path"]), path):
+            continue
+        if spec.get("contains") and str(spec["contains"]) not in str(req.get("body") or "") + str(req.get("url") or "") + json.dumps(req.get("headers") or {}):
+            continue
+        if spec.get("stub"):
+            count += name == spec["stub"]
+            continue
+        status = int((ev.get("response") or ev.get("responseDefinition") or {}).get("status") or 0)
+        if name.startswith("chaos-fault-") or not 200 <= status < 300:
+            continue
+        key = next((str(v) for k, v in (req.get("headers") or {}).items() if k.lower() == header), None)
+        if key is None:
+            count += 1
+        else:
+            keys.add(key)
+    return count + len(keys)
+
+
 def invariant_command(inv: Dict[str, Any]) -> str:
+    if inv.get("wiremock"):
+        w = inv["wiremock"]
+        what = f"answered by {w['stub']}" if w.get("stub") else "applied"
+        return f"WireMock journal {w['url']}: {w.get('method', 'POST')} {w['path']} {what}, with {w.get('contains', '(any)')}"
     if inv.get("sql"):
         return " ".join(shlex.quote(x) for x in ["psql", str(inv["dsn"]), "-tAc", str(inv["sql"])])
     if inv.get("http"):
@@ -769,6 +832,9 @@ def check_invariant(inv: Dict[str, Any]) -> Dict[str, Any]:
     try:
         if inv.get("sql"):
             raw = run_cmd(["psql", str(inv["dsn"]), "-tAc", str(inv["sql"])], timeout=60).strip()
+        elif inv.get("wiremock"):
+            url = str(inv["wiremock"]["url"]).rstrip("/") + "/__admin/requests"
+            raw = str(wiremock_effects(inv["wiremock"], json.loads(http_ok("GET", url).decode("utf-8"))))
         elif inv.get("http"):
             method, url = _split_http(inv["http"])
             raw_bytes = http_ok(method, url)
@@ -807,6 +873,11 @@ class RunReport:
     faults: List[Dict[str, Any]] = field(default_factory=list)
     undo_failures: List[str] = field(default_factory=list)
     invariants: List[Dict[str, Any]] = field(default_factory=list)
+    fault_checks: List[Dict[str, Any]] = field(default_factory=list)
+    effects: List[Dict[str, Any]] = field(default_factory=list)
+    failure_visible: List[Dict[str, Any]] = field(default_factory=list)
+    success: Optional[Dict[str, Any]] = None
+    settled: bool = True          # False = the message may still be in process
     plan: List[str] = field(default_factory=list)
     started_at: str = ""
     duration_s: float = 0.0
@@ -819,6 +890,86 @@ def _stats_ok(stats: LoadStats, limits: Dict[str, Any]) -> List[str]:
     if "max_p99_ms" in limits and stats.p99_ms > float(limits["max_p99_ms"]):
         out.append(f"p99 {stats.p99_ms:.0f} ms > {float(limits['max_p99_ms']):.0f} ms")
     return out
+
+
+def check_effects(scn: Dict[str, Any], rep: "RunReport") -> None:
+    """Polls until every effect is as expected or settle_s runs out; when they are, looks once more for late duplicates.
+
+    A failure_visible with `final: true` (dead letter topic) also ends the wait: nothing else will redeliver the message.
+    It is read in the background, because the Kafka tools take several seconds. Fills in rep.effects, failure_visible,
+    success and settled (False = the message may still be in process and would disturb the next scenario).
+    """
+    specs, visible = scn.get("effects") or [], scn.get("failure_visible") or []
+    final = [c for c in visible if c.get("final")]
+    deadline = time.monotonic() + float(scn.get("settle_s", 0) or 0)
+
+    def read() -> List[Dict[str, Any]]:
+        return [dict(x, accessory=bool(sp.get("accessory")), wanted=sp["expect"]) for sp, x in zip(specs, pool.map(check_invariant, specs))]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        dead_letter: List[Any] = []
+        in_dlt = False
+        while True:
+            rep.effects = read()
+            left = deadline - time.monotonic()
+            if all(e["ok"] for e in rep.effects):
+                if left > 0:
+                    time.sleep(min(5.0, left))
+                    rep.effects = read()
+                break
+            if dead_letter and all(d.done() for d in dead_letter):
+                in_dlt = any(d.result()["ok"] for d in dead_letter)
+                dead_letter = []
+            if in_dlt:
+                rep.effects = read()                  # what was applied before the message got there
+                break
+            if left <= 0:
+                break
+            if final and not dead_letter:
+                dead_letter = [pool.submit(check_invariant, c) for c in final]
+            time.sleep(min(2.0, left))
+        ok = all(e["ok"] for e in rep.effects)
+        if not ok:                                    # with every effect in place there is no failure to look for
+            rep.failure_visible = list(pool.map(check_invariant, visible))
+        rep.success = check_invariant(scn["success"]) if scn.get("success") else None
+        in_dlt = in_dlt or any(r["ok"] for c, r in zip(visible, rep.failure_visible) if c.get("final"))
+        rep.settled = ok or in_dlt or bool(rep.success and rep.success["ok"])
+
+
+def judge_effects(rep: "RunReport", all_or_nothing: bool = False) -> Tuple[Optional[str], List[str]]:
+    """(verdict, reasons) for the effects of a long flow; verdict None = held.
+
+    all_or_nothing: the partner refused for good, so "no effect at all, with the failure visible" is also right.
+    """
+    known = [e for e in rep.effects if not e["error"]]
+    missing = [e for e in known if e["value"] < e["wanted"] and not e["accessory"]]
+    repeated = [e for e in known if e["value"] > e["wanted"]]
+    reasons = [f"effect '{e['name']}' not verified: {e['error']}" for e in rep.effects if e["error"]]
+    reasons += [f"effect repeated: '{e['name']}' applied {e['value']} times (expected {e['wanted']})" for e in repeated]
+    reasons += [f"effect missing: '{e['name']}' applied {e['value']} times (expected {e['wanted']})" for e in missing]
+    verdict = "refuted" if reasons else None
+    if missing:
+        seen = [c["name"] for c in rep.failure_visible if c["ok"]]
+        if rep.with_fault and rep.with_fault.get("error_rate", 0) > 0:
+            seen.append("error returned to the client")
+        blind = [c for c in rep.failure_visible if c["error"]]
+        nothing = len(known) == len(rep.effects) and all(e["value"] == 0 for e in known)
+        if all_or_nothing and nothing and seen and not (rep.success and rep.success["ok"]):
+            return None, [f"no effect applied and the failure is visible: {', '.join(seen)}"]
+        if rep.success and rep.success["ok"]:
+            verdict = "silent-success"
+            reasons.insert(0, "the flow says it finished, but there are effects missing")
+        elif seen:
+            reasons.append(f"the failure is visible: {', '.join(seen)}")
+        elif blind:
+            reasons += [f"failure_visible '{c['name']}' not verified: {c['error']}" for c in blind]
+        else:
+            verdict = "silent-success"
+            reasons.insert(0, "effects missing and the failure shows up nowhere (failure_visible)")
+    lost = [e["name"] for e in known if e["accessory"] and e["value"] < e["wanted"]]
+    if lost:
+        reasons.append(f"accessory step not applied: {', '.join(lost)} (does not refute)")
+    return verdict, reasons
 
 
 def build_plan(scn: Dict[str, Any], opts: argparse.Namespace) -> List[str]:
@@ -847,6 +998,8 @@ def build_plan(scn: Dict[str, Any], opts: argparse.Namespace) -> List[str]:
     for i in reversed(order):
         _, undo = describe_fault(faults[i], scn, i)
         plan += [f"undo fault {i + 1}: {u}" for u in undo]
+    for sect, label in (("fault_check", "during the fault"), ("effects", "effect"), ("failure_visible", "failure visible if")):
+        plan += [f"{label} '{c.get('name')}': {invariant_command(c)} (expected {expectation(c)})" for c in scn.get(sect) or []]
     for inv in scn.get("invariants") or []:
         plan.append(f"invariant '{inv.get('name')}': {invariant_command(inv)} (expected {expectation(inv)})")
     if scn.get("assertions"):
@@ -934,6 +1087,7 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
                 stop.wait(float(scn.get("hold_after_load_s", 0) or 0))
         else:
             stop.wait(float(scn.get("hold_s", 0) or 0))
+        rep.fault_checks = [check_invariant(c) for c in scn.get("fault_check") or []]
     except KeyboardInterrupt:
         interrupted = True
         error = "interrupted (Ctrl+C) — faults undone"
@@ -958,6 +1112,8 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
     rep.reasons.extend(during_errors)
     # 5. invariants (after undoing)
     if not interrupted:
+        if scn.get("effects"):
+            check_effects(scn, rep)
         rep.invariants = [check_invariant(inv) for inv in scn.get("invariants") or []]
     rep.duration_s = round(time.perf_counter() - t0, 3)
 
@@ -977,8 +1133,16 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
             elif not inv["ok"]:
                 refuted.append(f"invariant violated: '{inv['name']}' = {inv['value']} (expected {inv['expected']})")
         refuted += during_errors
-        rep.reasons = refuted or ["assertions and invariants as expected"]
-        rep.verdict, rep.exit_code = ("refuted", 1) if refuted else ("confirmed", 0)
+        flow_verdict, notes = judge_effects(rep, scn.get("outcome") == "all-or-nothing")
+        rep.reasons = refuted + notes or ["assertions and invariants as expected"]
+        rep.verdict, rep.exit_code = (flow_verdict or "refuted", 1) if refuted or flow_verdict else ("confirmed", 0)
+        unproven = [c for c in rep.fault_checks if not c["ok"]]
+        if unproven:                              # without proof that the fault hit, no result counts
+            rep.verdict, rep.exit_code = "inconclusive", 2
+            rep.reasons = [f"fault not confirmed: '{c['name']}' = {c['value']} (expected {c['expected']})"
+                           + (f": {c['error']}" if c["error"] else "") for c in unproven] + rep.reasons
+    if not rep.settled:
+        rep.reasons.append("not settled: the message may still be in process; recreate the environment before the next scenario")
     if rep.undo_failures:
         rep.exit_code = 2
         rep.reasons.insert(0, "FAILED TO UNDO — the environment may still have the fault injected; "
@@ -1002,6 +1166,7 @@ def _fmt_status(st: Optional[Dict[str, Any]]) -> str:
 
 
 VERDICT_LABEL = {"confirmed": "HYPOTHESIS CONFIRMED", "refuted": "HYPOTHESIS REFUTED", "no-go": "NO-GO",
+                 "silent-success": "SILENT SUCCESS", "inconclusive": "INCONCLUSIVE",
                  "error": "ERROR", "plan": "PLAN (dry-run, nothing executed)"}
 
 
@@ -1044,6 +1209,19 @@ def render_report(rep: RunReport, fmt: str) -> str:
                 ok = {True: "yes", False: "**NO**", None: "n/a"}[f["undo_ok"]]
                 out.append(f"| {f['fault']} | {f['type']} | `{f['action']}` | `{f['undo']}` | {ok} |")
             out.append("")
+        if rep.effects:
+            out += ["## Effects of the flow", "", "| Step | Applied | Expected | Result |", "|---|---|---|---|"]
+            for e in rep.effects:
+                res = "**ERROR**: " + e["error"] if e["error"] else "ok" if e["ok"] else \
+                    "**REPEATED**" if e["value"] > e["wanted"] else "missing (accessory)" if e["accessory"] else "**MISSING**"
+                out.append(f"| {e['name']} | {e['value'] if e['value'] is not None else '—'} | {e['wanted']} | {res} |")
+            out.append("")
+        checks = [("during the fault", c) for c in rep.fault_checks] + [("failure visible", c) for c in rep.failure_visible] + \
+            ([("success claimed", rep.success)] if rep.success else [])
+        if checks:
+            out += ["## Checks", "", "| When | Check | Value | Expected | Result |", "|---|---|---|---|---|"]
+            out += [f"| {when} | {c['name']} | {c['value'] if c['value'] is not None else '—'} | {c['expected']} | "
+                    f"{'**ERROR**: ' + c['error'] if c['error'] else 'yes' if c['ok'] else 'no'} |" for when, c in checks] + [""]
         if rep.invariants:
             out += ["## Invariants", "", "| Invariant | Value | Expected | Result |", "|---|---|---|---|"]
             for inv in rep.invariants:
@@ -1068,6 +1246,10 @@ def render_report(rep: RunReport, fmt: str) -> str:
     for f in rep.faults:
         ok = {True: "undone", False: "NOT UNDONE", None: "no undo"}[f["undo_ok"]]
         out.append(f"fault {f['fault']} ({f['type']}): {f['action']} → {ok}")
+    for c in rep.fault_checks:
+        out.append(f"during the fault '{c['name']}': {c['value']} → {'yes' if c['ok'] else 'NO ' + c['error']}")
+    for e in rep.effects:
+        out.append(f"effect '{e['name']}': applied {e['value']} times (expected {e['wanted']}) → {'ok' if e['ok'] else 'NOT OK ' + e['error']}")
     for inv in rep.invariants:
         res = "ok" if inv["ok"] else (f"ERROR {inv['error']}" if inv["error"] else "VIOLATED")
         out.append(f"invariant '{inv['name']}': {inv['value']} (expected {inv['expected']}) → {res}")
@@ -1114,6 +1296,39 @@ def cmd_run(args: argparse.Namespace) -> int:
     rep = run_scenario(scn, args)
     emit(render_report(rep, args.format), args.output)
     return rep.exit_code
+
+
+def cmd_flow(args: argparse.Namespace) -> int:
+    try:
+        flow = load_scenario(args.file)
+    except ScenarioError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    problems = flow_plan.validate_flow(flow)
+    if problems:
+        print("".join(f"PROBLEM {p}\n" for p in problems) + f"{args.file}: {len(problems)} problem(s)")
+        return 1
+    scenarios = flow_plan.expand(flow, args.level)
+    for scn in scenarios:
+        problems += [f"{scn['name']}: {p}" for p in validate(scn)]
+    if problems:
+        print("".join(f"PROBLEM {p}\n" for p in problems))
+        return 1
+    if args.flow_cmd == "expand":
+        os.makedirs(args.out, exist_ok=True)
+        head = f"{flow_plan.MARKER} from {os.path.basename(args.file)}. Edit the flow, not this file.\n"
+        for old in os.listdir(args.out):                      # what an earlier expansion of this flow left behind
+            path = os.path.join(args.out, old)
+            if old.startswith(flow["name"] + "-") and old.endswith(".yaml"):
+                with open(path, encoding="utf-8") as fh:
+                    stale = fh.readline() == head
+                if stale:
+                    os.remove(path)
+        for scn in scenarios:
+            with open(os.path.join(args.out, scn["name"] + ".yaml"), "w", encoding="utf-8") as fh:
+                fh.write(head + flow_plan.to_yaml(scn))
+    sys.stdout.write(flow_plan.coverage(flow, scenarios, args.level))
+    return 0
 
 
 def cmd_toxic(args: argparse.Namespace) -> int:
@@ -1183,6 +1398,15 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--format", choices=["text", "json", "markdown"], default="text")
     r.add_argument("--output")
     r.set_defaults(func=cmd_run)
+    fl = sub.add_parser("flow", help="long flow: one scenario per step and failure")
+    fls = fl.add_subparsers(dest="flow_cmd", required=True)
+    for nm, hlp in (("validate", "checks that every step has a failure or a reason not to"), ("expand", "writes the scenarios")):
+        p = fls.add_parser(nm, help=hlp)
+        p.add_argument("file")
+        p.add_argument("--level", choices=["essential", "full"], default="essential")
+        if nm == "expand":
+            p.add_argument("--out", required=True, help="scenarios directory")
+        p.set_defaults(func=cmd_flow)
     t = sub.add_parser("toxic", help="manual control of Toxiproxy")
     ts = t.add_subparsers(dest="toxic_cmd", required=True)
     for nm in ("list", "add", "remove", "reset"):

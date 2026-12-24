@@ -17,7 +17,14 @@ case "$*" in *" up "*) exit "${FAKE_UP:-0}" ;; esac
 exit 0
 """
 # Fake runner: the scenario's name decides the result.
-FAKE_CHAOS = """import sys
+FAKE_CHAOS = """import os, sys
+if sys.argv[1] == "flow":
+    out = sys.argv[sys.argv.index("--out") + 1]
+    os.makedirs(out, exist_ok=True)
+    for line in open(sys.argv[3], encoding="utf-8").read().split():
+        open(os.path.join(out, line + ".yaml"), "w").close()
+    print("coverage", sys.argv[sys.argv.index("--level") + 1])
+    sys.exit(0)
 name = sys.argv[3]
 if sys.argv[2] == "validate":
     print("PROBLEM missing hypothesis" if "invalid" in name else "ok")
@@ -26,6 +33,9 @@ out = sys.argv[sys.argv.index("--output") + 1]
 code, text = 0, "ok"
 if "refuted" in name: code, text = 1, "## Verdict\\n\\n- assertion violated: p99"
 if "inconclusive" in name: code, text = 1, "invariant 'x' not verified: psql"
+if "silent" in name: code, text = 1, "## Verdict\\n\\n**SILENT SUCCESS** (exit 1)\\n\\n- effect missing"
+if "unproven" in name: code, text = 2, "**INCONCLUSIVE** (exit 2)"
+if "stuck" in name: code, text = 1, "## Verdict\\n\\n- not settled: still in process"
 if "nogo" in name: code, text = 2, "baseline"
 open(out, "w", encoding="utf-8").write(text)
 sys.exit(code)
@@ -132,6 +142,37 @@ class LocalScriptsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("up.sh", r.stderr)
         self.assertEqual(self.run_sh("test.sh", "does-not-exist").returncode, 2)
+
+    def flow(self, *scenarios):
+        os.makedirs(os.path.join(self.res, "flows"), exist_ok=True)
+        self.write(os.path.join(self.res, "flows", "f.yaml"), " ".join(scenarios))
+
+    def test_flow_starts_clean_and_recreates_only_when_needed(self):
+        self.flow("f-00-baseline", "f-01-refuted", "f-02-silent", "f-03-stuck", "f-04-unproven", "f-05-ok")
+        r = self.run_sh("test.sh", "--flow", "f", "--level", "full")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("coverage full", r.stdout)
+        self.assertRegex(r.stdout, r"SILENT SUCCESS +f-02-silent")
+        self.assertRegex(r.stdout, r"INCONCLUSIVE +f-04-unproven")
+        self.assertRegex(r.stdout, r"HELD +f-05-ok")
+        self.assertEqual(self.docker_log().count("down -v"), 3)       # start, after "stuck" and after "unproven"
+
+    def test_flow_stops_when_the_baseline_fails(self):
+        self.flow("f-00-baseline", "f-01-ok")
+        self.write(os.path.join(self.res, "bin", "chaos.py"), FAKE_CHAOS.replace('"refuted" in name', '"baseline" in name'))
+        r = self.run_sh("test.sh", "--flow", "f")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("does not work even without a failure", r.stderr)
+        self.assertNotIn("f-01-ok", r.stdout)
+
+    def test_flow_filter_keeps_the_baseline(self):
+        self.flow("f-00-baseline", "f-01-stock-ok", "f-02-mail-ok")
+        r = self.run_sh("test.sh", "--flow", "f", "mail")
+        self.assertIn("f-00-baseline", r.stdout)
+        self.assertIn("f-02-mail-ok", r.stdout)
+        self.assertNotIn("f-01-stock-ok", r.stdout)
+        self.assertEqual(self.run_sh("test.sh", "--flow", "nope").returncode, 2)
+        self.assertEqual(self.run_sh("test.sh", "--flow").returncode, 2)
 
     def test_empty_and_list(self):
         self.assertEqual(self.run_sh("test.sh").returncode, 2)

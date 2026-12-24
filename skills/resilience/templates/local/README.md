@@ -16,6 +16,7 @@ From the project root:
 ./resilience/up.sh                    # brings everything up (slow the first time: pulls images and compiles)
 ./resilience/test.sh                  # runs every scenario
 ./resilience/test.sh http-latency     # runs only one
+./resilience/test.sh --flow <name>    # long flow: makes each step of flows/<name>.yaml fail, one at a time
 ./resilience/down.sh                  # tears down and deletes the local data
 ```
 
@@ -33,6 +34,7 @@ Changed the code? Run `up.sh` again: it rebuilds. Then repeat the same scenario 
 |---|---|
 | `HELD` | the service behaved as the hypothesis predicted |
 | `REFUTED` | proven weakness; the numbers are in the report |
+| `SILENT SUCCESS` | a step was lost and nothing shows it (no error, no DLT, or the flow says it finished) |
 | `INCONCLUSIVE` | the failure did not go in or a check did not run: fix the test |
 | `DID NOT RUN` | the service was already bad before the failure, invalid scenario or failure not undone: see the report |
 
@@ -47,4 +49,4 @@ Each run's reports are in `resilience/results/` (outside git). The full assessme
 
 ## Files
 
-`docker-compose.*.yaml` environment · `toxiproxy.json` proxies · `wiremock/` simulated APIs · `scenarios/` tests · `seed.sql` initial data · `bin/` runner
+`docker-compose.*.yaml` environment · `toxiproxy.json` proxies · `wiremock/` simulated APIs · `scenarios/` tests · `flows/` long flows, step by step (their scenarios are generated) · `seed.sql` initial data · `bin/` runner
