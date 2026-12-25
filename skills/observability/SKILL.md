@@ -143,7 +143,7 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 - **Steps:** critical journeys confirmed, each with a metric → burn rate for **each** journey SLO, latency included → for each critical journey, zero and the other extreme failures (`critical-journeys.md` §3) → valid cause alerts and absence alerts → runbooks → tests → `python scripts/lint_rules.py observability/ --summary` without errors → apply. Without SLOs per journey, say so and define them first.
 - **Read:** `alerting.md`, `critical-journeys.md`, `slo.md`, `backends/<y>.md`.
 - **Deliverable:** `observability/alerts/` (rules + `alert-rules.test.yaml`) + `observability/runbooks/`. Applied as code (default) or through `scripts/grafana_apply.py` with dry-run and confirmation. At the end, offer the drill with a real failure (`scripts/alert_drill.py`, `critical-journeys.md` §6).
-- **Checklist:** [ ] every SLO has its burn rate alerts · [ ] every critical journey alerts on zero, compared with what is expected at that time · [ ] every other failure case has an alert or a written reason · [ ] no service alert on an HAProxy/ingress/mesh metric (complement only: `signal_source: proxy` + backend filter) · [ ] every page has an owner, a runbook and an action · [ ] minimum traffic volume · [ ] "fires/does not fire" tests · [ ] dry-run shown before applying.
+- **Checklist:** [ ] every SLO has its burn rate alerts · [ ] every critical journey alerts on zero, compared with what is expected at that time · [ ] every other failure case has an alert or a written reason · [ ] no service alert on an HAProxy/ingress/mesh metric (complement only: `signal_source: proxy` + backend filter) · [ ] every page has an owner, a runbook and an action · [ ] minimum traffic volume · [ ] "fires/does not fire" tests · [ ] each expression run on the backend, or listed as not verified (Prometheus: `backends/prometheus-grafana.md` §4.1) · [ ] dry-run shown before applying.
 
 ### `dashboard`
 - **Typical requests:** "build a dashboard", "what should I put in Grafana?".
@@ -152,14 +152,14 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 - **Service ≠ business:** one dashboard, one question, one audience. Orders, conversion, revenue, declines and logins **never** go in the service dashboard. They go in `<journey>-business`, with links both ways and the same annotations (`dashboards.md` §7, `DSH-06`). If the user asks to mix them, explain the cost and propose the link. If they insist, build a separate dashboard, without touching the service standard.
 - **Read:** `dashboards.md`, `backends/<y>.md`.
 - **Deliverable:** `observability/dashboards/` (spec + backend format, versioned); business dashboards in `observability/dashboards/business/`.
-- **Checklist:** [ ] RED per endpoint inbound · [ ] RED per endpoint of **each** client in the code, Feign included · [ ] every query filters the service, no proxy metric · [ ] every metric and label checked, or listed as not verified · [ ] every panel answers the dashboard's question · [ ] percentiles, never averages · [ ] errors as a rate · [ ] unit on every panel · [ ] deploys annotated · [ ] links down to trace and logs · [ ] no business panel in the service dashboard (and no technical one in the business dashboard) · [ ] link between the two.
+- **Checklist:** [ ] RED per endpoint inbound · [ ] RED per endpoint of **each** client in the code, Feign included · [ ] every query filters the service, no proxy metric · [ ] every metric and label checked, or listed as not verified (Prometheus: `backends/prometheus-grafana.md` §4.1) · [ ] every panel answers the dashboard's question · [ ] percentiles, never averages · [ ] errors as a rate · [ ] unit on every panel · [ ] deploys annotated · [ ] links down to trace and logs · [ ] no business panel in the service dashboard (and no technical one in the business dashboard) · [ ] link between the two.
 
 ### `debug`
 - **Typical requests:** "latency went up", "why this error?", "I don't see the data in Grafana".
 - **Method:** SLO/standard dashboard → slice by attribute (`http.route`, `error.type`, version, region) → compare with deploys and feature flags → exemplar → trace → logs by `trace_id` → USE of the dependencies. Write explicit hypotheses, each with the signal that confirms or rules it out.
-- **Telemetry that does not show up:** check, in this order, exporter/endpoint, `service.name`, sampling, Collector filters, temporality, translated name in the backend (`tracing.md` has the broken-trace checklist).
+- **Telemetry that does not show up:** test hop by hop — application → endpoint → Collector → backend → Grafana — and stop at the first that fails. Commands and how to read each answer: `backends/prometheus-grafana.md` §8.1 (hops 1–3 are valid for any backend). Run them when you have access; otherwise hand them over with the expected result. Usual causes: exporter/endpoint, `service.name`, sampling, Collector filters, temporality, translated name (`tracing.md` has the broken-trace checklist).
 - **Read:** `signals.md`, `tracing.md`, `logs.md`, `backends/<y>.md`.
-- **Checklist:** [ ] hypotheses with evidence · [ ] cause vs symptom separated · [ ] any telemetry gap found becomes a plan item.
+- **Checklist:** [ ] hypotheses with evidence · [ ] cause vs symptom separated · [ ] any telemetry gap found becomes a plan item · [ ] missing telemetry: the hop where it stops, with the evidence.
 
 ## Reference map
 
@@ -201,6 +201,7 @@ The files in `templates/` are models: copy them into the project and fill them i
    ├── audits/YYYY-MM-DD.md
    ├── slo/  alerts/  runbooks/
    ├── dashboards/            # service: <service>.dashboard.yaml + grafana/; business: business/
+   ├── datasources/           # Grafana data sources linked to each other
    └── collector/             # otel-collector*.yaml, local docker-compose
    ```
 3. Outside that folder, only the instrumentation code. Report the paths you created.
@@ -217,6 +218,7 @@ The files in `templates/` are models: copy them into the project and fill them i
 | `alert-rules.yaml` + `alert-rules.test.yaml` | `observability/alerts/` | `alerts` with Prometheus/Mimir/Loki |
 | `alert-rules.grafana.yaml`, `grafana-notifications.yaml` | `observability/alerts/grafana/` | `alerts` Grafana-managed (includes Teams) |
 | `dashboard-spec.md`, `grafana-dashboard.json`, `grafana-dashboard-provider.yaml` | `observability/dashboards/` and `dashboards/grafana/` | `dashboard` |
+| `grafana-datasources.yaml` | `observability/datasources/` | Grafana without links between metric, trace and log |
 | `dashboard.yaml` | `observability/dashboards/<service>.dashboard.yaml` (input of `gen_dashboard.py`) | `dashboard` with Grafana + Prometheus/Mimir |
 | `runbook.md` | `observability/runbooks/<alert>.md` | every alert |
 | `otel-collector.yaml`, `otel-collector-gateway.yaml`, `docker-compose.observability.yaml` | `observability/collector/` | Collector and local verification |

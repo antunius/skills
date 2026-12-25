@@ -7,7 +7,9 @@ Prometheus/Mimir (metrics), Loki (logs), Tempo (traces), Pyroscope (profiles) an
 1. Detect
 2. Sending
 3. Data model peculiarities
+3.1 Linking the data sources (metric ↔ trace ↔ log)
 4. Query recipes
+4.1 Checking a query before it becomes a panel or an alert
 5. SLO and alerts
 5.1 Creating alerts in Grafana — step by step
 6. Dashboards
@@ -15,6 +17,7 @@ Prometheus/Mimir (metrics), Loki (logs), Tempo (traces), Pyroscope (profiles) an
 6.2 Applying dashboards and alerts together
 7. Cost and usage
 8. Limits and pitfalls
+8.1 "It does not show up in Grafana": find the hop that loses the data
 9. Grafana Alloy
 10. VictoriaMetrics
 
@@ -56,7 +59,28 @@ Grafana Cloud: a single OTLP endpoint (gateway) with basic authentication (insta
   ```
   To filter by environment, filter on `target_info{deployment_environment_name="production"}`. In dashboards, create the variable with `label_values(target_info{job="$job"}, deployment_environment_name)`. If `target_info` does not exist, the resource is not arriving — fix it in the SDK first (`attributes.md`, "When you do not control the infra"). In recording/alerting rules the join works the same, but write the result to a recording rule if it is used in many panels.
 - **Absent vs empty attribute:** `error_type!=""` selects series with errors; series without errors do not have the label.
-- **Correlation:** Loki with `trace_id` in structured metadata; Tempo ↔ Loki ↔ Prometheus through data sources with "trace to logs", "trace to metrics", exemplars and derived fields.
+- **Correlation:** Loki with `trace_id` in structured metadata; Tempo ↔ Loki ↔ Prometheus through data sources linked to each other (section 3.1).
+
+## 3.1 Linking the data sources (metric ↔ trace ↔ log)
+
+Without these links the on-call engineer copies `trace_id` by hand between screens. Template: `templates/grafana-datasources.yaml` (file provisioning, `provisioning/datasources/`).
+
+| Jump | Configured in | Needs |
+|---|---|---|
+| metric → trace | Prometheus: `exemplarTraceIdDestinations` | exemplars emitted by the SDK and stored (`--enable-feature=exemplar-storage`) |
+| log → trace | Loki: `derivedFields` | `trace_id` in the log |
+| trace → logs | Tempo: `tracesToLogsV2` | `service.name` on the span equal to `service_name` in Loki |
+| trace → metrics | Tempo: `tracesToMetrics` | attribute → label mapping in `tags` |
+
+What most often goes wrong:
+- **One direction only:** trace → logs lives in Tempo and log → trace lives in Loki. Configure both.
+- **`$` not escaped:** in the provisioning file, Grafana variables are written `$${…}`. With a single `$` they become an empty environment variable and the link opens a broken query, with no error.
+- **`trace_id` in the wrong place:** with OTLP it is structured metadata (`matcherType: label`); with JSON on stdout it is text in the line (regex, and `| json` in the query).
+- **Window too tight:** a log is written slightly before or after the span; leave a few minutes of tolerance in `spanStartTimeShift`/`spanEndTimeShift`.
+- **`job` with a namespace:** when `service.namespace` exists, `job` is `<namespace>/<name>` and mapping `service.name` → `job` finds nothing.
+- **Existing data sources:** use their UIDs. Creating a second Prometheus just to have the links splits dashboards and alerts between the two.
+
+**Check:** `GET /api/datasources/uid/<uid>/health` returns `"status":"OK"` for each one (it proves the connection, not the links). Then, in Explore, open a trace → span → **Related logs** (older versions: *Logs for this span*), and open a log line → **Open trace**.
 
 ## 4. Query recipes
 
@@ -134,6 +158,54 @@ absent_over_time(up{job="checkout"}[10m])                               # stoppe
 absent_over_time(target_info{job="checkout"}[10m])                      # stopped sending (OTLP)
 time() - max(nightly_report_last_success_timestamp_seconds) > 26 * 3600 # cron did not run
 ```
+
+Forecast (disk full within 4 hours, from the trend of the last 6; the second condition avoids firing on a large, half-empty disk that had a burst):
+
+```promql
+predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}[6h], 4 * 3600) < 0
+  and node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.4
+```
+
+## 4.1 Checking a query before it becomes a panel or an alert
+
+A query with a wrong name **is not an error**: Prometheus answers `success` with an empty list, the panel says "No data" and the alert never fires. Run each query once against real data.
+
+```bash
+PROM=http://localhost:9090
+# without direct access to Prometheus, go through Grafana (service account token that can query the data source):
+#   PROM="$GRAFANA_URL/api/datasources/proxy/uid/prometheus"  and add  -H "Authorization: Bearer $GRAFANA_TOKEN"
+
+# 1. The query: "error" = syntax · "success" with 0 series = name, label or window is wrong
+curl -sG "$PROM/api/v1/query" --data-urlencode 'query=sum(rate(http_server_request_duration_seconds_count{job="checkout"}[5m]))' \
+  | jq '{status, error, series: (.data.result | length), sample: .data.result[0]}'
+
+# 2. Zero series? What does this service really emit?
+curl -sG "$PROM/api/v1/label/__name__/values" --data-urlencode 'match[]={job="checkout"}' | jq -r '.data[]'
+
+# 3. Even that is empty? The filter is what is wrong: which services exist?
+curl -s "$PROM/api/v1/label/job/values" | jq -r '.data[]'
+
+# 4. The metric exists: which labels does it have, and with which values?
+curl -sG "$PROM/api/v1/series" --data-urlencode 'match[]=http_server_request_duration_seconds_count{job="checkout"}' | jq '.data[:5]'
+```
+
+Every query of a dashboard at once (replace the dashboard's variables in the `sed`):
+
+```bash
+jq -r '.. | objects | .expr? // empty | gsub("\\s+"; " ")' observability/dashboards/grafana/checkout-overview.json \
+  | sed -e 's/\$__rate_interval/5m/g' -e 's/\$__range/1h/g' -e 's/\$env/production/g' -e 's/\$version/.*/g' -e 's/\$route/.*/g' \
+  | while IFS= read -r q; do
+      printf '%s\t%s\n' "$(curl -sG "$PROM/api/v1/query" --data-urlencode "query=$q" \
+        | jq -r 'if .status == "success" then (.data.result | length) else "ERROR " + .error end')" "$q"
+    done
+```
+
+- **`$` left in a printed query:** a dashboard variable is missing from the `sed`. Inside a label filter it gives no error, only a false 0. **Blank instead of a number:** Prometheus did not answer.
+- **Empty can be correct:** `error_type!=""` has no series while there are no errors. Run the same query without the error filter: if that one returns data, the name and the service filter are right.
+- **A number is not proof either:** compare the order of magnitude with something known (requests you just sent, the access log).
+- **Alert rules:** also run the expression without the threshold (`> 14.4`), because with it an empty result is the normal state.
+- **No backend within reach:** list the queries as **not verified**, with the command. For a local application, `gen_dashboard.py --metrics` checks the names against `/metrics`.
+- Loki: `GET $LOKI/loki/api/v1/label/service_name/values`. Tempo: `GET $TEMPO/api/search/tag/service.name/values`.
 
 ## 5. SLO and alerts
 
@@ -303,6 +375,20 @@ policies:
 ```
 
 **Careful:** provisioning `policies` **replaces the entire tree** of the organization's notification policies. If other teams maintain routes in the UI, do not provision the tree — create only your route (through the UI/Terraform, in coordination) or centralize the tree in a single owning file.
+
+**Recurring maintenance** (every Sunday at 2 a.m.) is a mute timing, versioned with the rest; a silence is for a one-off window. Both hold back only the notification: the rule keeps evaluating and the error budget keeps being spent.
+
+```yaml
+muteTimes:
+  - orgId: 1
+    name: weekly-maintenance
+    time_intervals:
+      - weekdays: [sunday]
+        times: [{ start_time: "02:00", end_time: "04:00" }]
+        location: America/Sao_Paulo            # without it, the time is UTC
+```
+
+In the route: `mute_time_intervals: [weekly-maintenance]`. Mute only the routes of the service under maintenance, never the root. `grafana_apply.py` does not apply `muteTimes`: use file provisioning or Terraform (`grafana_mute_timing`).
 
 ### Step 4b — Microsoft Teams as the destination
 
@@ -637,6 +723,52 @@ Equivalents:
 - Different names between what the SDK emits and what the query uses (name translation) — check in Explore before writing rules.
 - Loki: high-cardinality labels in the **stream labels** (use structured metadata for `trace_id`, `user_id`).
 - Tempo: searching by attributes depends on dedicated column configuration for performance.
+
+## 8.1 "It does not show up in Grafana": find the hop that loses the data
+
+Test one hop at a time, from the application to the screen, and stop at the first one that fails. Changing configuration before knowing the hop only adds variables.
+
+**1. Does the application produce it?** Export to the console (`OTEL_TRACES_EXPORTER=console`, `OTEL_METRICS_EXPORTER=console`; Java agent: `logging-otlp`) and send a request. Nothing printed → SDK not started, started after the framework, or sampler off (`languages/<x>.md`).
+
+**2. Does the endpoint accept it?** From where the application runs (inside the container or pod, not from your machine), send an empty request:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$OTEL_EXPORTER_OTLP_ENDPOINT/v1/traces" \
+  -H 'Content-Type: application/json' -d '{}'      # with authentication: -H "Authorization: Basic $OTLP_BASIC_AUTH"
+```
+
+| Answer | Meaning |
+|---|---|
+| `200` | network, path and credentials are fine → hop 3 |
+| `401` / `403` | wrong credentials, or a token without write permission |
+| `404` | wrong path. SDKs append `/v1/traces` to `OTEL_EXPORTER_OTLP_ENDPOINT`, but use `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` exactly as written |
+| `000` / no HTTP answer | host, port, TLS or network policy. Common: `localhost` inside a container, or HTTP sent to the gRPC port (4317 is gRPC, 4318 is HTTP) |
+
+The empty body is for traces: Loki answers `422` to an empty log request, which also proves it was reached.
+
+**3. Does the Collector pass it on?** Compare what comes in with what goes out, twice, a few seconds apart:
+
+```bash
+curl -s http://localhost:8888/metrics \
+  | grep -E '^otelcol_(receiver_(accepted|refused)|exporter_(sent|send_failed|enqueue_failed))_(spans|metric_points|log_records)'
+```
+
+| What you see | Where to look |
+|---|---|
+| `accepted` does not rise | the application sends somewhere else, or the receiver is not in the pipeline of that signal |
+| `refused` rises | `memory_limiter`: Collector out of memory |
+| `accepted` rises, `sent` does not, no failures | `filter`, sampling, or no exporter in the pipeline |
+| `send_failed` or `enqueue_failed` rises | backend down, rejecting, or slow: the reason is in the Collector's log |
+
+The names may end in `_total`, depending on the version. By default the port only answers on the Collector's own `localhost`.
+
+**4. Did the backend store it?** Ask it directly, without Grafana: section 4.1, items 2 and 3, and the Loki and Tempo endpoints at its end. A name that is there but different from the one in the query is the translation in section 3.
+
+**5. Does Grafana read it?** Data source health (section 3.1), then the time range, the environment variable of the dashboard, and the tenant (`X-Scope-OrgID`) in Mimir, Loki and Tempo.
+
+**Only some of it is missing:** traces → sampling (`tracing.md`); a cut-off trace → checklist in `tracing.md` §11; metrics that show up and vanish → delta temporality or a window shorter than 4× the interval (section 8).
+
+Report the hop where it stopped and the evidence (code or counter), not a list of possible causes.
 
 ## 9. Grafana Alloy
 
