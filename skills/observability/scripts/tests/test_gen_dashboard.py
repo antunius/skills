@@ -646,6 +646,133 @@ class TestSharedDashboards(unittest.TestCase):
         self.assertFalse(any("http_server" in e for _, e in all_exprs(dash)))
 
 
+def business_config(**extra):
+    return dict(obs_yaml.load(read(os.path.join(TEMPLATES, "business-dashboard.yaml"))), **extra)
+
+
+BUSINESS_EXPOSITION = """# TYPE checkout_orders_started_total counter
+checkout_orders_started_total{checkout_payment_method="pix"} 5
+# TYPE checkout_orders_created_total counter
+checkout_orders_created_total{channel="app"} 3
+# TYPE checkout_payments_declined_total counter
+checkout_payments_declined_total{checkout_decline_reason="fraud"} 1
+# TYPE checkout_cart_value summary
+checkout_cart_value_sum 100
+checkout_cart_value_count 3
+"""
+
+
+class TestBusinessConfig(unittest.TestCase):
+    """kind: business — one dashboard per journey, for product."""
+
+    def errors(self, **extra):
+        return " ".join(gen_dashboard.business.validate(business_config(**extra)))
+
+    def test_template_is_valid(self):
+        self.assertEqual("", self.errors())
+        self.assertEqual([], gen_dashboard.business_warnings(business_config()))
+
+    def test_required_and_invalid(self):
+        for key in ("journey", "owner", "steps", "env_label", "environments"):
+            self.assertIn(f"'{key}' is required", self.errors(**{key: None}))
+        step = {"name": "Started", "metric": "started_total"}
+        for extra, text in (
+                ({"steps": [{"name": "Orders", "metric": "checkout.orders.created"}]}, "not a Prometheus name"),
+                ({"steps": [{"name": 'Say "hi"', "metric": "x_total"}]}, "quotes"),
+                ({"steps": [step, step]}, "same name"), ({"steps": [dict(step, metric="value_sum")]}, "is a counter"),
+                ({"refusals": [{"name": "Declined", "metric": "x_total"}]}, "'by' is required"),
+                ({"refusals": [{"name": "Declined", "metric": "x_total", "by": "r", "of": "Nope"}]}, "name of a step"),
+                ({"value": {"name": "V", "metric": "v_bucket", "unit": "currencyBRL"}}, "base name"),
+                ({"conversion_target": 60}, "proportion"), ({"window": "one hour"}, "window"), ({"steps": "x"}, "must be a list")):
+            self.assertIn(text, self.errors(**extra), extra)
+
+    def test_technical_sections_are_refused_and_technical_metrics_warn(self):
+        for key in ("inbound", "dependencies", "runtime", "kubernetes"):
+            self.assertIn("DSH-06", self.errors(**{key: {"x": 1}}))
+        cfg = business_config(steps=[{"name": "Started", "metric": "http_server_request_duration_seconds_count"}], panels=[
+            {"title": "Heap", "unit": "bytes", "description": "x", "expr": "sum(jvm_memory_used_bytes{ {{selector}} })"}])
+        self.assertEqual(2, len(gen_dashboard.business_warnings(cfg)))
+
+    def test_every_query_has_the_environment_and_no_raw_counter(self):
+        cfg = business_config(region_label="cloud_region", selector='tenant_tier!="internal"')
+        queries = [*gen_dashboard.business.funnel(cfg).values(), gen_dashboard.business.conversion(cfg, "1w"),
+                   gen_dashboard.business.quantile(cfg, 0.5, "1h")]
+        for q in queries:
+            self.assertEqual([], gen_dashboard.lint_expr(q))
+            for metric, labels in gen_dashboard.lint_rules.selectors(q):
+                self.assertEqual({"tenant_tier", "deployment_environment_name", "cloud_region"}, set(labels) - {"le"}, metric)
+
+    def test_metrics_that_the_service_does_not_emit(self):
+        missing = gen_dashboard.missing_series(business_config(), BUSINESS_EXPOSITION)
+        text = " ".join(missing)
+        self.assertEqual(3, len(missing), missing)
+        self.assertIn("checkout_payments_approved_total is not exported", text)
+        self.assertIn("has no label checkout_payment_method", text)
+        self.assertIn("no buckets", text)
+
+
+@needs_sdk
+class TestBusinessDashboard(unittest.TestCase):
+    def setUp(self):
+        self.result = gen_dashboard.build_business(business_config(), template_slos())
+        self.dash = self.result.dashboard
+        self.panels = {p["title"]: p for p in self.dash["panels"]}
+
+    def test_identity_and_links(self):
+        self.assertEqual([], self.result.warnings)
+        self.assertEqual("checkout-business", self.dash["uid"])
+        self.assertIn("business", self.dash["tags"])
+        self.assertEqual(["env"], [v["name"] for v in self.dash["templating"]["list"]])
+        link = self.dash["links"][0]
+        self.assertEqual(("/d/checkout-overview", True, True), (link["url"], link["keepTime"], link["includeVars"]))
+        self.assertEqual(["deploy", "checkout"], self.dash["annotations"]["list"][0]["target"]["tags"])
+
+    def test_every_panel_is_explained_and_has_a_unit(self):
+        for p in self.dash["panels"]:
+            if p["type"] != "row":
+                defaults = p["fieldConfig"]["defaults"]
+                self.assertTrue(p["description"] and defaults.get("unit") and defaults.get("noValue"), p["title"])
+
+    def test_no_technical_signal_except_the_status_of_the_slos(self):
+        for title, expr in all_exprs(self.dash):
+            if title != "Journey SLOs":
+                for metric, _ in gen_dashboard.lint_rules.selectors(expr):
+                    self.assertTrue(metric.startswith("checkout_"), (title, metric))
+
+    def test_only_the_slos_of_the_journey(self):
+        text = json.dumps(self.panels["Journey SLOs"])
+        self.assertNotIn("Order confirmation", text)
+        for word in ("Exhausted", "At risk", "/d/checkout-overview?var-env=$env"):
+            self.assertIn(word, text)
+
+    def test_funnel_in_order_and_refusals_as_a_share(self):
+        funnel = self.panels["Funnel"]
+        self.assertFalse(funnel["options"]["sortBy"][0]["desc"])
+        for name in ("1. Checkouts started", "2. Payments approved", "3. Orders created"):
+            self.assertTrue(all(name in t["expr"] for t in funnel["targets"]), name)
+        share = self.panels["Payments declined, share by reason"]["targets"][0]["expr"]
+        self.assertIn("sum by (checkout_decline_reason)", share)
+        self.assertIn("checkout_orders_started_total", share)
+
+    def test_minimum_and_several_services(self):
+        cfg = {k: v for k, v in business_config().items() if k not in ("value", "refusals", "breakdowns", "slos", "conversion_target")}
+        cfg.update(steps=cfg["steps"][-1:], services=["checkout", "payments"], service_url="/d/microservice-otel?var-service={service}")
+        dash = gen_dashboard.build_business(cfg, []).dashboard
+        titles = [p["title"] for p in dash["panels"] if p["type"] != "row"]
+        self.assertEqual(["In the period", "Orders created per hour, now and last week"], titles)       # no conversion of one step
+        self.assertEqual(["Deploys checkout", "Deploys payments"], [a["name"] for a in dash["annotations"]["list"]])
+        self.assertEqual("/d/microservice-otel?var-service=payments", dash["links"][1]["url"])
+
+    def test_example_json_and_lint(self):
+        self.assertEqual(gen_dashboard.render(self.dash), read(os.path.join(TEMPLATES, "grafana-business-dashboard.json")))
+        lint = gen_dashboard.lint_rules
+        project, _ = lint.load_project([os.path.join(TEMPLATES, "grafana-business-dashboard.json")])
+        self.assertEqual([], lint.lint_dashboard(project.dashboards[0], project))
+        bad = lint.load_project([os.path.join(TEMPLATES, "grafana-dashboard.json")])[0]
+        bad.dashboards[0].tags.append("business")
+        self.assertTrue(any(f.code == "DSH-06" for f in lint.lint_dashboard(bad.dashboards[0], bad)))
+
+
 @needs_sdk
 class TestCli(unittest.TestCase):
     def setUp(self):
