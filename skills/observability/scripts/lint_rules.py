@@ -18,6 +18,7 @@ recording rules down to the source metric. Files in other formats are ignored. C
   ALR-13  critical journey with an extreme failure case without an alert (labels journey + failure_case)
   ALR-14  alert for a failure case without a 'fires' and a 'does not fire' test
   MET-12  critical journey without a metric · SLO-08  critical journeys not confirmed by the user
+  DSH-06  business dashboard with technical signals (latency, saturation, runtime)
   DSH-07  dashboard panel on a proxy metric, or on a metric without any filter (the whole application)
   DSH-08  service dashboard without rate, error rate and latency per endpoint, inbound or outbound
   ALR-02  alert without runbook_url or team · ALR-04  burn rate page without a minimum traffic volume
@@ -42,6 +43,7 @@ PROXY = re.compile(r"\b(haproxy|nginx|traefik|envoy|istio|kong|apisix|caddy|cont
 PROXY_CLOUD = re.compile(r"AWS/\w*ELB|aws\.\w*elb\.|loadbalancing\.googleapis", re.I)
 # metrics that exist for every endpoint of the service: without a filter they describe the whole service
 TRANSPORT = re.compile(r"^(http|rpc|grpc|messaging|spring_kafka|spring_rabbitmq|kafka|rabbitmq|db|feign)_")
+RESOURCE = re.compile(r"\b(container|kube|node|jvm|process|hikaricp|tomcat|go|python|nodejs|dotnet)_")
 OPERATION_LABELS = {
     "http_route", "route", "uri", "http_url", "url_template", "handler", "path", "endpoint", "operation", "operation_name",
     "rpc_method", "grpc_method", "method_name", "messaging_destination_name", "destination", "topic", "queue",
@@ -394,6 +396,11 @@ def _services(dash: Dashboard) -> set:
 def lint_dashboard(dash: Dashboard, project: Project) -> List[Finding]:
     out: List[Finding] = []
     records = project.records
+    if "business" in dash.tags:     # the ratio of an SLO is the only technical query it may have
+        return [Finding(WARNING, "DSH-06", f"{dash.name} / {title}", "technical signal in a business dashboard; it goes in the "
+                        "service's, connected by a link", dash.location) for title, e in dash.panels
+                for e in [expand(e, records)] if RESOURCE.search(_unquote(e)) or is_proxy(e) or (
+                    "histogram_quantile" in e and any(TRANSPORT.match(m) for m, _ in selectors(e)))]
     # overview + debug of the same service complement each other
     siblings = [d for d in project.dashboards if d is not dash and _services(d) & _services(dash)]
     expanded = [(title, expand(e, records)) for title, e in dash.panels]

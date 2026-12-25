@@ -151,14 +151,30 @@ Metric panel → **exemplar** (point with `trace_id`) → **trace** → **logs**
 - **Same variables** (`env`, region) with the same names, so the link carries the filter along.
 - If a business metric becomes a journey SLI (e.g. "orders completed ÷ started"), it goes in the service dashboard **as an SLO** (row 1, through `slo.yaml`), not as a loose panel.
 
-**Content of the business dashboard:** volumes as a rate (`rate`) or per window (orders/h), comparison with the same time the previous week (`offset 1w`), conversion funnel, declines by limited reason, value (histogram in a currency unit), and at most one row with the **status** of the journeys' SLOs (green/red, with a link to the service dashboard), never RED or saturation. Spec in `templates/dashboard-spec.md`, "Business dashboard" section. `gen_dashboard.py` only generates the service dashboard and warns with `DSH-06` when a panel looks like business. The business dashboard is generated from the spec.
+**Content of the business dashboard:** volumes as a rate (`rate`) or per window (orders/h), comparison with the same time the previous week (`offset 1w`), conversion funnel, declines by limited reason, value (histogram in a currency unit), and at most one row with the **status** of the journey's SLOs (green/red, with a link to the service dashboard), never RED or saturation. Spec in `templates/dashboard-spec.md`, "Business dashboard" section.
+
+**Generated (Grafana + Prometheus/Mimir):** fill in `templates/business-dashboard.yaml` (`kind: business`), one per journey, and run `gen_dashboard.py`. From the steps, refusals, value and segments it builds, without PromQL:
+
+| Row | Content |
+|---|---|
+| Summary | total of the period, against the same period of last week, conversion of the period and of the last hour, revenue, median value, refusals |
+| Volume and conversion | per hour and against last week (dashed); funnel: one row per step, share of the first and of the previous one |
+| Refusals by reason | share of the attempts over time; table per reason |
+| Value and segments | revenue, median and p95 of the value; one table per segment (payment method, channel) |
+| Technical status | SLOs with the journey's name: OK, At risk, Exhausted; a click opens the service |
+
+- **It depends on what the code emits**: unlike the service one, there is no standard metric for an order. Look for one counter per step in the code; what is missing becomes a proposal of instrumentation (`metrics.md` §8), checked with `--metrics`. Do not replace a missing step with an HTTP count: a 200 is not an order.
+- **Ask, do not guess**: the steps in order, which one is the result, the owner and the conversion target. Without a target there is no colour and no line.
+- **Few values** in `by`: reason, payment method, channel; never customer, product or free text.
+- **What to tell product**: the numbers come from telemetry, so they are approximate (restarts, extrapolation) and not for accounting; the steps are counted in the same hour, not followed person by person.
+- The service dashboard links back in its `links`. Technical signals are refused or warned with `DSH-06`, in both directions.
 
 ## 8. Dashboard as code
 
 - `templates/dashboard-spec.md` describes the panels in a **neutral** way (question, signal, metric, aggregation, attributes, visualization, unit, thresholds, "what to look for").
 - From the spec, generate the format of the backend in use and version it in `observability/dashboards/`.
 - **Grafana:** follow the format the project already uses (JSON, Grafonnet/Jsonnet, Terraform, Foundation SDK); in a new project, **plain JSON loaded through provisioning**.
-- **Grafana + Prometheus/Mimir, generated:** fill in `templates/dashboard.yaml` (service, selector, `$env`, inbound histogram, dependencies from `coverage.md`, saturation, links) and run `scripts/gen_dashboard.py`. `consumers`, `runtime: jvm`, `kubernetes` and `blocks` (disk, network, circuit breaker) are ready-made; without them the YAML asks for the PromQL. It uses the **Grafana Foundation SDK** (current schema: timeseries, stat, heatmap, table — no legacy Angular panels), reads the OpenSLO SLOs for the SLO row and writes `dashboards/grafana/<uid>.json`. The YAML is the source of truth; the generated JSON is versioned too, and `--check` in CI ensures the two do not diverge. Requires Python ≥ 3.11 and `grafana-foundation-sdk~=0.0.22` (pinned version — see SKILL.md). For other backends or without the SDK, generate the format from the spec.
+- **Grafana + Prometheus/Mimir, generated** (service; for business, section 7)**:** fill in `templates/dashboard.yaml` (service, selector, `$env`, inbound histogram, dependencies from `coverage.md`, saturation, links) and run `scripts/gen_dashboard.py`. `consumers`, `runtime: jvm`, `kubernetes` and `blocks` (disk, network, circuit breaker) are ready-made; without them the YAML asks for the PromQL. It uses the **Grafana Foundation SDK** (current schema: timeseries, stat, heatmap, table — no legacy Angular panels), reads the OpenSLO SLOs for the SLO row and writes `dashboards/grafana/<uid>.json`. The YAML is the source of truth; the generated JSON is versioned too, and `--check` in CI ensures the two do not diverge. Requires Python ≥ 3.11 and `grafana-foundation-sdk~=0.0.22` (pinned version — see SKILL.md). For other backends or without the SDK, generate the format from the spec.
 - Avoid generators tied to the old Grafana model (e.g. `grafana-dash-gen`: `graph`/`singlestat` panels, Graphite targets, legacy panel alerts) — Grafana 11/12 removed Angular and those alerts.
 - No editing only in the UI without exporting: the next apply overwrites it or diverges.
 

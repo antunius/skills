@@ -10,7 +10,8 @@ The skill only uses --apply after showing the dry-run and getting explicit confi
 
 Files read (inside --path):
     dashboards/grafana/*.json              dashboards (field "uid" required and stable)
-    dashboards/grafana/provider.yaml       optional: folder / folderUid of the dashboards (provisioning format)
+    dashboards/*/grafana/*.json            the same, for shared/ (every microservice) and business/ (one per journey)
+    <folder of the JSON>/provider.yaml     optional: folder / folderUid of its dashboards (provisioning format)
     alerts/grafana/*.yaml                  Grafana provisioning format: groups, contactPoints,
                                            templates, policies (templates/alert-rules.grafana.yaml and
                                            templates/grafana-notifications.yaml)
@@ -199,7 +200,7 @@ class Action:
 @dataclass
 class Project:
     dashboards: List[Tuple[str, Dict[str, Any]]] = field(default_factory=list)
-    dashboard_folder: Optional[Tuple[Optional[str], str]] = None  # (uid, title)
+    dashboard_folders: Dict[str, Tuple[Optional[str], str]] = field(default_factory=dict)  # directory → (uid, title)
     groups: List[Dict[str, Any]] = field(default_factory=list)
     contact_points: List[Dict[str, Any]] = field(default_factory=list)
     templates: List[Dict[str, Any]] = field(default_factory=list)
@@ -210,17 +211,18 @@ class Project:
 def load_project(path: str, only: Optional[str]) -> Project:
     proj = Project()
     if only in (None, "dashboards"):
-        dash_dir = os.path.join(path, "dashboards", "grafana")
-        for f in sorted(glob.glob(os.path.join(dash_dir, "*.json"))):
-            with open(f, encoding="utf-8") as fh:
-                proj.dashboards.append((f, json.load(fh)))
-        provider = next((p for p in (os.path.join(dash_dir, "provider.yaml"), os.path.join(dash_dir, "provider.yml"))
-                         if os.path.exists(p)), None)
-        if provider:
-            doc = obs_yaml.load(read_text(provider)) or {}
-            prov = (doc.get("providers") or [{}])[0]
-            if prov.get("folder") or prov.get("folderUid"):
-                proj.dashboard_folder = (prov.get("folderUid"), prov.get("folder") or prov.get("folderUid"))
+        base = os.path.join(path, "dashboards")
+        for dash_dir in [os.path.join(base, "grafana"), *sorted(glob.glob(os.path.join(base, "*", "grafana")))]:
+            for f in sorted(glob.glob(os.path.join(dash_dir, "*.json"))):
+                with open(f, encoding="utf-8") as fh:
+                    proj.dashboards.append((f, json.load(fh)))
+            provider = next((p for p in (os.path.join(dash_dir, "provider.yaml"), os.path.join(dash_dir, "provider.yml"))
+                             if os.path.exists(p)), None)
+            if provider:
+                doc = obs_yaml.load(read_text(provider)) or {}
+                prov = (doc.get("providers") or [{}])[0]
+                if prov.get("folder") or prov.get("folderUid"):
+                    proj.dashboard_folders[dash_dir] = (prov.get("folderUid"), prov.get("folder") or prov.get("folderUid"))
     if only in (None, "alerts"):
         files = sorted(glob.glob(os.path.join(path, "alerts", "grafana", "*.yaml")) +
                        glob.glob(os.path.join(path, "alerts", "grafana", "*.yml")))
@@ -294,8 +296,7 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
     by_uid = {f["uid"]: f["title"] for f in folders}
     folder_uid_for: Dict[str, str] = {}
     wanted: List[Tuple[Optional[str], str]] = []
-    if proj.dashboard_folder:
-        wanted.append(proj.dashboard_folder)
+    wanted.extend(proj.dashboard_folders.values())
     for g in proj.groups:
         wanted.append((g.get("folderUid"), g.get("folder") or "General"))
     for uid, title in wanted:
@@ -315,8 +316,9 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
         plan.append(Action("folder", f"{title} ({new_uid})", "CREATE", run=mk))
 
     # 3) dashboards
-    dash_folder_uid = folder_uid_for.get(proj.dashboard_folder[1]) if proj.dashboard_folder else None
     for path, dash in proj.dashboards:
+        folder = proj.dashboard_folders.get(os.path.dirname(path))
+        dash_folder_uid = folder_uid_for.get(folder[1]) if folder else None
         uid = dash.get("uid")
         if not uid:
             plan.append(Action("dashboard", os.path.basename(path), "ERROR", "no 'uid' — set a stable UID"))
@@ -326,7 +328,8 @@ def build_plan(gf: Grafana, proj: Project, include_policies: bool) -> List[Actio
         st, remote = gf.get(f"/api/dashboards/uid/{urllib.parse.quote(uid)}")
         title = dash.get("title", uid)
 
-        def push(overwrite: bool, version: Optional[int], d: Dict[str, Any] = local, hh: str = h) -> None:
+        def push(overwrite: bool, version: Optional[int], d: Dict[str, Any] = local, hh: str = h,
+                 dash_folder_uid: Optional[str] = dash_folder_uid) -> None:
             body: Dict[str, Any] = {"dashboard": dict(d, id=None), "message": f"{MARKER}{hh}", "overwrite": overwrite}
             if version is not None:
                 body["dashboard"]["version"] = version

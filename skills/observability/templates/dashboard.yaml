@@ -106,7 +106,7 @@ links:
     url: /explore?left={"datasource":"loki","queries":[{"expr":"{service_name=\"checkout\"}"}]}
   - title: Runbooks
     url: https://git.example.com/checkout/tree/main/observability/runbooks
-  - title: Business — checkout               # the journey's business dashboard (separate; DSH-06)
+  - title: Business — checkout               # the journey's business dashboard (business-dashboard.yaml; DSH-06)
     url: /d/checkout-business
 
 # Specific TECHNICAL panels (same format as saturation); they go in their own row.
