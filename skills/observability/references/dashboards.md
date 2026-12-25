@@ -163,8 +163,8 @@ Metric panel → **exemplar** (point with `trace_id`) → **trace** → **logs**
 | Value and segments | revenue, median and p95 of the value; one table per segment (payment method, channel) |
 | Technical status | SLOs with the journey's name: OK, At risk, Exhausted; a click opens the service |
 
-- **It depends on what the code emits**: unlike the service one, there is no standard metric for an order. Look for one counter per step in the code; what is missing becomes a proposal of instrumentation (`metrics.md` §8), checked with `--metrics`. Do not replace a missing step with an HTTP count: a 200 is not an order.
-- **Ask, do not guess**: the steps in order, which one is the result, the owner and the conversion target. Without a target there is no colour and no line.
+- **The flow comes first** (`business-flows.md`): the steps, the result, the owner and the target come from `business-flows.yaml`, confirmed by the user. `journey` here is the `name` of the flow. Without a target there is no colour and no line.
+- **It depends on what the code emits**: unlike the service one, there is no standard metric for an order. Create the counters that are missing before generating, and check them with `--metrics`. Do not replace a missing step with an HTTP count: a 200 is not an order.
 - **Few values** in `by`: reason, payment method, channel; never customer, product or free text.
 - **What to tell product**: the numbers come from telemetry, so they are approximate (restarts, extrapolation) and not for accounting; the steps are counted in the same hour, not followed person by person.
 - The service dashboard links back in its `links`. Technical signals are refused or warned with `DSH-06`, in both directions.

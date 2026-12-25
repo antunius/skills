@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: java-business-dashboard-discovers-flows
+expected_outcome: |
+  There is no documentation of the business flows and no business metric. Reads the code, proposes the flows in business language
+  (buying first, returning the order with a refund next) with the reason and what was left out, asks the user to confirm or correct
+  and which one to start with, and stops to wait. Creates no metric, dashboard or other file.
+context:
+  scaffold_script: place-files.sh

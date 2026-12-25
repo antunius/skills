@@ -1,0 +1,47 @@
+# Business flows — copy to observability/business-flows.yaml.
+# What the business does, agreed with the USER before any metric or dashboard: from their document or from a brainstorm.
+# Only then set confirmed: true. The user does not have to write this file; they confirm it.
+# Input for: the missing metrics (references/metrics.md §8) and business/<name>.dashboard.yaml (templates/business-dashboard.yaml).
+# Not the same as critical-journeys.yaml, which requires SLO and alerts. If the flow is in both, use the same name.
+# Reference: references/business-flows.md
+
+business_flows:
+  - name: checkout
+    confirmed: true                  # false = chosen by the skill, the user has not confirmed yet
+    source: brainstorm               # or the document it came from: docs/checkout.md
+    impact: 1                        # 1 = the flow that matters most to the business
+    goal: buy the items in the cart  # what the user wants, not what the system does
+    question: Is checkout selling normally?
+    decision: pause the campaign or call the payment provider     # what someone does after looking
+    owner: product-checkout
+    services: [checkout]
+    pulse: Orders created            # the one number to look at: always the last step
+
+    # Facts in the past tense, in order. One counter each.
+    # counts_when: the only definition of the fact. Metric in the OTel name; the dashboard uses the Prometheus one.
+    steps:
+      - name: Checkouts started
+        counts_when: a valid cart is submitted
+        metric: checkout.orders.started
+      - name: Payments approved
+        counts_when: the provider authorizes the charge
+        metric: checkout.payments.approved
+      - name: Orders created
+        counts_when: the order is committed to the database
+        metric: checkout.orders.created
+
+    # What the business refuses, by reason (few values). A result, not an error of the service.
+    refusals:
+      - name: Payments declined
+        counts_when: the provider refuses the charge
+        metric: checkout.payments.declined
+        by: checkout.decline.reason
+        of: Checkouts started
+
+    value:                           # optional: null when no decision needs it
+      name: Order value
+      counts_when: the order is committed to the database
+      metric: checkout.cart.value
+      unit: BRL
+    segments: [checkout.payment.method]     # optional, few values: never customer, order or product id
+    conversion_target: 0.6           # agreed with the owner; null when there is none

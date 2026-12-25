@@ -17,7 +17,7 @@ Act as a senior SRE: understand the system and the questions operations needs an
 | `audit` | validates every metric, tag, SLO, alert and dashboard and writes the report | only the report |
 | `slo` | one SLO per critical journey, with the service's metric | `observability/slo/` |
 | `alerts` | burn rate for each SLO, zero and the other extreme failures of each critical journey, absence, runbooks | `observability/alerts/`, `runbooks/` |
-| `dashboard` | one dashboard for every microservice, with a service selector; detail per service with SLOs; business one per journey | `observability/dashboards/` |
+| `dashboard` | one dashboard for every microservice, with a service selector; detail per service with SLOs; business one per flow (`dashboard business [flow]`: agrees on the flow, creates the missing metrics, generates) | `observability/dashboards/`; with your yes, the metrics in the code |
 | `plan` · `instrument` · `debug` | plan the instrumentation · write it · find out why a signal does not show up | plan · code · — |
 
 Arguments received: `$ARGUMENTS`
@@ -40,6 +40,7 @@ The user picks the problem to attack; you translate it into modes. People know w
    | customers notice the problem before we do | `slo` → `alerts` |
    | it takes too long to find the cause | `plan` → `instrument` → `dashboard` |
    | there is almost no telemetry | `plan` → `instrument` |
+   | we cannot tell whether the product is working for the business | `dashboard business` |
    | not sure, give me an overview | `audit` |
 
 3. **Narrow the target** with at most two more questions, one at a time: which journey or service, then any constraint that changes the work. Offer the journeys found in the code; skip what the repo or the user already answered.
@@ -73,7 +74,7 @@ Every rule has a reason; understand the reason so you can apply it well in cases
 ## Standard flow
 
 1. **Discover** — stack, existing instrumentation, backend, deploy environment. Do not ask what you can find out by reading the repo (see "Stack detection").
-2. **Ask the minimum** — only what changes the decision. "Which journeys are critical?" is **always** asked in `plan`, `slo` and `alerts`, with a proposed list to correct, unless `observability/critical-journeys.yaml` already has the confirmed answer or the user said to decide alone (`references/critical-journeys.md` §1). "Which backend do you use?" only when there is no clue at all.
+2. **Ask the minimum** — only what changes the decision. "Which journeys are critical?" is **always** asked in `plan`, `slo` and `alerts`, with a proposed list to correct, unless `observability/critical-journeys.yaml` already has the confirmed answer or the user said to decide alone (`references/critical-journeys.md` §1). "Which are the business flows?" is asked before a business dashboard, unless `observability/business-flows.yaml` has the confirmed answer (`references/business-flows.md`). "Which backend do you use?" only when there is no clue at all.
 3. **Plan** — inventory the entry and exit points (`references/coverage.md`), then: questions → signals (`references/signals.md`) → attributes (`references/attributes.md`) → error classification (`references/errors.md`) → estimated cost (`references/cost-and-cardinality.md`).
 4. **Implement** — with `references/languages/<language>.md`. Prefer auto-instrumentation; instrument by hand only where there is business logic or where auto-instrumentation falls short.
 5. **Verify** — console exporter or local stack (`templates/docker-compose.observability.yaml` + `templates/otel-collector.yaml`) and show the signal arriving. For metrics, follow the six steps in `references/metrics.md` §12 and run `scripts/lint_metrics.py` (definitions and `--scan`, which recognizes OTel, Prometheus clients and Micrometer).
@@ -98,7 +99,7 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 
 **Plan before code:** a small change (1–2 files) goes straight in. For a larger change, show a short `instrumentation-plan.md` first and implement in the same response, unless the user asked only for the plan.
 
-**Delivery scope — deliver what was asked, offer the rest.** "Add observability" means instrumenting the code (SDK, auto-instrumentation, business metrics, correlated logs, errors) with the plan and the coverage matrix, and verifying it. SLOs, alert rules, dashboards, runbooks and Collector configs are **separate** deliverables: list them at the end as next steps ("I can generate the SLOs and alerts from this plan") instead of generating everything at once — every extra artifact is more code for the user to review and maintain. Generate them together only when the request mentions them ("with alerts", "production-ready", "dashboard") or when the project does not work without them (e.g. no Collector and no backend that accepts OTLP).
+**Delivery scope — deliver what was asked, offer the rest.** "Add observability" means instrumenting the code (SDK, auto-instrumentation, business metrics, correlated logs, errors) with the plan and the coverage matrix, and verifying it. SLOs, alert rules, dashboards, runbooks and Collector configs are **separate** deliverables: list them at the end as next steps ("I can generate the SLOs and alerts from this plan") instead of generating everything at once — every extra artifact is more code for the user to review and maintain. Generate them together only when the request mentions them ("with alerts", "production-ready", "dashboard") or when the project does not work without them (e.g. no Collector and no backend that accepts OTLP). A **business dashboard** is the case that includes instrumentation: without the counters of the flow there is nothing to show, so one yes covers the missing metrics and the dashboard.
 
 ### `plan`
 - **Typical requests:** "what should I monitor?", "how do I instrument this service?", "plan the observability".
@@ -151,10 +152,10 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 - **Steps:** list every endpoint, inbound (controllers, consumers) and outbound (each `@FeignClient` method, HTTP client, database, queue) → check that each has a metric; those that do not become gaps with the instrumentation proposed → question and audience → separate service from business → standard service dashboard (always, technical signals only) → specific technical ones → business dashboard per journey (if requested or if business metrics exist) → neutral spec → backend format. Grafana + Prometheus/Mimir in a project without its own format: fill in `dashboard.yaml` and generate the service dashboard JSON with `scripts/gen_dashboard.py` (`--scan <src> --metrics <url of /metrics>` to check clients and names).
 - **Minimum of the service dashboard:** rate, error rate and p95/p99 latency **per endpoint**, inbound and for each outbound client (`DSH-08`). Nothing from HAProxy/ingress/mesh and nothing that adds up the whole application (`DSH-07`).
 - **Service ≠ business:** one dashboard, one question, one audience. Orders, conversion, revenue, declines and logins **never** go in the service dashboard. They go in `<journey>-business`, with links both ways and the same annotations (`dashboards.md` §7, `DSH-06`). If the user asks to mix them, explain the cost and propose the link. If they insist, build a separate dashboard, without touching the service standard.
-- **Business one:** ask the steps of the journey in order, the result, the owner and the target; one counter per step, and a missing one is instrumentation to propose. Fill in `business-dashboard.yaml` and generate it with the same script (`dashboards.md` §7).
-- **Read:** `dashboards.md`, `backends/<y>.md`.
-- **Deliverable:** `observability/dashboards/` (spec + backend format, versioned); business dashboards in `observability/dashboards/business/`.
-- **Checklist:** [ ] RED, USE and golden signals checked against the table in `dashboards.md` §2 · [ ] RED per endpoint inbound · [ ] RED per endpoint of **each** client in the code, Feign included · [ ] every query filters the service, no proxy metric (shared: `$service` and `$env` in all of them, labels checked on two services) · [ ] each queue consumed has rate, errors, latency and lag · [ ] every metric and label checked, or listed as not verified · [ ] every panel answers the dashboard's question · [ ] percentiles, never averages · [ ] errors as a rate · [ ] unit on every panel · [ ] deploys annotated · [ ] links down to trace and logs · [ ] no business panel in the service dashboard (and no technical one in the business dashboard) · [ ] link between the two.
+- **Business one: the flow first, then the metrics, then the dashboard** (`business-flows.md`). (1) Use the confirmed flow in `business-flows.yaml`; or extract it from what the user documented; or, with neither, propose the flows from the code and brainstorm with the user, one question at a time. Wait for the confirmation and save it. (2) Show what each step has and what is missing, and get one yes for metrics and dashboard. (3) Create the missing metrics and see them coming out. (4) Fill in `business-dashboard.yaml` and generate it with the same script (`dashboards.md` §7). Never deliver a step without a metric as an empty panel. If the user said to decide alone, or named a flow whose metrics already exist, do not stop: `confirmed: false`, first among the pending decisions.
+- **Read:** `dashboards.md`, `backends/<y>.md`; for a business one, `business-flows.md` first.
+- **Deliverable:** `observability/dashboards/` (spec + backend format, versioned); business dashboards in `observability/dashboards/business/`, with `observability/business-flows.yaml` and the metrics created.
+- **Checklist:** [ ] RED, USE and golden signals checked against the table in `dashboards.md` §2 · [ ] RED per endpoint inbound · [ ] RED per endpoint of **each** client in the code, Feign included · [ ] every query filters the service, no proxy metric (shared: `$service` and `$env` in all of them, labels checked on two services) · [ ] each queue consumed has rate, errors, latency and lag · [ ] every metric and label checked, or listed as not verified · [ ] every panel answers the dashboard's question · [ ] percentiles, never averages · [ ] errors as a rate · [ ] unit on every panel · [ ] deploys annotated · [ ] links down to trace and logs · [ ] no business panel in the service dashboard (and no technical one in the business dashboard) · [ ] link between the two · [ ] business: flow confirmed by the user or marked `confirmed: false`, every step with a metric that counts the fact in `counts_when`.
 
 ### `debug`
 - **Typical requests:** "latency went up", "why this error?", "I don't see the data in Grafana".
@@ -175,6 +176,7 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 | Logs | `references/logs.md` |
 | Spans, propagation, sampling | `references/tracing.md` |
 | Which journeys are critical, zero traffic, extreme failures, alert drill | `references/critical-journeys.md` |
+| Which business flows to watch, brainstorm, metrics they need | `references/business-flows.md` |
 | SLI/SLO/error budget | `references/slo.md` |
 | Alerts and runbooks | `references/alerting.md` |
 | Dashboards | `references/dashboards.md` |
@@ -198,6 +200,7 @@ The files in `templates/` are models: copy them into the project and fill them i
    ├── instrumentation-plan.md
    ├── coverage.md
    ├── critical-journeys.yaml # confirmed by the user (read by lint_rules.py)
+   ├── business-flows.yaml    # confirmed by the user (source of the business metrics and dashboards)
    ├── attributes.yaml        # attribute catalog (read by lint_metrics.py)
    ├── budget.yaml            # cardinality budget (read by lint_metrics.py)
    ├── audits/YYYY-MM-DD.md
@@ -215,12 +218,13 @@ The files in `templates/` are models: copy them into the project and fill them i
 | `metrics.yaml`, `attributes.yaml`, `budget.yaml`, `required-tags.yaml` (only to add the project's own rules) | `observability/` (read by the lint) | new metrics |
 | `slo.yaml` | `observability/slo/<journey>.yaml` | `slo` |
 | `critical-journeys.yaml` | `observability/critical-journeys.yaml` | `plan`, `slo`, `alerts` |
+| `business-flows.yaml` | `observability/business-flows.yaml` | `dashboard` of a business flow, before the metrics |
 | `critical-journeys.rules.yaml` + `critical-journeys.test.yaml` | `observability/alerts/` | `alerts`: extreme failures of each critical journey |
 | `alert-rules.yaml` + `alert-rules.test.yaml` | `observability/alerts/` | `alerts` with Prometheus/Mimir/Loki |
 | `alert-rules.grafana.yaml`, `grafana-notifications.yaml` | `observability/alerts/grafana/` | `alerts` Grafana-managed (includes Teams) |
 | `dashboard-spec.md`, `grafana-dashboard.json`, `grafana-dashboard-provider.yaml` | `observability/dashboards/` and `dashboards/grafana/` | `dashboard` |
 | `dashboard.yaml` | `observability/dashboards/<service>.dashboard.yaml` (input of `gen_dashboard.py`) | `dashboard` with Grafana + Prometheus/Mimir |
-| `business-dashboard.yaml`, `grafana-business-dashboard.json` | `observability/dashboards/business/<journey>.dashboard.yaml` (input of `gen_dashboard.py`) and its `grafana/` | `dashboard` of a business journey |
+| `business-dashboard.yaml`, `grafana-business-dashboard.json` | `observability/dashboards/business/<journey>.dashboard.yaml` (input of `gen_dashboard.py`) and its `grafana/` | `dashboard` of a business flow, after its metrics |
 | `shared-dashboards/` (`otel`, `micrometer`) | `observability/dashboards/shared/` | `dashboard` for every microservice: list of services + `$service` (ready to import) |
 | `runbook.md` | `observability/runbooks/<alert>.md` | every alert |
 | `otel-collector.yaml`, `otel-collector-gateway.yaml`, `docker-compose.observability.yaml` | `observability/collector/` | Collector and local verification |

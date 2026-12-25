@@ -702,6 +702,24 @@ class TestBusinessConfig(unittest.TestCase):
             for metric, labels in gen_dashboard.lint_rules.selectors(q):
                 self.assertEqual({"tenant_tier", "deployment_environment_name", "cloud_region"}, set(labels) - {"le"}, metric)
 
+    def test_flow_and_dashboard_templates_agree(self):
+        """business-flows.yaml is where the dashboard comes from: same facts, same metrics."""
+        flow, cfg = obs_yaml.load(read(os.path.join(TEMPLATES, "business-flows.yaml")))["business_flows"][0], business_config()
+
+        def prom(name, suffix=""):
+            return name.replace(".", "_") + suffix
+        self.assertEqual(flow["name"], cfg["journey"])
+        for key in ("question", "owner", "services", "conversion_target"):
+            self.assertEqual(flow[key], cfg[key], key)
+        self.assertEqual([(x["name"], prom(x["metric"], "_total")) for x in flow["steps"]],
+                         [(x["name"], x["metric"]) for x in cfg["steps"]])
+        self.assertEqual([(x["name"], prom(x["metric"], "_total"), prom(x["by"]), x["of"]) for x in flow["refusals"]],
+                         [(x["name"], x["metric"], x["by"], x["of"]) for x in cfg["refusals"]])
+        self.assertEqual((flow["value"]["name"], prom(flow["value"]["metric"])), (cfg["value"]["name"], cfg["value"]["metric"]))
+        self.assertEqual([prom(x) for x in flow["segments"]], [x["by"] for x in cfg["breakdowns"]])
+        self.assertEqual(flow["pulse"], flow["steps"][-1]["name"])
+        self.assertTrue(all(x.get("counts_when") for x in [*flow["steps"], *flow["refusals"], flow["value"]]))
+
     def test_metrics_that_the_service_does_not_emit(self):
         missing = gen_dashboard.missing_series(business_config(), BUSINESS_EXPOSITION)
         text = " ".join(missing)

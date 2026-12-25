@@ -81,7 +81,7 @@ private final Timer paymentDuration;
 
 CheckoutService(MeterRegistry registry) {
     ordersPix = Counter.builder("checkout.orders.created")
-        .description("Orders created").baseUnit("orders")
+        .description("Orders created")                        // no baseUnit: it enters the name (…_created_orders_total)
         .tag("checkout.payment.method", "pix")
         .register(registry);
     paymentDuration = Timer.builder("checkout.payment.duration")
