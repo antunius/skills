@@ -21,11 +21,13 @@ datasource: {type: prometheus, uid: prometheus}
 selector: job="checkout"                     # labels that identify the service in every query
 env_label: deployment_environment_name       # becomes the $env variable; never mix environments in the same graph
 environments: [production, staging]          # the first one is the default
-version_label: service_version               # optional: $version variable (only if the label is promoted)
+version_label: service_version               # optional: $version variable and table of versions (only if the label is promoted)
 
 # Sets the default metric, endpoint labels and error filter of 'inbound' and of each dependency:
 #   otel        http_server_request_duration_seconds, http_request_method + http_route, error_type!=""
 #   micrometer  http_server_requests_seconds, method + uri, 5xx (Spring Boot; outbound: non-2xx/3xx or no response)
+# Inbound also shows 4xx apart (not an error) and leaves the failures out of the latency (they have their own line).
+#   With another error_match or metric, give ok_match (its opposite) and client_error_match (the 4xx) to keep both.
 # To override in any entry: metric (base name, without _bucket/_count), endpoint_labels: [..], error_match: '..'
 convention: otel
 
@@ -35,8 +37,8 @@ inbound:
 slos:                                            # OpenSLO (templates/slo.yaml), relative to this file
   - ../slo                                       # a file or the whole folder (one file per journey)
 
-# One entry per outbound client in coverage.md — every Feign client, RestClient, database, queue. Each one becomes a row
-# with rate, error rate and p95/p99 PER ENDPOINT; non-critical ones start collapsed.
+# One entry per outbound client in coverage.md — every Feign client, RestClient, database, queue. Each one becomes a
+# table with rate, error rate and p95/p99 PER ENDPOINT, critical ones first.
 # kind (otel): http | feign | db | messaging · kind (micrometer): http | feign — for the others give metric,
 # endpoint_labels and error_match.
 #   - name: payments (Feign)              # micrometer, Feign's default keys (languages/java-kotlin.md §5.1)
@@ -57,33 +59,44 @@ dependencies:
     critical: true
     match: messaging_destination_name="orders",messaging_operation_type="send"
 
+# One entry per queue or topic the service consumes: rate, error rate, p95/p99 and lag per destination.
+# A worker without HTTP leaves 'inbound' out and has only consumers.
+#   micrometer: @KafkaListener is spring_kafka_listener_seconds — match: name=~"orderListener.*"
+# lag: prefer the age of the oldest message; without it, the panel uses the lag in messages of the Kafka client.
+consumers:
+  - name: orders
+    critical: true
+    match: messaging_destination_name="orders"
+    lag:
+      expr: max(orders_queue_oldest_message_age_seconds{ {{selector}} })
+      unit: s
+      description: Age of the oldest message. Rising = consumers are not keeping up; above 300 s it pages.
+
+# Ready-made blocks (scripts/dashboard_presets.py). Together: CPU with throttling and GC, container memory with heap;
+# one row per instance with threads and connections.
+runtime: jvm                    # heap, GC, server threads, connection pool, open files. For other runtimes, remove and use 'saturation'
+kubernetes:                     # one row per pod: CPU and memory of the limit, throttling, restarts, OOM; or 'true' for this default
+  container: "{service}"
+  deployment: "{service}"
+  namespace: $env
+
+# Optional blocks, one table each, for the services that have them ('disk' and 'network' need 'kubernetes'):
+#   disk             volumes: used, inodes, free, free in 3 days at the current pace (kubelet_volume_stats_*)
+#   network          per pod: received, sent, dropped packets, errors (cAdvisor)
+#   circuit_breaker  open, failure rate, refused calls, retries (Resilience4j)
+# blocks: [disk, network, circuit_breaker]
+
 # Free panels (same format in saturation and panels). {{selector}} becomes selector + $env (+ $version).
 #   Only what is the service's: every metric uses {{selector}}, a label with the service's name, or a resource of its own
 #   declared in service_filter (e.g. service_filter: queue="orders"). Proxy metrics are refused (DSH-07).
 #   title, unit and description (what to look for) required; viz: timeseries | stat | gauge | table
 #   expr: <PromQL>  or  queries: [{expr: ..., legend: ...}];  thresholds: [{value: 0.8, color: red}];  width: 1–24
-# Saturation examples for Kubernetes (cAdvisor) and connection pool (semconv) — adjust to your labels.
-saturation:
-  - title: CPU per pod
-    unit: percentunit
-    description: Close to 100% of the limit = throttling; latency rises with it.
-    expr: >-
-      sum by (pod) (rate(container_cpu_usage_seconds_total{container="checkout",namespace="$env"}[$__rate_interval]))
-      / sum by (pod) (kube_pod_container_resource_limits{container="checkout",namespace="$env",resource="cpu"})
-    thresholds: [{value: 0.8, color: orange}, {value: 0.95, color: red}]
-  - title: Memory per pod
-    unit: bytes
-    description: Rising without falling between deploys = leak.
-    expr: sum by (pod) (container_memory_working_set_bytes{container="checkout",namespace="$env"})
-    legend: "{{pod}}"
-  - title: Database connection pool
-    unit: short
-    description: Usage close to the maximum, with sustained wait > 0 = small pool or slow query.
-    queries:
-      - expr: sum(db_client_connection_count{ {{selector}},db_client_connection_state="used"})
-        legend: in use
-      - expr: sum(db_client_connection_max{ {{selector}} })
-        legend: maximum
+# saturation: what 'runtime' and 'kubernetes' do not cover (a cache, a thread pool, another runtime). Example:
+#   - title: Cache hit ratio
+#     unit: percentunit
+#     description: A drop sends the traffic to the database.
+#     expr: sum(rate(cache_gets_total{ {{selector}},result="hit"}[$__rate_interval])) / sum(rate(cache_gets_total{ {{selector}} }[$__rate_interval]))
+saturation: []
 
 # Links at the top of the dashboard (traces, logs, runbooks, coverage).
 links:
