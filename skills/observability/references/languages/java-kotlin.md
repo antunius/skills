@@ -123,6 +123,36 @@ histogram_quantile(0.95, sum by (le, http_method, http_url) (rate(http_client_re
 
 In `gen_dashboard.py`: `convention: micrometer` and `kind: feign` (or `kind: http` with the Spring-compatible keys).
 
+### 5.2 What the shared dashboard needs from a Spring Boot service
+
+`templates/shared-dashboards/micrometer.dashboard.yaml` (`dashboards.md` §2.1) works without a YAML per service if every one has:
+
+```yaml
+management:
+  endpoints.web.exposure.include: health,prometheus
+  metrics:
+    tags: {application: "${spring.application.name}", env: "${APP_ENV:local}"}
+    distribution.percentiles-histogram:      # without it there is no p95/p99 (MET-10)
+      http.server.requests: true
+      http.client.requests: true
+      spring.kafka.listener: true
+      spring.kafka.template: true
+      spring.data.repository.invocations: true
+server.tomcat.mbeanregistry.enabled: true    # off by default: without it there is no tomcat_threads_*
+```
+
+| Row | Metric | Detail |
+|---|---|---|
+| Consumers, producers | `spring_kafka_listener_seconds`, `spring_kafka_template_seconds` | plain timer: `name`, `result`. With `observationEnabled`: `spring_kafka_listener_id`, `messaging_source_name`, `error`. The queries accept both |
+| Lag | `kafka_consumer_fetch_manager_records_lag_max` | number of messages, `NaN` until the first fetch; prefer the age of the oldest message |
+| Database | `spring_data_repository_invocations_seconds` | Spring Data repositories only; `JdbcTemplate` needs its own timer or the OTel agent |
+| Runtime | `jvm_*`, `hikaricp_connections_*`, `process_files_*` | on by default |
+| Server threads | `tomcat_threads_busy_threads`, `tomcat_threads_config_max_threads` | needs `mbeanregistry` above. Netty, Jetty and Undertow: use `saturation` |
+| Versions | a common tag, e.g. `version` | optional; declare it in `version_label` |
+| Circuit breakers | `resilience4j_circuitbreaker_*`, `resilience4j_retry_calls_total` | `resilience4j-micrometer`; `blocks: [circuit_breaker]` |
+
+With the OTel agent, the Tomcat threads (`tomcat.thread.busy.count`, `tomcat.thread.limit`) come from JMX: `OTEL_JMX_TARGET_SYSTEM=tomcat`.
+
 **Views and temporality** with the agent: `otel.instrumentation.*` properties, `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE`; the buckets of the agent's HTTP metrics already follow semconv. Custom Views: agent extension or manual SDK (check the "extensions" documentation).
 
 ## 6. Traces

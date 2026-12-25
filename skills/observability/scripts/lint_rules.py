@@ -92,6 +92,7 @@ class Dashboard:
     name: str
     panels: List[Tuple[str, str]]       # (title, query)
     location: str
+    tags: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -206,7 +207,7 @@ def _read_dashboard(text: str, path: str, project: Project) -> None:
     flat = [x for p in panels if isinstance(p, dict) for x in [p, *(p.get("panels") or [])]]
     project.dashboards.append(Dashboard(str(doc["title"]), [
         (str(p.get("title") or "?"), str(t["expr"])) for p in flat for t in p.get("targets") or []
-        if isinstance(t, dict) and t.get("expr")], path))
+        if isinstance(t, dict) and t.get("expr")], path, [str(x) for x in _map(doc).get("tags") or []]))
 
 
 def load_project(paths: List[str]) -> Tuple[Project, List[Finding]]:
@@ -404,6 +405,8 @@ def lint_dashboard(dash: Dashboard, project: Project) -> List[Finding]:
         elif any(TRANSPORT.match(m) and not labels for m, labels in selectors(expr)):
             out.append(Finding(ERROR, "DSH-07", f"{dash.name} / {title}", "metric without any filter: it adds up every "
                                "service", dash.location))
+    if "services-list" in dash.tags:        # one row per service; the RED per endpoint is in the dashboard it links to
+        return out
     everything = expanded + [(t, expand(e, records)) for d in siblings for t, e in d.panels]
     for side, rx in (("inbound", r"\b(http_server|rpc_server|grpc_server)_"), ("outbound", r"\b(http_client|rpc_client|feign)_")):
         exprs = [e for _, e in expanded if re.search(rx, _unquote(e))]

@@ -193,7 +193,7 @@ Every query of a dashboard at once (replace the dashboard's variables in the `se
 
 ```bash
 jq -r '.. | objects | .expr? // empty | gsub("\\s+"; " ")' observability/dashboards/grafana/checkout-overview.json \
-  | sed -e 's/\$__rate_interval/5m/g' -e 's/\$__range/1h/g' -e 's/\$env/production/g' -e 's/\$version/.*/g' -e 's/\$route/.*/g' \
+  | sed -e 's/\$__rate_interval/5m/g' -e 's/\$__range/1h/g' -e 's/\$env/production/g' -e 's/\$service/checkout/g' -e 's/\$version/.*/g' -e 's/\$route/.*/g' \
   | while IFS= read -r q; do
       printf '%s\t%s\n' "$(curl -sG "$PROM/api/v1/query" --data-urlencode "query=$q" \
         | jq -r 'if .status == "success" then (.data.result | length) else "ERROR " + .error end')" "$q"
@@ -568,6 +568,8 @@ pip install 'grafana-foundation-sdk~=0.0.22'     # Python >= 3.11; pinned versio
 python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml          # CREATE/UPDATE/UNCHANGED
 python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --check  # in CI
 ```
+
+**Several microservices:** the dashboards that serve all of them come ready in `templates/shared-dashboards/` (`dashboards.md`, section 2.1); this one is the detail of a service with SLOs.
 
 `DSH-*`/`MET-03` warnings on stderr point to panels that break the rules (`dashboards.md`, section 3). Continue to Step 2.
 

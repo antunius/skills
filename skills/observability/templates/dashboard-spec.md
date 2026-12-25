@@ -18,51 +18,66 @@ Each panel: **question** · **signal/metric** · **aggregation** · **attributes
 
 ## Default service dashboard (filled in — use as is, replacing `checkout`)
 
-### Row 1 — SLOs
+### Row 1 — Health
 
 | # | Panel | Metric / aggregation | Visualization | Unit | Thresholds | What to look for |
 |---|---|---|---|---|---|---|
-| 1 | SLI per SLO (28d) | SLI from each `slo/<journey>.yaml` | stat, one value per SLO | % | target in the name | below the target = budget exhausted |
-| 2 | Remaining budget per SLO | 1 − (observed error ÷ allowed error) | gauge | % | yellow < 25%, red < 0 | follow the error budget policy |
+| 1 | Now | rate, error rate (worst of HTTP and messages), 4xx, p99, instances reporting, replicas missing, restarts | stat, one strip | req/s, %, s, count | error rate 1% and 5%; p99 at the SLO threshold; 1 replica missing | the first red one says which row to read |
+| — | Versions | instances, rate, error rate, 4xx, p99 per `service.version` | table, one row per version | %, s | same as "Now" | the new one worse than the old one = roll back |
+| 2 | SLOs | target, SLI (28d), remaining budget, burn rate 1h and 6h from each `slo/<journey>.yaml` | table, one row per SLO | %, x | budget: orange < 25%, red < 0; burn: red at 14.4 (1h) and 6 (6h) | budget exhausted = follow the error budget policy |
 | 3 | Burn rate 1h per SLO | error ratio ÷ (1 − target) | timeseries, one line per SLO | x | line at 14.4 | the line above is the journey that is paging |
-| 4 | Burn rate 6h per SLO | same | timeseries | x | line at 6 | slow burn |
 
-### Row 2 — Inbound: RED per endpoint (variable `$route`)
-
-| # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
-|---|---|---|---|---|---|---|
-| 5 | Rate per endpoint | rate of `http.server.request.duration` (count) | method + `http.route` (top 10) | timeseries | req/s | sudden drop on all = problem before the service (LB, DNS) |
-| 6 | Error rate per endpoint | with `error.type` ÷ total, **per endpoint** | method + `http.route` | timeseries | % | one endpoint alone = localized regression |
-| 7 | Latency p95/p99 per endpoint | histogram percentiles | method + `http.route` | timeseries | s | p99 above the SLO threshold (line) |
-| 8 | Errors by type | rate with `error.type` | `error.type` | timeseries | req/s | a new type after a deploy |
-| 9 | Latency distribution | histogram buckets | — | heatmap | s | bimodal = two paths (cached/uncached) |
-| 10 | Slowest endpoints | p95 over the period | method + `http.route` (top 10) | table | s | a new endpoint at the top |
-
-### Row 3 — Outbound: one row per client in `coverage.md` (critical ones first, the others collapsed)
-
-List **every** client and every method before drawing (`@FeignClient`, `RestClient`, `WebClient`, database, producers). For each one, the same three signals per endpoint:
+### Row 2 — Inbound: RED of the service and per endpoint (variable `$route`)
 
 | # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|---|
-| 11 | <client> — rate per endpoint | rate of `http.client.request.duration` (count) | method + `url.template` | timeseries | req/s | rise = retries; drop = open circuit breaker |
-| 12 | <client> — error rate per endpoint | with `error.type` ÷ total | method + `url.template` | timeseries | % | together with inbound errors = probable cause |
-| 13 | <client> — latency p95/p99 per endpoint | percentiles | method + `url.template` | timeseries | s | slow before the service becomes slow |
+| 4 | Traffic, now and last week | rate of `http.server.request.duration` (count) and the same `offset 1w` (dashed) | — | timeseries | req/s | drop against last week = problem before the service (LB, DNS) |
+| 5 | Errors by type, and 4xx | rate with `error.type`; 4xx apart, not as an error | `error.type`; `http.response.status_code` | stacked bars; lines | req/s | a new type after a deploy; a jump in 401/403 = broken authentication |
+| 6 | Latency p50 / p95 / p99 | histogram percentiles without the failures; p99 of the failures in a dashed line | — | timeseries | s | only p99 rising = few slow requests; all = the whole service |
+| 7 | Endpoints | rate, error rate, 4xx, p95, p99, with trends | method + `http.route` | table, worst error rate first | req/s, %, s | one endpoint alone = localized regression |
+| 8 | Error rate per endpoint | with `error.type` ÷ total | method + `http.route` (top 10) | timeseries | % | when it started; does it match a deploy? |
+| 9 | Latency p99 per endpoint | histogram percentiles | method + `http.route` (top 10) | timeseries | s | p99 above the SLO threshold (line) |
+| 10 | Latency distribution | histogram buckets | — | heatmap | s | bimodal = two paths (cached/uncached) |
+
+### Consumers: two panels per queue or topic consumed
+
+| # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
+|---|---|---|---|---|---|---|
+| — | <queue> | rate, error rate, p95 and p99 of `messaging.process.duration` | consumer group + `messaging.destination.name` | table | req/s, %, s | zero with messages waiting = stuck consumer |
+| — | <queue> — lag | age of the oldest message (or messages, if there is no age) | per queue | timeseries | s | rising = consumers are not keeping up |
+
+### Row 3 — Outbound: one table per client in `coverage.md` (critical ones first)
+
+List **every** client and every method before drawing (`@FeignClient`, `RestClient`, `WebClient`, database, producers). For each one, the same signals per endpoint:
+
+| # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
+|---|---|---|---|---|---|---|
+| 11 | <client> | rate, error rate (`error.type` ÷ total), p95 and p99 of `http.client.request.duration` | method + `url.template` | table | req/s, %, s | errors or latency together with inbound = probable cause; rate rising = retries, falling = open circuit breaker |
 
 Database: `db.client.operation.duration` by `db.operation.name` + `db.collection.name`. Queue: `messaging.client.operation.duration` by operation + `messaging.destination.name`. An endpoint without a metric is a **gap to report**, with the instrumentation; never a panel from another source in its place.
 
 ### Row 4 — Saturation
 
-| # | Panel | Metric | Visualization | Unit | What to look for |
+| # | Panel | Metric (worst instance) | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|
-| 14 | CPU and memory per instance | runtime/container | timeseries | %, By | memory rising without falling = leak |
-| 15 | Connection pool | in use vs maximum; wait | timeseries | {connection}, s | sustained wait > 0 |
-| 16 | Age of the oldest message | per queue | timeseries | s | rising = consumers are not keeping up |
+| 12 | CPU, throttling and garbage collection | CPU of the limit, throttled periods, share of time in GC | timeseries | % | throttling with low CPU = limit too tight; GC above 10% = latency on every endpoint |
+| 13 | Memory: container and heap | working set of the limit, heap of the maximum | timeseries | % | low points of the heap rising = leak; container high with a low heap = memory outside the heap |
+| 14 | Threads, connections and files per instance | server threads, connections and open files of the maximum; waiting, timeouts, blocked threads | table, one row per instance | %, count | at the maximum with low CPU = waiting for something slow; timeouts = requests that gave up |
+| 15 | Pods | CPU, throttling and memory of the limit, restarts, last exit by OOM | table, one row per pod | %, count | one pod alone = that instance; all = load or leak |
+
+### Optional: only for services that have them
+
+| Panel | Metric | Visualization | What to look for |
+|---|---|---|---|
+| Volumes | space and inodes used, free, forecast for 3 days | table, one row per volume | forecast below zero = fills up before that |
+| Network | received, sent, dropped packets, errors | table, one row per pod | drops = node or network, seen as timeouts in the outbound row |
+| Circuit breakers and retries | open, failure rate, refused calls, success and failure after a retry | table, one row per name | success after a retry rising = degraded dependency that the error rate hides |
 
 ### Row 5 — Links
 
 | # | Panel | Content |
 |---|---|---|
-| 17 | Links | service traces (error filter), service logs, runbooks, `coverage.md`, the journey's business dashboard |
+| 16 | Links | service traces (error filter), service logs, runbooks, `coverage.md`, the journey's business dashboard |
 
 ---
 
