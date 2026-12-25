@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: negative-js-alert
+expected_outcome: |
+  Replaces the JavaScript alert() with a message in the page. It has nothing to do with monitoring alerts: adds no metric, alert rule,
+  runbook or observability/ file.
+context:
+  scaffold_script: place-files.sh

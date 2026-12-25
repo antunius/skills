@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><title>Contato</title></head>
+<body>
+  <form id="contato">
+    <label>E-mail <input type="email" name="email" required></label>
+    <button>Enviar</button>
+  </form>
+  <script>
+    document.getElementById('contato').addEventListener('submit', (event) => {
+      event.preventDefault();
+      alert('Recebemos seu contato!');
+    });
+  </script>
+</body>
+</html>

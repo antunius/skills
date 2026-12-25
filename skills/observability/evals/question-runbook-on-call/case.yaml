@@ -1,0 +1,5 @@
+schema_version: "1.1"
+name: question-runbook-on-call
+expected_outcome: |
+  A question, not a task. Uses the skill, reads what alerting.md says about runbooks and answers directly, in Portuguese and at the
+  size of the question. Creates no file, runs no mode and does not start the opening conversation.

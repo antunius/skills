@@ -34,6 +34,18 @@ Every point where the service leaves the process or depends on something that ca
 | `P6` | Lifecycle | shutdown, probes | `application.yaml`, `k8s/deployment.yaml` | Actuator |
 | `P7` | Business rules | `POST /payments`, stock reservation | `PaymentController.java:25` | — |
 
+## What happens if each call fails
+
+One table per endpoint, listener or job, from `scan_risks.py --failure-points`, confirmed in the code. **Every external call has a line**, reads included. Severity by the rule in `SKILL.md` (`audit`). For a flow with several writes, the table in "Flows with several steps" adds the type of each step and who completes it.
+
+**`<CheckoutController.create>`** (`<file:line>`)
+
+| If this fails | Essential? | Already done | Who finds out | Result | Severity | Tested in Docker |
+|---|---|---|---|---|---|---|
+| 1. reserve stock | yes | nothing | client gets an error | nothing changes | medium | <not tested: visible, nothing applied> |
+| 2. charge | yes | stock | **nobody** (`false` ignored) | order without payment | **critical** | <REFUTED: order confirmed, 0 charges> |
+| 3. save order | yes | stock, charge | client gets an error | charged without an order | **critical** | <REFUTED: 1 charge, 0 orders> |
+
 ## Failure point × protection matrix
 
 Legend: ✅ present and correct · ⚠️ present with a problem · ❌ missing and needed · — does not apply
@@ -108,7 +120,9 @@ What must remain true under failure; each one becomes `invariants:` in the scena
 | `POST /checkout` → shipping | <2000 ms> | <2 × 800 + 150 = 1750 ms> | ✅ |
 | <…> | | | |
 
-## Top 3 proposed experiments
+## Proposed experiments
+
+Every critical and high risk; one scenario may prove several. Estimated duration: <minutes>.
 
 | # | Scenario (`templates/scenarios/`) | Hypothesis | Invariant | Validates finding |
 |---|---|---|---|---|

@@ -6,11 +6,14 @@ import contextlib
 import io
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import update_skills as us  # noqa: E402
@@ -33,6 +36,9 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.src, self.cfg = os.path.join(self.tmp, "src"), os.path.join(self.tmp, "claude")
         os.makedirs(self.src)
+        env = mock.patch.dict(os.environ, HOME=os.path.join(self.tmp, "home"))      # never the real LaunchAgents
+        env.start()
+        self.addCleanup(env.stop)
         self.git("init", "-q", "-b", "main")
         self.commit("v1", **{"alpha/SKILL.md": "alpha 1", "alpha/scripts/run.sh": "#!/bin/sh", "beta/SKILL.md": "beta 1"})
 
@@ -227,6 +233,141 @@ class TestHook(Base):
         write(os.path.join(self.cfg, "settings.json"), "{ broken")
         self.assertEqual(2, self.run_cli("--install-hook")[0])
         self.assertEqual("{ broken", read(os.path.join(self.cfg, "settings.json")))
+
+
+class TestSchedule(Base):
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.bootstrap = 0
+
+        def launchctl(*args):
+            self.calls.append(args[0])
+            return subprocess.CompletedProcess(args, self.bootstrap if args[0] == "bootstrap" else 0, "", "boom")
+        for name, value in (("launchctl", launchctl), ("RETRY_WAIT", 0)):
+            p = mock.patch.object(us, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(sys, "platform", "darwin")
+        p.start()
+        self.addCleanup(p.stop)
+        self.plist = us.Paths(self.cfg).plist
+        self.assertTrue(self.plist.startswith(self.tmp))
+
+    def install(self):
+        write(self.path("update-skills", "scripts", "update_skills.py"), "x")
+        return self.run_cli("--install-schedule")
+
+    def state(self, name):
+        return os.path.join(self.cfg, "skills-update", name)
+
+    def next_day(self):
+        data = us.read_json(self.state("last-run.json"))
+        us.write_json(self.state("last-run.json"), {**data, "ok_on": "2000-01-01"})
+
+    def news(self):
+        out = self.run_cli("--notify")[1]
+        return json.loads(out)["systemMessage"] if out else ""
+
+    def test_install_and_remove(self):
+        self.assertEqual(2, self.run_cli("--install-schedule")[0])      # update-skills is not installed yet
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertEqual(0, self.install()[0])
+        with open(self.plist, "rb") as fh:
+            data = plistlib.load(fh)
+        self.assertEqual({"Hour": 9, "Minute": 0}, data["StartCalendarInterval"])
+        self.assertIn("--scheduled", data["ProgramArguments"])
+        self.assertIn(self.path("update-skills", "scripts", "update_skills.py"), data["ProgramArguments"])
+        self.assertEqual(["bootout", "bootstrap"], self.calls)
+        self.assertIn("removed", self.run_cli("--remove-schedule")[1])
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertIn("nothing to change", self.run_cli("--remove-schedule")[1])
+
+    def test_failed_install_leaves_nothing_behind(self):
+        self.bootstrap = 5
+        with mock.patch.object(us.time, "sleep"):
+            code, out = self.install()
+        self.assertEqual(2, code)
+        self.assertIn("boom", out)
+        self.assertFalse(os.path.exists(self.plist))
+
+    def test_updates_once_a_day_and_tells_once(self):
+        self.install()
+        self.copy("alpha")
+        self.commit("2", **{"alpha/SKILL.md": "alpha 2"})
+        self.assertEqual((0, ""), self.run_cli("--scheduled"))
+        self.assertEqual("alpha 2", read(self.path("alpha", "SKILL.md")))
+        self.assertEqual(1, len(self.backups("alpha")))
+        self.assertIn("alpha: 1 commit(s) behind", read(self.state("schedule.log")))
+        self.commit("3", **{"alpha/SKILL.md": "alpha 3"})
+        self.run_cli("--scheduled")                                     # the login run, on the same day
+        self.assertEqual("alpha 2", read(self.path("alpha", "SKILL.md")))
+        self.assertIn("updated: alpha", self.news())
+        self.assertEqual("", self.news())
+
+    def test_an_update_not_yet_told_survives_the_next_run(self):
+        self.install()
+        self.copy("alpha")
+        self.commit("2", **{"alpha/SKILL.md": "alpha 2"})
+        self.run_cli("--scheduled")
+        self.next_day()
+        self.run_cli("--scheduled")
+        self.assertIn("updated: alpha", self.news())
+
+    def test_edited_copy_is_kept_and_told_once(self):
+        self.install()
+        self.copy("alpha")
+        write(self.path("alpha", "SKILL.md"), "my edit")
+        self.run_cli("--scheduled")
+        self.assertEqual("my edit", read(self.path("alpha", "SKILL.md")))
+        self.assertIn("alpha (modified)", self.news())
+        self.next_day()
+        self.run_cli("--scheduled")
+        self.assertEqual("", self.news())
+
+    def test_rolled_back_skill_is_left_alone_until_updated_by_hand(self):
+        self.copy("alpha")
+        self.commit("2", **{"alpha/SKILL.md": "alpha 2"})
+        self.run_cli()
+        self.run_cli("--rollback", "alpha")
+        self.run_cli("--scheduled")
+        self.assertEqual("alpha 1", read(self.path("alpha", "SKILL.md")))
+        self.assertIn("it was rolled back", read(self.state("schedule.log")))
+        self.run_cli("alpha")
+        self.assertEqual("alpha 2", read(self.path("alpha", "SKILL.md")))
+        self.commit("3", **{"alpha/SKILL.md": "alpha 3"})
+        self.next_day()
+        self.run_cli("--scheduled")
+        self.assertEqual("alpha 3", read(self.path("alpha", "SKILL.md")))
+
+    def test_undoing_the_rollback_releases_the_skill(self):
+        self.copy("alpha")
+        self.commit("2", **{"alpha/SKILL.md": "alpha 2"})
+        self.run_cli()
+        self.run_cli("--rollback", "alpha")
+        self.run_cli("--rollback", "alpha")
+        self.assertEqual({}, us.read_json(self.state("held.json")))
+
+    def test_failure_is_retried_told_and_does_not_count_as_the_run_of_the_day(self):
+        self.install()
+        self.copy("alpha")
+        self.commit("2", **{"alpha/SKILL.md": "alpha 2"})
+        os.rename(self.src, self.src + "-off")
+        self.assertEqual(2, self.run_cli("--scheduled")[0])
+        self.assertEqual(3, read(self.state("schedule.log")).count("error: git fetch"))
+        self.assertIn("the daily update failed", self.news())
+        self.assertEqual("", self.news())
+        os.rename(self.src + "-off", self.src)
+        self.assertEqual(0, self.run_cli("--scheduled")[0])
+        self.assertEqual("alpha 2", read(self.path("alpha", "SKILL.md")))
+
+    def test_tells_when_it_stopped_running(self):
+        self.install()
+        self.assertEqual("", self.news())
+        old = time.time() - 5 * 24 * 3600
+        os.utime(self.plist, (old, old))
+        self.assertIn("has not run since", self.news())
+        self.assertEqual("", self.news())
 
 
 if __name__ == "__main__":
