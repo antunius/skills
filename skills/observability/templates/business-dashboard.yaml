@@ -6,12 +6,15 @@
 #   --metrics <file or URL of /metrics>: checks that the service emits every metric and label below
 #   --check: for CI
 #
+# Fill it in from the confirmed flow in observability/business-flows.yaml (references/business-flows.md): name → journey;
+# question, owner, services, steps, refusals, value, segments → breakdowns, conversion_target.
+#
 # It answers "is the product working?" for product and business. RED, latency, CPU and pools stay in the service dashboard.
 # The metrics are the ones the code emits for the business fact (references/metrics.md §8), with the Prometheus name:
-# checkout.orders.created → checkout_orders_created_total. A step without a metric is a gap to instrument, not a panel to skip.
+# checkout.orders.created → checkout_orders_created_total. A step without a metric is created in the code before generating.
 
 kind: business
-journey: checkout                          # the same name as in critical-journeys.yaml and in the SLOs
+journey: checkout                          # the same name as in business-flows.yaml, critical-journeys.yaml and the SLOs
 title: Checkout — business                 # optional
 question: Is checkout selling normally?
 audience: product, business

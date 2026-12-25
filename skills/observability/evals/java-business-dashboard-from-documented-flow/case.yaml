@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-business-dashboard-from-documented-flow
+expected_outcome: |
+  The purchase flow is confirmed in business-flows.yaml and no step has a metric. Does not ask about the flow again. Creates one
+  counter per step and one for the declines, at the moment in counts_when (orders created only after the commit), with a closed list
+  of reasons, and generates the business dashboard of the flow from them. Nothing technical in it, no HTTP count in place of a step.
+  Says what was verified and what was not.
+context:
+  scaffold_script: place-files.sh

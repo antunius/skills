@@ -97,6 +97,7 @@ Database: `db.client.operation.duration` by `db.operation.name` + `db.collection
 
 > Copy this part to `observability/dashboards/business/<journey>.md`. A journey may depend on several
 > services. This dashboard shows whether the product works, not where the service broke. Reference: `references/dashboards.md` §7.
+> The steps, the owner and the target come from the confirmed flow in `business-flows.yaml` (`references/business-flows.md`).
 > In Grafana with Prometheus/Mimir, `templates/business-dashboard.yaml` generates it: this table is for the other backends.
 
 | | |
