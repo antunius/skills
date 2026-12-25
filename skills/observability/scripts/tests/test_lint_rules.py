@@ -63,7 +63,46 @@ class TestLintRules(unittest.TestCase):
         for name, text in files.items():
             write(os.path.join(self.tmp, name + (".md" if name == "coverage" else ".yaml")), text)
         project, findings = lint_rules.load_project([self.tmp])
-        return {(f.target, f.code) for f in findings + lint_rules.lint(project)}
+        # ALR-17 has its own tests: the rules of the other ones do not bring checks
+        return {(f.target, f.code) for f in findings + lint_rules.lint(project) if f.code != "ALR-17"}
+
+    def checks_missing(self, text):
+        write(os.path.join(self.tmp, "rules.yaml"), rules(BURN))
+        write(os.path.join(self.tmp, "x.checks.yaml"), text)
+        project, findings = lint_rules.load_project([self.tmp])
+        return {f.code for f in findings + lint_rules.lint(project)} & {"ALR-17", "UNRESOLVED"}
+
+    def test_page_without_checks(self):
+        name = lint_rules.load_project([self.write_rules()])[0].alerts[0].name
+        body = 'checks:\n  - {name: a, query: up, when: "> 0", means: b, then: c}\n'
+        self.assertEqual(set(), self.checks_missing(f"alert: {name}\n{body}"))
+        self.assertEqual({"ALR-17"}, self.checks_missing(f"alert: Other\n{body}"))
+        self.assertEqual({"ALR-17", "UNRESOLVED"}, self.checks_missing(f"alert: {name}\nchecks: []\n"))
+
+    def write_rules(self):
+        path = os.path.join(self.tmp, "rules.yaml")
+        write(path, rules(BURN))
+        return path
+
+    def postmortem(self, by, *actions):
+        folder = os.path.join(self.tmp, "incidents")
+        os.makedirs(folder, exist_ok=True)
+        write(os.path.join(folder, "2026-01-14-x.md"), f"# Postmortem: X\n\n| | |\n|---|---|\n| **Detected by** | {by} |\n\n## Actions\n\n"
+              "| Action | Type | Owner | Priority | Done when | Changes | Status |\n|---|---|---|---|---|---|---|\n" + "\n".join(actions))
+        return self.lint()
+
+    def test_postmortem(self):
+        good = "| Alert on zero | detect | payments | P1 | fires in the drill | observability/alerts/x.yaml | open |"
+        self.assertEqual(set(), self.postmortem("customer", good))
+        self.assertEqual({("X", "INC-01")}, self.postmortem("alert"))
+        self.assertEqual({("X", "INC-01")}, self.postmortem("alert", good, "| Fix | prevent | <owner> | P1 | x | code | open |"))
+        self.assertEqual({("X", "INC-02")}, self.postmortem("customer", "| Fix | prevent | a | P1 | x \\| y | code | open |"))
+        self.assertEqual(set(), self.postmortem("alert", "| Fix | prevent | a | P1 | x \\| y | code | open |"))
+
+    def test_the_postmortem_template_is_read(self):
+        project = lint_rules.load_project([os.path.join(TEMPLATES, "postmortem.md")])[0]
+        self.assertEqual({"INC-01"}, {f.code for f in lint_rules.lint(project)})     # placeholders do not count as filled
+        self.assertEqual(1, len(project.postmortems[0].actions))
 
     def test_templates_are_clean(self):
         paths = [os.path.join(TEMPLATES, f) for f in (
@@ -71,7 +110,7 @@ class TestLintRules(unittest.TestCase):
             "critical-journeys.rules.yaml", "critical-journeys.test.yaml")]
         code, out, _ = run(lint_rules.main, paths)
         self.assertEqual(0, code, out)
-        self.assertIn("0 error(s), 0 warning(s)", out)
+        self.assertIn("0 error(s), 1 warning(s)", out)      # ALR-17: only one alert has an example of checks
 
     def test_good_project(self):
         self.assertEqual(set(), self.lint(slo=slo(), rules=rules(BURN), zero=rules(ZERO, name="PlaceOrderZero")))

@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: java-incident-mentioned-in-passing
+expected_outcome: |
+  Delivers the runbook that was asked for and, because an incident was mentioned, also checks whether the confirmation flow (the
+  orders.created consumer) has a metric and an alert that would have shown it. Finds that no alert covers it and proposes one,
+  concretely, without creating it before the yes.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,22 @@
+# Answers of the people on call. Copy to observability/oncall-log.yaml. Read by scripts/alert_review.py.
+#
+# Two questions per firing, while it is still fresh:
+#   accurate: was there a real problem?      acted: did someone have to do something?
+# It measures the alert, not the person: there is no field for names, and the script refuses one.
+# Times: ISO 8601; without a zone they are UTC. References: references/oncall.md
+
+answers:
+  # one firing: "at" is any moment while it was firing
+  - alert: CheckoutErrorBudgetBurnFast
+    at: 2026-01-14T14:20Z
+    accurate: true
+    acted: true
+    note: payment provider down; turned on the fallback
+
+  # every firing of a period, when the answer is always the same
+  - alert: PoolSaturated
+    from: 2026-01-01T00:00Z
+    to: 2026-01-28T00:00Z
+    accurate: true
+    acted: false
+    note: goes away alone when the nightly report ends

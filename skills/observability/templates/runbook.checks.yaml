@@ -1,0 +1,40 @@
+# First checks of an alert, as queries. Copy to observability/runbooks/<runbook>.checks.yaml, next to the .md.
+# Run with: python scripts/investigate.py --alert <name> --prometheus <url> [--at <moment of a past incident>]
+#
+# One item per row of "Common hypotheses → action" in the runbook, the most frequent cause first:
+#   query        PromQL, one number per series. End counts and rates of errors with "or vector(0)": without errors the
+#                series may not exist, and "no data" leaves the hypothesis open.
+#   when         comparison with a number. With compared_to, it compares the RATIO now ÷ before ("> 2" = doubled).
+#   compared_to  optional: 1h, 1d, 1w. Use it when the normal value is not known or changes during the day.
+#   means        the cause, in one sentence.
+#   then         what the person does. It is text: the script never executes it.
+# References: references/investigation.md
+
+alert: [CheckoutErrorBudgetBurnFast, CheckoutErrorBudgetBurnSlow]
+checks:
+  - name: The payment provider is failing
+    query: |
+      (sum(rate(http_client_request_duration_seconds_count{job="checkout",server_address="payments.example.com",error_type!=""}[5m])) or vector(0))
+      / sum(rate(http_client_request_duration_seconds_count{job="checkout",server_address="payments.example.com"}[5m]))
+    when: "> 0.05"
+    means: the provider is down or degraded; checkout only passes the error on
+    then: check the provider's status page; turn on the fallback flag (runbook, Mitigation)
+
+  - name: It started with a deploy
+    query: count(count by (service_version) (target_info{job="checkout"} offset 5m)) or vector(0)
+    when: "> 1"
+    means: two versions are running, or were a few minutes ago; probably a regression
+    then: compare the errors by service_version; if only the new one fails, roll back (runbook, Mitigation)
+
+  - name: The database is slow
+    query: histogram_quantile(0.95, sum by (le) (rate(db_client_operation_duration_seconds_bucket{job="checkout"}[5m])))
+    when: "> 3"
+    compared_to: 1h
+    means: the p95 of the queries is more than 3 times what it was an hour ago
+    then: open the database dashboard; look for locks and slow queries
+
+  - name: The connection pool ran out
+    query: max(db_client_connection_pending_requests{job="checkout"})
+    when: "> 0"
+    means: requests are waiting for a connection
+    then: see whether the database is slow (cause) before raising the pool (it makes a slow database worse)

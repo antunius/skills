@@ -12,6 +12,7 @@ Prometheus/Mimir (metrics), Loki (logs), Tempo (traces), Pyroscope (profiles) an
 4.1 Checking a query before it becomes a panel or an alert
 5. SLO and alerts
 5.1 Creating alerts in Grafana — step by step
+5.2 Alert history
 6. Dashboards
 6.1 Creating and updating dashboards in Grafana — step by step
 6.2 Applying dashboards and alerts together
@@ -545,6 +546,23 @@ groups:
 ```
 
 Apply: `mimirtool rules sync --address=$MIMIR_URL --id=$TENANT observability/alerts/mimir/*.yaml` (or mount in Prometheus under `rule_files`). They show up in Grafana as data source rules; routing goes through Mimir's Alertmanager or through Grafana, depending on the configuration. Here the templates use `$value` (Prometheus syntax).
+
+## 5.2 Alert history
+
+Needed to review the load of the on-call (`oncall.md`, `scripts/alert_review.py`).
+
+- **Rules evaluated by Prometheus or by the Mimir ruler:** nothing to do. Each rule writes `ALERTS{alertname, alertstate, <labels>}` while it is pending or firing, and it lasts as long as the retention.
+- **Grafana-managed rules:** they do not write `ALERTS`. Grafana can write the same thing as `GRAFANA_ALERTS`:
+
+  ```ini
+  [unified_alerting.state_history]
+  enabled = true
+  backend = prometheus
+  prometheus_target_datasource_uid = <uid of the Prometheus data source>
+  ```
+
+  The target must accept remote write (in Prometheus, `--web.enable-remote-write-receiver`), and the data source must have the right "Prometheus type". The history views of the Grafana UI work only with Loki; to have both, `backend = multiple` with `primary = loki` and `secondaries = prometheus`. History starts on the day it is turned on. It changes a shared server: propose it, do not apply it.
+  Then: `alert_review.py --metric GRAFANA_ALERTS`. This path was written from the Grafana documentation; check the first report against the UI.
 
 ## 6. Dashboards
 

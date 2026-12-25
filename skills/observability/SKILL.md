@@ -1,7 +1,7 @@
 ---
 name: observability
-description: Answers questions about, designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Always use it, before answering, when the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, runbooks, incident response, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch — even in a quick or conceptual question ("what is burn rate?") — or asks to instrument code, why something does not show up in Grafana or whether a service is healthy. Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
-argument-hint: "[audit|slo|alerts|dashboard|plan|instrument|debug] [service, folder or journey]"
+description: Answers questions about, designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Always use it, before answering, when the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, noisy alerts, runbooks, incidents, postmortems, production readiness, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch — even in a quick or conceptual question ("what is burn rate?") — or asks to instrument code, why something does not show up in Grafana or whether a service is healthy. Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
+argument-hint: "[audit|slo|alerts|dashboard|plan|instrument|debug|oncall|incident|ready] [service, folder or journey]"
 ---
 
 # Observability
@@ -19,6 +19,9 @@ Act as a senior SRE: understand the system and the questions operations needs an
 | `alerts` | burn rate for each SLO, zero and the other extreme failures of each critical journey, absence, runbooks | `observability/alerts/`, `runbooks/` |
 | `dashboard` | one dashboard for every microservice, with a service selector; detail per service with SLOs; business one per flow (`dashboard business [flow]`: agrees on the flow, creates the missing metrics, generates) | `observability/dashboards/`; with your yes, the metrics in the code |
 | `plan` · `instrument` · `debug` | plan the instrumentation · write it · find out why a signal does not show up | plan · code · — |
+| `oncall` | measures the load of the on-call and says which alerts are worth it; handoff; backtest of a new page | `oncall-log.yaml` |
+| `incident` | helps during one; afterwards, postmortem, coverage of the affected flow, and the metrics and alerts it lacked | `observability/incidents/`; with your yes, metrics and alerts |
+| `ready` | says whether a service can go on call and what is missing | `readiness.yaml` |
 
 Arguments received: `$ARGUMENTS`
 
@@ -47,7 +50,9 @@ The user picks the problem to attack; you translate it into modes. People know w
 
    | Problem | Leads to |
    |---|---|
-   | too many alerts, or alerts nobody acts on | `audit` of the alerts → `slo` → `alerts` |
+   | too many alerts, or alerts nobody acts on | `oncall` → `alerts` |
+   | we had an incident, or the same one keeps coming back | `incident` → `alerts` |
+   | the service is about to go on call, or to production | `ready` |
    | customers notice the problem before we do | `slo` → `alerts` |
    | it takes too long to find the cause | `plan` → `instrument` → `dashboard` |
    | there is almost no telemetry | `plan` → `instrument` |
@@ -75,6 +80,7 @@ Every rule has a reason; understand the reason so you can apply it well in cases
    **The user says which journeys are critical**; propose the list from the code, ask and wait. Every critical journey has a metric and an alert for when it goes to zero, which the burn rate never sees (`references/critical-journeys.md`).
    **SLIs and alerts use the metric the service itself emits.** HAProxy, ingress, gateway or mesh metrics cover the whole application and only enter as an identified complement (`references/alerting.md` §5.1). If the service's metric is missing, say so and propose the instrumentation; do not replace it with the proxy's.
 6. **Every alert that wakes someone up has an owner, a runbook and a clear action.** Alerts without an action train the team to ignore alerts.
+   **Whenever an incident is mentioned, in any mode**, check whether the flow it hit has the metrics that would show it and the alerts that would announce it, and propose creating what is missing (`references/incidents.md` §4). A flow that already failed and is still blind will fail unnoticed again.
 7. **Redact PII and secrets at the source**, with the Collector as a second barrier. Telemetry is copied to many places; what leaked does not come back.
 8. **Estimate the cost before adding a signal** (new series, GB/day). The bill and the cardinality explosion show up weeks later, when going back is expensive.
 9. **Confirm that the signal really comes out.** Instrumentation nobody has seen working does not exist. Run it locally and show the metric, span or log arriving.
@@ -152,10 +158,10 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 
 ### `alerts`
 - **Typical requests:** "create alerts", "set up alerts in Grafana", "what should wake me up?".
-- **Steps:** critical journeys confirmed, each with a metric → burn rate for **each** journey SLO, latency included → for each critical journey, zero and the other extreme failures (`critical-journeys.md` §3) → valid cause alerts and absence alerts → runbooks → tests → `python scripts/lint_rules.py observability/ --summary` without errors → apply. Without SLOs per journey, say so and define them first.
-- **Read:** `alerting.md`, `critical-journeys.md`, `slo.md`, `backends/<y>.md`.
+- **Steps:** critical journeys confirmed, each with a metric → burn rate for **each** journey SLO, latency included → for each critical journey, zero and the other extreme failures (`critical-journeys.md` §3) → valid cause alerts and absence alerts → runbooks, each page with its `checks.yaml` → tests → backtest over the history, if there is access → `python scripts/lint_rules.py observability/ --summary` without errors → apply. Without SLOs per journey, say so and define them first.
+- **Read:** `alerting.md`, `critical-journeys.md`, `investigation.md`, `slo.md`, `backends/<y>.md`.
 - **Deliverable:** `observability/alerts/` (rules + `alert-rules.test.yaml`) + `observability/runbooks/`. Applied as code (default) or through `scripts/grafana_apply.py` with dry-run and confirmation. At the end, offer the drill with a real failure (`scripts/alert_drill.py`, `critical-journeys.md` §6).
-- **Checklist:** [ ] every SLO has its burn rate alerts · [ ] every critical journey alerts on zero, compared with what is expected at that time · [ ] every other failure case has an alert or a written reason · [ ] no service alert on an HAProxy/ingress/mesh metric (complement only: `signal_source: proxy` + backend filter) · [ ] every page has an owner, a runbook and an action · [ ] minimum traffic volume · [ ] "fires/does not fire" tests · [ ] each expression run on the backend, or listed as not verified (Prometheus: `backends/prometheus-grafana.md` §4.1) · [ ] dry-run shown before applying.
+- **Checklist:** [ ] every SLO has its burn rate alerts · [ ] every critical journey alerts on zero, compared with what is expected at that time · [ ] every other failure case has an alert or a written reason · [ ] no service alert on an HAProxy/ingress/mesh metric (complement only: `signal_source: proxy` + backend filter) · [ ] every page has an owner, a runbook, first checks and an action · [ ] every new page backtested, or in trial as a ticket, or a tested `failure_case` · [ ] minimum traffic volume · [ ] "fires/does not fire" tests · [ ] each expression run on the backend, or listed as not verified (Prometheus: `backends/prometheus-grafana.md` §4.1) · [ ] dry-run shown before applying.
 
 ### `dashboard`
 - **Typical requests:** "build a dashboard", "what should I put in Grafana?", "a standard dashboard for our microservices".
@@ -170,10 +176,33 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 
 ### `debug`
 - **Typical requests:** "latency went up", "why this error?", "I don't see the data in Grafana".
+- **An alert fired?** Start with `scripts/investigate.py --alert <name> --prometheus <url>`, if it has checks (`investigation.md`).
 - **Method:** SLO/standard dashboard → slice by attribute (`http.route`, `error.type`, version, region) → compare with deploys and feature flags → exemplar → trace → logs by `trace_id` → USE of the dependencies. Write explicit hypotheses, each with the signal that confirms or rules it out.
 - **Telemetry that does not show up:** test hop by hop — application → endpoint → Collector → backend → Grafana — and stop at the first that fails. Commands and how to read each answer: `backends/prometheus-grafana.md` §8.1 (hops 1–3 are valid for any backend). Run them when you have access; otherwise hand them over with the expected result. Usual causes: exporter/endpoint, `service.name`, sampling, Collector filters, temporality, translated name (`tracing.md` has the broken-trace checklist).
-- **Read:** `signals.md`, `tracing.md`, `logs.md`, `backends/<y>.md`.
+- **Read:** `signals.md`, `tracing.md`, `logs.md`, `investigation.md`, `backends/<y>.md`.
 - **Checklist:** [ ] hypotheses with evidence · [ ] cause vs symptom separated · [ ] any telemetry gap found becomes a plan item · [ ] missing telemetry: the hop where it stops, with the evidence.
+
+### `oncall`
+- **Typical requests:** "we get too many alerts", "which alerts are noise?", "prepare the handoff", "how often would this alert have fired?".
+- **Steps:** find the alert history → `python scripts/alert_review.py` → ask, for the pages that fired the most, one at a time: was it accurate, did someone have to act? → save in `oncall-log.yaml` → verdict per alert, with the evidence → propose the changes. No access to the history: hand over the command and say that nothing was measured.
+- **Read:** `oncall.md`, `alerting.md` §8.
+- **Deliverable:** the report (load per shift, verdict per alert, up to three changes) or the handoff + `observability/oncall-log.yaml`. No rule changed; with the user's yes, continue in `alerts`.
+- **Checklist:** [ ] period and share with data stated · [ ] incidents counted, not notifications · [ ] accuracy and action answered by people, never guessed · [ ] no critical journey or SLO alert deleted or downgraded · [ ] no names of people.
+
+### `incident`
+- **Typical requests:** "checkout is down", "we had an incident yesterday", "write the postmortem", "customers complained before the alert".
+- **During:** impact in one sentence → severity (`incident-policy.yaml`) → roles → live document → `investigate.py` → mitigate first, cause later. Short answers, next step first.
+- **After:** facts from the telemetry → ask what only people know, one question at a time, always including who noticed first and how long it took → **coverage of the affected flow**: metric, SLO and alert per step, and what to create (`incidents.md` §4) → causes without blame → actions with owner, priority and checkable result.
+- **Read:** `incidents.md`; `investigation.md` during; `critical-journeys.md` §3 and `metrics.md` for what is missing.
+- **Deliverable:** `observability/incidents/YYYY-MM-DD-<name>.md` + coverage table + metrics and alerts proposed; created after one yes.
+- **Checklist:** [ ] nothing invented: unknown facts asked or marked as not known · [ ] who noticed first and how long it took · [ ] every step of the flow in the coverage table · [ ] each missing metric and alert proposed with name, labels and expression · [ ] actions with owner and priority, or listed as pending · [ ] no blame, no names · [ ] system not changed and nobody messaged without a yes · [ ] `lint_rules.py` without `INC-*` errors, or the pending ones listed.
+
+### `ready`
+- **Typical requests:** "can this go to production?", "is this service ready for on-call?", "we are taking over this service".
+- **Steps:** `python scripts/readiness.py observability/ --service <name>` → ask the team what no file shows, one question at a time → save in `readiness.yaml` with date and evidence → run again → result and what is missing, in order.
+- **Read:** `readiness.md`.
+- **Deliverable:** the result (`READY`, `READY WITH RISKS`, `NOT READY`), the table and the mode that solves each item + `observability/readiness.yaml`. Creates none of the missing artifacts without being asked.
+- **Checklist:** [ ] nothing answered for the team · [ ] not verified never reported as OK · [ ] each risk with a reason, an owner and a date · [ ] what the script does not see said in one line.
 
 ## Reference map
 
@@ -190,7 +219,11 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 | Which business flows to watch, brainstorm, metrics they need | `references/business-flows.md` |
 | SLI/SLO/error budget | `references/slo.md` |
 | Alerts and runbooks | `references/alerting.md` |
-| On-call, severity, routing, incidents | `references/alerting.md` §2, §7, §9 and §16 |
+| Noise, on-call load, handoff, backtest of a new page | `references/oncall.md` |
+| First checks of an alert as queries | `references/investigation.md` |
+| Incident mentioned, postmortem, coverage of the affected flow | `references/incidents.md` |
+| Going to production or on call | `references/readiness.md` |
+| Severity, routing, escalation | `references/alerting.md` §2, §7 and §9 |
 | Dashboards | `references/dashboards.md` |
 | OTel Collector | `references/collector.md` |
 | Cost, cardinality, retention | `references/cost-and-cardinality.md` |
@@ -215,6 +248,10 @@ The files in `templates/` are models: copy them into the project and fill them i
    ├── business-flows.yaml    # confirmed by the user (source of the business metrics and dashboards)
    ├── attributes.yaml        # attribute catalog (read by lint_metrics.py)
    ├── budget.yaml            # cardinality budget (read by lint_metrics.py)
+   ├── oncall-log.yaml        # was each alert accurate, did someone act (read by alert_review.py)
+   ├── incident-policy.yaml   # severities, confirmed by the user
+   ├── readiness.yaml         # answers of the team (read by readiness.py)
+   ├── incidents/YYYY-MM-DD-<name>.md
    ├── audits/YYYY-MM-DD.md
    ├── slo/  alerts/  runbooks/
    ├── dashboards/            # shared/ (every microservice); <service>.dashboard.yaml + grafana/; business/
@@ -240,15 +277,22 @@ The files in `templates/` are models: copy them into the project and fill them i
 | `dashboard.yaml` | `observability/dashboards/<service>.dashboard.yaml` (input of `gen_dashboard.py`) | `dashboard` with Grafana + Prometheus/Mimir |
 | `business-dashboard.yaml`, `grafana-business-dashboard.json` | `observability/dashboards/business/<journey>.dashboard.yaml` (input of `gen_dashboard.py`) and its `grafana/` | `dashboard` of a business flow, after its metrics |
 | `shared-dashboards/` (`otel`, `micrometer`) | `observability/dashboards/shared/` | `dashboard` for every microservice: list of services + `$service` (ready to import) |
-| `runbook.md` | `observability/runbooks/<alert>.md` | every alert |
+| `runbook.md`, `runbook.checks.yaml` | `observability/runbooks/<alert>.md` and, for each page, `<alert>.checks.yaml` | every alert |
+| `oncall-log.yaml`, `oncall-handoff.md` | `observability/oncall-log.yaml`; the handoff goes to whoever takes the next shift | `oncall` |
+| `incident-policy.yaml`, `incident.md`, `postmortem.md` | `observability/incident-policy.yaml`, `observability/incidents/` | `incident` |
+| `readiness.yaml` | `observability/readiness.yaml` | `ready` |
 | `otel-collector.yaml`, `otel-collector-gateway.yaml`, `docker-compose.observability.yaml` | `observability/collector/` | Collector and local verification |
 | `audit-report.md` | `observability/audits/YYYY-MM-DD.md` | `audit` |
 
 Scripts (Python 3.9+ standard library only; they use PyYAML if installed):
 
 - `python scripts/lint_metrics.py observability/metrics.yaml` — names, units, buckets, attributes (catalog) and series budget. `--scan src/ --inventory` sweeps the code and prints one row per metric with every tag and its verdict; `UNRESOLVED` means the scan could not read a name or tag, so check it by hand. `--exposition <file or URL of /metrics>` validates what the application really exports, including library metrics (Spring, Feign, JDBC) and the **required tags that are missing** (`ATR-05`); pass `--scrape-labels job,env` with the labels the scrape adds. Exits with 1 if there is an error.
-- `python scripts/lint_rules.py observability/ --summary` — SLOs, alerts and dashboards (Grafana JSON): SLO for the whole service, SLI or alert based on the proxy, SLO without a burn rate, alert without runbook/owner, critical entry point without an SLO, critical journey without a metric, a zero alert or an alert for an extreme failure, panel on the proxy (DSH-07), RED per endpoint missing (DSH-08). Accepts any folder (`monitoring/`, `k8s/`…). Exits with 1 if there is an error.
+- `python scripts/lint_rules.py observability/ --summary` — SLOs, alerts and dashboards (Grafana JSON): SLO for the whole service, SLI or alert based on the proxy, SLO without a burn rate, alert without runbook/owner, critical entry point without an SLO, critical journey without a metric, a zero alert or an alert for an extreme failure, panel on the proxy (DSH-07), RED per endpoint missing (DSH-08), page without checks (ALR-17), postmortem without owned actions (INC-01, INC-02). Accepts any folder (`monitoring/`, `k8s/`…). Exits with 1 if there is an error.
 - `python scripts/alert_drill.py --alert <name> --inject <cmd> --restore <cmd>` — causes a real failure in a local or test environment and checks that the alert fires, reaches Alertmanager and turns off. **Dry-run by default**; `--apply` only after showing the commands and receiving confirmation, never in production. Always restores.
+- `python scripts/alert_review.py --prometheus <url> --rules observability/ --log observability/oncall-log.yaml` — reads the alert history: incidents per shift, verdict per alert. `--handoff 12h` prepares the handoff; `--backtest observability/alerts` counts how often the rules would have fired; `--from <file>` reads a saved answer of the API. Read-only; exits with 1 if a shift is above the limit, 2 if nothing could be measured.
+- `python scripts/investigate.py --alert <name> --prometheus <url> [--at <moment>]` — runs the first checks of the alert and shows which hypotheses match. Read-only: the action of each check is text. `--validate <folder>` checks only the files.
+- `python scripts/readiness.py observability/ --service <name>` — readiness for on-call, from the lints and the team's answers. Exits with 1 if not ready.
+  The first two read Prometheus-compatible APIs; the token goes in `PROMETHEUS_TOKEN`, never in the command.
 - `python scripts/grafana_apply.py --path observability/` — **dry-run by default**: shows CREATE/UPDATE/UNCHANGED/CONFLICT for folders, dashboards, templates, contact points and rules, in the right order. Only run with `--apply` after showing the dry-run and receiving explicit confirmation; staging before production. `--include-policies` only if the file owns the notification policy tree (it is replaced entirely). `--force` overwrites dashboards edited in the UI — ask for specific confirmation.
 - `python scripts/gen_dashboard.py observability/dashboards/<service>.dashboard.yaml` — generates the standard service dashboard (`dashboards/grafana/<uid>.json`) with the **Grafana Foundation SDK**, from the YAML and the OpenSLO SLOs. RED per endpoint inbound, per consumer and per client (`convention: otel | micrometer`, `kind: feign`), with ready-made `runtime: jvm` and `kubernetes` blocks. `kind: shared` generates the two dashboards that serve every microservice; `kind: business`, the one of a business journey (volume, funnel, refusals, value, SLO status). Refuses proxy metrics and queries without the service filter (DSH-07); warns about DSH-01/04/06/08 and MET-03. `--metrics <file or URL>` checks that metrics and labels exist; `--scan <src>` finds Feign clients left out. `--check` (CI) exits with 1 if the versioned JSON is out of date. **Exception to the standard library rule:** requires Python ≥ 3.11 and `pip install 'grafana-foundation-sdk~=0.0.22'` — always with the pinned version: without it, pip installs an old release with an epoch (e.g. `1769699998!10.1.0`, for Grafana 10.1). Without the SDK, use `grafana-dashboard.json` as the base.
 - Script tests: `python3 -m unittest discover -s scripts/tests` (the dashboard generation ones are skipped without the SDK).
@@ -259,6 +303,7 @@ Scripts (Python 3.9+ standard library only; they use PyYAML if installed):
 - How to verify (command + what should appear) and what was actually verified.
 - Pending decisions for the user.
 - In `audit`: the report summary (count by severity + top 3).
+- If an incident was mentioned: whether the affected flow is covered, and the metrics and alerts to create.
 
 Artifacts (alerts, runbooks) follow the project's language; when in doubt, English. The conversation follows the user's language.
 

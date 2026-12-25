@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: java-readiness-gaps
+expected_outcome: |
+  Answers NOT READY, with evidence: the order-confirmation SLO has no burn rate alert, no journey has a zero alert, and the only runbook is a
+  template that nobody filled in. Says that the schedule, the test page, the rollback and the drill were not verified, and asks about them instead of
+  answering for the team. Creates none of the missing artifacts.
+context:
+  scaffold_script: place-files.sh

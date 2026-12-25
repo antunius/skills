@@ -1,0 +1,35 @@
+# When something is an incident, and what each severity requires. Copy to observability/incident-policy.yaml.
+# The severities below are a PROPOSAL: show them to the user with the project's journeys, adjust, and only then set
+# confirmed: true. References: references/incidents.md §1
+
+confirmed: false
+
+# Declare when ANY of these is true. Declaring early is cheap: an incident can be closed in five minutes.
+declare_when:
+  - a critical journey is affected
+  - more than one team is needed
+  - 30 minutes of investigation without a cause
+
+severities:
+  SEV1:
+    when: a critical journey does not work for most users, or data is being lost or leaked
+    examples: [checkout stopped, every payment failing]
+    respond_within: 5m
+    update_every: 30m
+    postmortem: required
+  SEV2:
+    when: a critical journey is degraded or fails for part of the users, or the workaround is manual
+    examples: [checkout slow, one payment method failing]
+    respond_within: 15m
+    update_every: 1h
+    postmortem: required
+  SEV3:
+    when: no critical journey is affected, but someone has to act today
+    examples: [nightly report late, DLQ receiving messages]
+    respond_within: next working day
+    update_every: when it changes
+    postmortem: short            # what happened, detection and actions
+
+channels:
+  incident: <where the people solving it talk>
+  status: <where the rest of the company and the customers are told, and who publishes>
