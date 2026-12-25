@@ -1,0 +1,72 @@
+# Grafana data sources, linked to each other: metric → trace → logs, and back (file provisioning).
+# Copy to observability/datasources/grafana-datasources.yaml and mount in provisioning/datasources/.
+# Step by step and how to check each link: references/backends/prometheus-grafana.md, section 3.1.
+#
+# - Fixed UIDs: dashboards, alert rules and the links below point to them. If the Grafana already has data
+#   sources, use THEIR UIDs (GET /api/datasources) instead of creating duplicates.
+# - "$$" is an escaped "$": with a single one, Grafana replaces the variable with an environment variable (empty).
+# - Assumes OTLP logs in Loki 3 (service_name is a label, trace_id is structured metadata). For JSON logs, see the
+#   commented options.
+# - Credentials only through environment variables, in secureJsonData.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus                 # also for Mimir
+    access: proxy
+    url: $PROMETHEUS_URL
+    jsonData:
+      httpMethod: POST
+      timeInterval: 30s              # = scrape/export interval; $__rate_interval is computed from it
+      exemplarTraceIdDestinations:   # metric → trace: the exemplar dot on the panel opens the trace
+        - name: trace_id             # label of the exemplar
+          datasourceUid: tempo
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: $LOKI_URL
+    jsonData:
+      derivedFields:                 # log → trace
+        - name: trace
+          matcherType: label         # reads the label / structured metadata, not the text of the line
+          matcherRegex: trace_id
+          # JSON on the line instead of OTLP: remove matcherType and use
+          # matcherRegex: '"trace_id":\s*"(\w+)"'
+          datasourceUid: tempo
+          url: $${__value.raw}
+          urlDisplayLabel: Open trace
+
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: $TEMPO_URL
+    jsonData:
+      tracesToLogsV2:                # trace → logs of that trace, in that service
+        datasourceUid: loki
+        spanStartTimeShift: -5m      # tolerance around the span: clocks and log delivery are not exact
+        spanEndTimeShift: 5m
+        customQuery: true
+        query: '{service_name="$${__span.tags["service.name"]}"} | trace_id="$${__trace.traceId}"'
+        # JSON on the line: '{service_name="…"} | json | trace_id="$${__trace.traceId}"'
+      tracesToMetrics:               # trace → RED of the same route
+        datasourceUid: prometheus
+        spanStartTimeShift: -30m
+        spanEndTimeShift: 30m
+        tags:                        # span/resource attribute → metric label; becomes $__tags
+          - key: service.name
+            value: job               # with service.namespace, job is "<namespace>/<name>": use another label
+          - key: http.route
+            value: http_route
+        queries:
+          - name: Request rate
+            query: sum(rate(http_server_request_duration_seconds_count{$$__tags}[5m]))
+          - name: p95 latency
+            query: histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket{$$__tags}[5m])))
+      # Service map: only if Tempo's metrics-generator writes traces_service_graph_* to this Prometheus.
+      # serviceMap:
+      #   datasourceUid: prometheus

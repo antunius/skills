@@ -203,6 +203,8 @@ The Collector exposes its own metrics (by default on `:8888`, Prometheus format;
 - **size and capacity of the sending queue**;
 - data dropped by processors.
 
+To find out where data is being lost, compare accepted with sent: `backends/prometheus-grafana.md` §8.1, hop 3 (valid for any backend).
+
 `health_check` extension for liveness/readiness. **Alert when the Collector is dropping data** or its queue is close to capacity (ticket; page if it is the only path for SLO data).
 
 ## 11. Security
