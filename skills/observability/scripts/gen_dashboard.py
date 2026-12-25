@@ -18,6 +18,9 @@ Grafana 10.1) that pip considers "newer". YAML validation and query linting do n
 microservice without a YAML per service: one with a $service variable and the list of all services
 (references/dashboards.md, section 2.1).
 
+'kind: business' (templates/business-dashboard.yaml) generates the business dashboard of one journey: volume, funnel,
+refusals by reason, value and status of the SLOs, with links to the services (references/dashboards.md, section 7).
+
 Rows generated for one service (references/dashboards.md, section 2): Health (strip + versions + one table with every
 SLO + burn rate) → Inbound (service: traffic, errors by type with 4xx, p50/p95/p99; per endpoint: one table, errors and p99 over time;
 heatmap) → Consumers ('consumers': table + lag) → Outbound (one table per client, critical ones first) → Saturation
@@ -29,7 +32,7 @@ deploy annotations (tags deploy + service) and links at the top.
 override them (metric, endpoint_labels, error_match). A Feign client is 'kind: feign'.
 
 Technical signals only: a free panel with a metric that looks like a business one raises warning DSH-06 (the business
-dashboard is separate; references/dashboards.md §7). Your own technical prefixes: YAML field 'technical_prefixes'.
+dashboard is separate, 'kind: business'; references/dashboards.md §7). Your own technical prefixes: YAML field 'technical_prefixes'.
 Proxy metrics (HAProxy, NGINX, Envoy, Istio, ALB) and queries that do not filter the service are errors (DSH-07).
 
 With the application running, check that every metric and label exists; and that no Feign client was left out:
@@ -48,6 +51,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import business_presets as business  # noqa: E402
 import dashboard_presets as presets  # noqa: E402
 import lint_metrics  # noqa: E402
 import lint_rules  # noqa: E402
@@ -139,6 +143,8 @@ class Slo:
     window: str
     good: str
     total: str
+    service: str = ""
+    journey: str = ""
 
 
 @dataclass
@@ -292,7 +298,10 @@ def load_config(path: str) -> Dict[str, Any]:
         cfg = obs_yaml.load(fh.read())
     if is_shared(cfg):
         cfg = shared_config(cfg)
-    errors = validate(cfg)
+    errors = business.validate(cfg) if is_business(cfg) else validate(cfg)
+    if is_business(cfg):
+        for i, p in enumerate(cfg.get("panels") or []):
+            errors.extend(_validate_panel(p, f"panels[{i}]"))
     if errors:
         raise ConfigError("; ".join(errors))
     return cfg
@@ -300,6 +309,10 @@ def load_config(path: str) -> Dict[str, Any]:
 
 def is_shared(cfg: Any) -> bool:
     return isinstance(cfg, dict) and cfg.get("kind") == "shared"
+
+
+def is_business(cfg: Any) -> bool:
+    return isinstance(cfg, dict) and cfg.get("kind") == "business"
 
 
 # Health checks and scrapes would dominate the rate of a quiet service
@@ -366,6 +379,8 @@ def load_slos(paths: List[str]) -> Tuple[List[Slo], List[str]]:
                 window=str(windows[0].get("duration") or "28d"),
                 good=" ".join(str(good).split()),
                 total=" ".join(str(total).split()),
+                service=str(spec.get("service") or ""),
+                journey=str((meta.get("annotations") or {}).get("observability/journey") or ""),
             ))
     return slos, warnings
 
@@ -374,7 +389,9 @@ def load_slos(paths: List[str]) -> Tuple[List[Slo], List[str]]:
 
 
 def selector(cfg: Dict[str, Any], extra: str = "") -> str:
-    parts = [str(cfg["selector"]).strip(), f'{cfg["env_label"]}="$env"']
+    parts = [str(cfg.get("selector") or "").strip(), f'{cfg["env_label"]}="$env"']
+    if is_business(cfg):
+        return business.selector(cfg, {"match": extra})
     if cfg.get("version_label"):
         parts.append(f'{cfg["version_label"]}=~"$version"')
     if extra:
@@ -537,6 +554,8 @@ def business_warnings(cfg: Dict[str, Any]) -> List[str]:
     technical_prefixes from the YAML) or ends in a technical unit (_seconds, _bytes, _ratio). The rest
     (e.g. checkout_orders_created_total, auth_logins_total) raises a warning: it goes in the business dashboard.
     """
+    if is_business(cfg):
+        return technical_warnings(cfg)
     extra = tuple(str(x) for x in (cfg.get("technical_prefixes") or []))
     prefixes = TECHNICAL_PREFIXES + extra
     warnings = []
@@ -560,8 +579,34 @@ def business_warnings(cfg: Dict[str, Any]) -> List[str]:
     return warnings
 
 
+def technical_warnings(cfg: Dict[str, Any]) -> List[str]:
+    """DSH-06, the other way around: a technical metric in the business dashboard."""
+    used = [(name, metric) for name, metric, _ in business.series(cfg)]
+    used += [(p.get("title"), m) for p in cfg.get("panels") or [] for e in panel_exprs(p)
+             for m in METRIC_REF.findall(e.replace("{{selector}}", ""))]
+    return [f"DSH-06: '{name}' uses {metric}, a technical metric. Count the business fact in the code (metrics.md §8), or "
+            "leave it in the service dashboard" for metric, name in {m: n for n, m in reversed(used)}.items() if metric.startswith(TECHNICAL_PREFIXES)]
+
+
+def missing_business(cfg: Dict[str, Any], exposition: str) -> List[str]:
+    families, out = lint_metrics.parse_exposition(exposition), []
+    for name, metric, labels in business.series(cfg):
+        family = families.get(metric) or families.get(re.sub(r"_count$", "", metric))
+        if family is None:
+            out.append(f"{name}: {metric} is not exported (no event yet, or not instrumented: metrics.md §8)")
+            continue
+        absent = [x for x in labels if not any(x in one for one in family.series)]
+        if absent:
+            out.append(f"{name}: {metric} has no label {', '.join(absent)}; it has {', '.join(sorted(family.series[0])) or 'none'}")
+    if cfg.get("value") and f"{cfg['value']['metric']}_bucket" not in exposition:
+        out.append(f"{cfg['value']['name']}: {cfg['value']['metric']} has no buckets: without a histogram there is no median (MET-10)")
+    return out
+
+
 def missing_series(cfg: Dict[str, Any], exposition: str) -> List[str]:
     """What the dashboard queries and the application does not export (a panel that would be born empty)."""
+    if is_business(cfg):
+        return missing_business(cfg, exposition)
     families = lint_metrics.parse_exposition(exposition)
     out = []
     entries: List[Tuple[str, Any, str]] = [("inbound", None, "")] if cfg.get("inbound") is not None else []
@@ -691,7 +736,7 @@ class _Kit:
             .datasource(self.ds).span(w).height(h)
 
     def ts(self, title, desc, unit, queries, w=12, steps=None, line=False, h=9, no_data="", styles=None, bars=False,
-           by_query=None):
+           by_query=None, stack=False):
         """styles: {series name: {property: value}}, e.g. the dashed reference line of last week. by_query: the same, by refId."""
         cb, common, dm = self.sdk["cb"], self.sdk["common"], self.sdk["dm"]
         p = self.sdk["timeseries"].Panel().legend(
@@ -704,7 +749,9 @@ class _Kit:
                 cb.StackingConfig().mode(common.StackingMode.NORMAL)).color_scheme(
                 self.sdk["dashboard"].FieldColor().mode(dm.FieldColorModeId.SHADES).fixed_color("red"))
         else:
-            p = p.fill_opacity(8).gradient_mode(common.GraphGradientMode.OPACITY)
+            p = p.fill_opacity(35 if stack else 8).gradient_mode(common.GraphGradientMode.OPACITY)
+        if stack:
+            p = p.stacking(cb.StackingConfig().mode(common.StackingMode.NORMAL))
         for name, props in (styles or {}).items():
             p = p.override_by_name(name, [dm.DynamicConfigValue(id_val=k, value=v) for k, v in props.items()])
         for ref, props in (by_query or {}).items():
@@ -731,23 +778,26 @@ class _Kit:
             p = getattr(p, k)(v)
         return self.finish(p, title, desc, unit, w, h, no_data)
 
-    def strip(self, title, desc, items, h=4, no_data=""):
-        """One panel with the numbers that are read together. items: (name, query, unit, thresholds or None)."""
+    def strip(self, title, desc, items, h=4, no_data="", instant=False, extra=None):
+        """One panel with the numbers that are read together. items: (name, query, unit, thresholds or None).
+        instant: one value for the whole period, without a trend. extra: {name: {property: value}}."""
         common, dm, cb = self.sdk["common"], self.sdk["dm"], self.sdk["cb"]
         p = self.sdk["stat"].Panel().reduce_options(cb.ReduceDataOptions().calcs(["lastNotNull"]).values(False)) \
-            .color_mode(common.BigValueColorMode.BACKGROUND).graph_mode(common.BigValueGraphMode.AREA) \
+            .color_mode(common.BigValueColorMode.BACKGROUND).graph_mode(
+                common.BigValueGraphMode.NONE if instant else common.BigValueGraphMode.AREA) \
             .justify_mode(common.BigValueJustifyMode.CENTER).text_mode(common.BigValueTextMode.VALUE_AND_NAME) \
             .orientation(common.VizOrientation.VERTICAL)
         for i, (name, expr, unit, steps) in enumerate(items):
-            p = p.with_target(self.q(expr, name, chr(65 + i)))
+            target = self.q(expr, name, chr(65 + i))
+            p = p.with_target(target.instant() if instant else target)
             p = p.override_by_name(name, [dm.DynamicConfigValue(id_val=k, value=v)
-                                          for k, v in {"unit": unit, **self.whole(unit), **self.colors(steps)}.items()])
+                                          for k, v in {"unit": unit, **self.whole(unit), **self.colors(steps), **(extra or {}).get(name, {})}.items()])
         return self.finish(p, title, desc, "short", 24, h, no_data)
 
     @staticmethod
     def whole(unit: str) -> Dict[str, int]:
         """Counts have no decimals: increase() extrapolates and would show 2.02 restarts."""
-        return {"decimals": 0} if unit == "short" else {}
+        return {"decimals": 0} if unit in ("short", "locale") else {}
 
     @staticmethod
     def colors(steps) -> Dict[str, Any]:
@@ -757,10 +807,11 @@ class _Kit:
         return {"mappings": NO_VALUE, "color": {"mode": "thresholds"},
                 "thresholds": {"mode": "absolute", "steps": [{"value": v, "color": c} for v, c in steps]}}
 
-    def grid(self, title, desc, key: str, columns, w=24, h=8, no_data="", sort="", key_props=None, instant=()):
+    def grid(self, title, desc, key: str, columns, w=24, h=8, no_data="", sort="", key_props=None, instant=(),
+             gauges=(), desc_sort=True):
         """One table row per endpoint, pod, SLO or service. columns: (name, query, unit, thresholds or None).
         Each cell has the value and its trend; those in 'instant' have only the value, in the color of the threshold
-        (Grafana draws a sparkline in gray when the color comes from thresholds)."""
+        (Grafana draws a sparkline in gray when the color comes from thresholds). 'gauges': proportions drawn as a bar."""
         dm, cb = self.sdk["dm"], self.sdk["cb"]
         p, trends, renames = self.sdk["table"].Panel(), {}, {}
         for i, (name, expr, unit, steps) in enumerate(columns):
@@ -769,6 +820,8 @@ class _Kit:
                 p = p.with_target(self.table_q(expr, ref=ref))
                 renames[f"Value #{ref}"] = name
                 cell = {"type": "color-background", "mode": "basic"} if steps else {"type": "auto"}
+                if name in gauges:
+                    cell = {"type": "gauge", "mode": "basic", "valueDisplayMode": "text"}
             else:
                 p = p.with_target(self.q(expr, ref=ref))
                 trends[ref] = {"stat": "lastNotNull"}
@@ -776,7 +829,8 @@ class _Kit:
                 cell = {"type": "sparkline", "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 1,
                         "fillOpacity": 18, "gradientMode": "opacity", "showPoints": "never", "hideValue": name.endswith(" trend")}
             p = p.override_by_name(name, [dm.DynamicConfigValue(id_val=k, value=v) for k, v in {
-                "unit": unit, **({"custom.width": max(100, 8 * len(name) + 32)} if name in instant else {"custom.minWidth": 110}), "custom.cellOptions": cell,
+                "unit": unit, **({"custom.minWidth": 220, "min": 0, "max": 1} if name in gauges else
+                                 {"custom.width": max(100, 8 * len(name) + 32)} if name in instant else {"custom.minWidth": 110}), "custom.cellOptions": cell,
                 **self.whole(unit), **self.colors(steps)}.items()])
         order = [key, *renames]
         if len(instant) == 1:           # Grafana only numbers the value when there is more than one table query
@@ -799,7 +853,7 @@ class _Kit:
         p = p.override_by_name(key.capitalize(), [dm.DynamicConfigValue(id_val=k, value=v) for k, v in {
             "custom.minWidth": 190, **(key_props or {})}.items()])
         if sort:
-            p = p.sort_by([cb.TableSortByFieldState().display_name(sort).desc(True)])
+            p = p.sort_by([cb.TableSortByFieldState().display_name(sort).desc(desc_sort)])
         return self.finish(p, title, desc, "short", w, h, no_data)
 
     def red_grid(self, title, desc, queries: Dict[str, str], sig: Signal, limit=None, key="endpoint", **extra):
@@ -1206,6 +1260,159 @@ def build_overview(cfg: Dict[str, Any]) -> Result:
     return Result(out, kit.warnings)
 
 
+def build_business(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
+    """Is the journey working for the business? One dashboard per journey, for product (references/dashboards.md §7)."""
+    kit = _Kit(cfg)
+    D, dm, common, q, ts = kit.sdk["dashboard"], kit.sdk["dm"], kit.sdk["common"], kit.q, kit.ts
+    journey, services = str(cfg["journey"]), [str(x) for x in cfg.get("services") or []]
+    title = journey.replace("-", " ").capitalize()
+    question = cfg.get("question") or f"Is {title.lower()} working for the business?"
+    d = (D.Dashboard(cfg.get("title") or f"{title} — business")
+         .uid(cfg.get("uid") or f"{journey}-business")
+         .description(f"Question: {question} · Audience: {cfg.get('audience') or 'product, business'} · Owner: {cfg['owner']} · "
+                      "Generated by scripts/gen_dashboard.py — edit the YAML, not the UI.")
+         .tags(["business", journey, "managed-by-code"]).timezone("browser").time("now-24h", "now").refresh("5m")
+         .tooltip(dm.DashboardCursorSync.CROSSHAIR))
+    for service in services or [""]:
+        d = d.annotation(D.AnnotationQuery().name(f"Deploys {service}" if len(services) > 1 else "Deploys")
+                         .datasource(common.DataSourceRef(type_val="grafana", uid="-- Grafana --"))
+                         .enable(True).icon_color("blue").target(_TagsQuery([x for x in ("deploy", service) if x])))
+    d = kit.with_variables(d, cfg)
+    first, last = cfg["steps"][0], cfg["steps"][-1]
+    if cfg.get("region_label"):
+        d = d.with_variable(
+            D.QueryVariable("region").label("Region").datasource(kit.ds)
+            .query(f'label_values({first["metric"]}{{{cfg["env_label"]}="$env"}}, {cfg["region_label"]})')
+            .refresh(dm.VariableRefresh.ON_TIME_RANGE_CHANGED).include_all(True).all_value(".*").multi(True)
+            .current(dm.VariableOption(text="All", value="$__all")))
+    service_url = str(cfg.get("service_url") or "/d/{service}-overview")
+    for service in services:
+        d = d.link(_dashboard_link(D, dm, f"Service — {service}", service_url.replace("{service}", service)))
+    for link in cfg.get("links") or []:
+        d = d.link(D.DashboardLink(str(link["title"])).type(dm.DashboardLinkType.LINK)
+                   .url(str(link["url"])).target_blank(True).keep_time(True))
+
+    done, value, refusals = business.Counter(cfg, last), cfg.get("value"), cfg.get("refusals") or []
+    target = cfg.get("conversion_target")
+    target_steps = [(None, "red"), (float(target), "green")] if target else None
+    funnel = len(cfg["steps"]) > 1
+    past = {"custom.lineStyle": {"fill": "dash", "dash": [6, 6]}, "custom.fillOpacity": 0, "custom.lineWidth": 1,
+            "color": {"mode": "fixed", "fixedColor": "gray"}}
+    blue = {"color": {"mode": "fixed", "fixedColor": "blue"}}
+
+    items = [(last["name"], done.period(), "locale", None),
+             ("Against last week", done.change(), "percentunit", business.FALLING)]
+    if funnel:
+        items += [("Conversion", business.conversion_of_period(cfg), "percentunit", target_steps),
+                  # the average of the day hides a drop that has just started
+                  (f"Conversion, last {done.window}", business.conversion(cfg), "percentunit", target_steps)]
+    if value:
+        money = business.Counter(cfg, value, "_sum")
+        if value.get("total"):
+            items.append((str(value["total"]), money.period(), value["unit"], None))
+        items.append((f"{value['name']} (median)", business.quantile(cfg, 0.5, "$__range"), value["unit"], None))
+    for x in refusals:
+        items.append((x["name"], f"{business.Counter(cfg, x).period()} / {business.attempts(cfg, x).period()}", "percentunit", None))
+    d = d.with_row(kit.row("Summary"))
+    d = d.with_panel(kit.strip(
+        "In the period", "Totals of the period chosen at the top, against the same period of last week. From telemetry, so "
+        "approximate: not for accounting.", items, h=5, instant=True,
+        no_data="No business metric in this environment: see references/metrics.md §8"))
+
+    d = d.with_row(kit.row("Volume and conversion"))
+    d = d.with_panel(ts(
+        f"{last['name']} per hour, now and last week", "Drop against last week while people keep starting = something in the "
+        "journey; both dropping = fewer people arriving.", business.PER_HOUR,
+        [q(done.hourly(), "now"), q(done.hourly(ago="1w"), "last week", "B")], w=12 if funnel else 24, h=10,
+        styles={"now": blue, "last week": past}, no_data=f"No {last['metric']} in this environment"))
+    if funnel:
+        d = d.with_panel(ts(
+            "Conversion, now and last week", f"{last['name']} ÷ {first['name']}. A drop right after a deploy (blue annotation) "
+            "= look at the service. The two are counted in the same hour, not per person: a slow journey shifts it.",
+            "percentunit", [q(business.conversion(cfg), "now"), q(business.conversion(cfg, "1w"), "last week", "B")], w=12, h=10,
+            steps=target_steps, line=bool(target_steps), styles={"now": blue, "last week": past},
+            no_data="Needs the first and the last step"))
+        f = business.funnel(cfg)
+        d = d.with_panel(kit.grid(
+            "Funnel", "The step with the lowest share of the previous one is where people are lost. Above 100% = the step is "
+            "counted more than once, or people enter in the middle.", "step", [
+                ("Total", f["total"], "locale", None), ("Of the first", f["of_first"], "percentunit", None),
+                ("Of the previous", f["of_previous"], "percentunit", None),
+                ("Against last week", f["change"], "percentunit", business.FALLING), ("Per hour", f["trend"], business.PER_HOUR, None)],
+            h=3 + len(cfg["steps"]), sort="Step", desc_sort=False, instant=("Total", "Of the first", "Of the previous", "Against last week"),
+            gauges=("Of the first",), no_data="No step is exported in this environment"))
+
+    if refusals:
+        d = d.with_row(kit.row("Refusals by reason"))
+    for x in refusals:
+        c, of, by = business.Counter(cfg, x), business.attempts(cfg, x), str(x["by"])
+        none = f"None in the period, or {x['metric']} is not exported"
+        d = d.with_panel(ts(
+            f"{x['name']}, share by reason", "It is a result of the business, not an error of the service. One reason growing "
+            "alone = a partner or a rule that changed.", "percentunit",
+            [q(f"topk(10, {c.rate(by)} / on () group_left () {of.rate()})", f"{{{{{by}}}}}")], w=12, no_data=none, stack=True))
+        d = d.with_panel(kit.grid(
+            f"{x['name']} by reason", "Most frequent first.", by, [
+                ("Total", c.period(by), "locale", None),
+                ("Of the attempts", f"{c.period(by)} / on () group_left () {of.period()}", "percentunit", None),
+                ("Against last week", c.change(by), "percentunit", None), ("Per hour", c.hourly(by), business.PER_HOUR, None)],
+            w=12, h=9, sort="Total", instant=("Total", "Of the attempts", "Against last week"),
+            key_props={"displayName": "Reason", "custom.minWidth": 130}, no_data=none))
+
+    segments = cfg.get("breakdowns") or []
+    if value or segments:
+        d = d.with_row(kit.row("Value and segments"))
+    if value:
+        none = f"No {value['metric']}: it has to be a histogram"
+        if value.get("total"):
+            d = d.with_panel(ts(
+                f"{value['total']} per hour, now and last week", "Falling with a stable volume = people are buying less each "
+                "time.", value["unit"], [q(money.hourly(), "now"), q(money.hourly(ago="1w"), "last week", "B")], w=12,
+                styles={"now": blue, "last week": past}, no_data=none))
+        d = d.with_panel(ts(
+            value["name"], "Median = the common case; p95 = the largest ones. A jump = wrong price, promotion or fraud.",
+            value["unit"], [q(business.quantile(cfg, 0.5, done.window), "median"), q(business.quantile(cfg, 0.95, done.window), "p95", "B")],
+            w=12, no_data=none, styles={"median": blue, "p95": {"color": {"mode": "fixed", "fixedColor": "purple"}}}))
+    half = (2 if value and value.get("total") else 1 if value else 0) % 2
+    for i, x in enumerate(segments):
+        by = str(x["by"])
+        d = d.with_panel(kit.grid(
+            f"{last['name']} by {x['name'].lower()}", "One segment falling alone = its partner, channel or rule.", by, [
+                ("Total", done.period(by), "locale", None),
+                ("Share", f"{done.period(by)} / on () group_left () {done.period()}", "percentunit", None),
+                ("Against last week", done.change(by), "percentunit", business.FALLING), ("Per hour", done.hourly(by), business.PER_HOUR, None)],
+            # two per line; the one left alone takes the whole line
+            w=24 if i == len(segments) - 1 and (half + i) % 2 == 0 else 12, sort="Total",
+            instant=("Total", "Share", "Against last week"), key_props={"displayName": x["name"], "custom.minWidth": 130},
+            no_data=f"No {last['metric']} with the label {by}"))
+
+    slos = [x for x in slos if x.journey in ("", journey)]        # the folder has the SLOs of every journey
+    if slos:
+        d = d.with_row(kit.row("Technical status"))
+        d = d.with_panel(kit.strip(
+            "Journey SLOs", "At risk or exhausted = the technical side is failing more than agreed: click to open the service. "
+            "Green here with a drop above = the cause is not technical.",
+            [(x.title, slo_queries(x)["budget"], "percentunit", [(None, "red"), (0, "orange"), (0.25, "green")]) for x in slos],
+            instant=True, no_data="No SLO data", extra={x.title: {
+                "mappings": NO_VALUE + business.SLO_STATUS,
+                **({"links": [{"title": f"Open {x.service}", "targetBlank": False,
+                               "url": service_url.replace("{service}", x.service) + ("&" if "?" in service_url else "?")
+                               + "var-env=$env&${__url_time_range}"}]} if x.service else {})} for x in slos}))
+    elif cfg.get("slos"):
+        kit.warnings.append(f"no usable SLO with observability/journey: {journey} — status row omitted")
+    if cfg.get("panels"):
+        d = d.with_row(kit.row("Specific"))
+        for p in cfg["panels"]:
+            d = d.with_panel(kit.free(p, cfg))
+    if not services:
+        kit.warnings.append("no 'services': the dashboard has no link to the technical side")
+    if kit.panel_count > MAX_PANELS:
+        kit.warnings.append(f"DSH-01: {kit.panel_count} panels (maximum ~{MAX_PANELS}); one journey per dashboard")
+    out = json.loads(json.dumps(d.build(), cls=kit.sdk["JSONEncoder"]))
+    _strip_placement(out)
+    return Result(out, kit.warnings)
+
+
 class _TagsQuery:
     """Target of Grafana's native annotation by tags (the SDK has no builder for it)."""
 
@@ -1256,8 +1463,8 @@ def _slo_paths(cfg: Dict[str, Any], config_path: str, cli: Optional[List[str]]) 
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Generates the default Grafana service dashboard with the Foundation SDK.")
-    ap.add_argument("config", help="YAML in the format of templates/dashboard.yaml or templates/shared-dashboards/*.yaml")
+    ap = argparse.ArgumentParser(description="Generates the standard Grafana dashboards with the Foundation SDK.")
+    ap.add_argument("config", help="YAML in the format of templates/dashboard.yaml, business-dashboard.yaml or shared-dashboards/*.yaml")
     ap.add_argument("--slo", action="append", help="OpenSLO file (repeatable); default: 'slos' field of the YAML")
     ap.add_argument("--out", help="output file; default: <YAML dir>/grafana/<uid>.json")
     ap.add_argument("--check", action="store_true", help="does not write; exits with 1 if the versioned JSON is out of date")
@@ -1270,14 +1477,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg = load_config(args.config)
         slos, warnings = load_slos(_slo_paths(cfg, args.config, args.slo))
         warnings += business_warnings(cfg)
-        if args.scan:
+        if args.scan and not is_business(cfg):
             warnings += missing_clients(cfg, args.scan)
         if args.metrics:
             warnings += missing_series(cfg, lint_metrics.read_exposition(args.metrics))
         elif not args.check:
             print("note: metrics and labels not checked against the application; use --metrics <file or URL of /metrics>",
                   file=sys.stderr)
-        results = [build(cfg, slos)] + ([build_overview(cfg)] if is_shared(cfg) else [])
+        results = [build_business(cfg, slos)] if is_business(cfg) else [build(cfg, slos)] + ([build_overview(cfg)] if is_shared(cfg) else [])
         if args.out and len(results) > 1:
             raise ConfigError("--out takes one file and kind: shared generates two dashboards; use --stdout or the default")
     except (ConfigError, obs_yaml.YamlError, OSError) as exc:

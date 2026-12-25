@@ -1,6 +1,6 @@
 ---
 name: observability
-description: Designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Use whenever the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, runbooks, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch, or asks to instrument code, understand why something does not show up in Grafana or know whether a service is healthy, even without saying "observability". Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
+description: Answers questions about, designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Always use it, before answering, when the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, runbooks, incident response, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch — even in a quick or conceptual question ("what is burn rate?") — or asks to instrument code, why something does not show up in Grafana or whether a service is healthy. Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
 argument-hint: "[audit|slo|alerts|dashboard|plan|instrument|debug] [service, folder or journey]"
 ---
 
@@ -17,15 +17,26 @@ Act as a senior SRE: understand the system and the questions operations needs an
 | `audit` | validates every metric, tag, SLO, alert and dashboard and writes the report | only the report |
 | `slo` | one SLO per critical journey, with the service's metric | `observability/slo/` |
 | `alerts` | burn rate for each SLO, zero and the other extreme failures of each critical journey, absence, runbooks | `observability/alerts/`, `runbooks/` |
-| `dashboard` | one dashboard for every microservice, with a service selector; detail per service with SLOs; business one per journey | `observability/dashboards/` |
+| `dashboard` | one dashboard for every microservice, with a service selector; detail per service with SLOs; business one per flow (`dashboard business [flow]`: agrees on the flow, creates the missing metrics, generates) | `observability/dashboards/`; with your yes, the metrics in the code |
 | `plan` · `instrument` · `debug` | plan the instrumentation · write it · find out why a signal does not show up | plan · code · — |
 
 Arguments received: `$ARGUMENTS`
 
 - **First word is a mode** (synonyms and the user's language count: `auditar`, `alertas`, `slos`): run **only** that mode, whole, with its checklist. The rest of the text is the target. Offer the other modes at the end, in one line.
 - **Missing prerequisite** (e.g. `alerts` without an SLO per journey, `slo` without the service's metric): say what is missing and which mode creates it. Do not fill the hole with a general SLO or with the proxy's metric. If the user asked you to decide on your own, create the minimum prerequisite and say so.
+- **A question, not a task** ("what is burn rate?", "what goes in a runbook?"): answer it (see "Questions").
 - **No argument, but the conversation has a clear request:** recognize the mode from the request (see "Modes").
 - **No argument and no request, or a vague one** ("improve the observability here"): run the opening conversation below before any analysis. Do not start a mode on your own.
+
+### Questions
+
+The user wants to know something, not to have something done. Answer in the same turn:
+
+1. **Read the reference of the subject** in the "Reference map" before answering, even if you know the answer: it holds the position this skill takes. Read only what the question needs.
+2. **Answer first**, in the user's language and at the size of the question. Look at the repository only if the question is about it ("is our alert right?").
+3. **Do not** create files, run a whole mode or start the opening conversation.
+4. If it helps, **offer in one line** the mode that applies the answer ("I can write the runbooks of your alerts: `alerts`").
+5. If the references do not cover it, say that the answer is general knowledge and not a rule of this skill.
 
 ### Opening conversation
 
@@ -40,6 +51,7 @@ The user picks the problem to attack; you translate it into modes. People know w
    | customers notice the problem before we do | `slo` → `alerts` |
    | it takes too long to find the cause | `plan` → `instrument` → `dashboard` |
    | there is almost no telemetry | `plan` → `instrument` |
+   | we cannot tell whether the product is working for the business | `dashboard business` |
    | not sure, give me an overview | `audit` |
 
 3. **Narrow the target** with at most two more questions, one at a time: which journey or service, then any constraint that changes the work. Offer the journeys found in the code; skip what the repo or the user already answered.
@@ -73,7 +85,7 @@ Every rule has a reason; understand the reason so you can apply it well in cases
 ## Standard flow
 
 1. **Discover** — stack, existing instrumentation, backend, deploy environment. Do not ask what you can find out by reading the repo (see "Stack detection").
-2. **Ask the minimum** — only what changes the decision. "Which journeys are critical?" is **always** asked in `plan`, `slo` and `alerts`, with a proposed list to correct, unless `observability/critical-journeys.yaml` already has the confirmed answer or the user said to decide alone (`references/critical-journeys.md` §1). "Which backend do you use?" only when there is no clue at all.
+2. **Ask the minimum** — only what changes the decision. "Which journeys are critical?" is **always** asked in `plan`, `slo` and `alerts`, with a proposed list to correct, unless `observability/critical-journeys.yaml` already has the confirmed answer or the user said to decide alone (`references/critical-journeys.md` §1). "Which are the business flows?" is asked before a business dashboard, unless `observability/business-flows.yaml` has the confirmed answer (`references/business-flows.md`). "Which backend do you use?" only when there is no clue at all.
 3. **Plan** — inventory the entry and exit points (`references/coverage.md`), then: questions → signals (`references/signals.md`) → attributes (`references/attributes.md`) → error classification (`references/errors.md`) → estimated cost (`references/cost-and-cardinality.md`).
 4. **Implement** — with `references/languages/<language>.md`. Prefer auto-instrumentation; instrument by hand only where there is business logic or where auto-instrumentation falls short.
 5. **Verify** — console exporter or local stack (`templates/docker-compose.observability.yaml` + `templates/otel-collector.yaml`) and show the signal arriving. For metrics, follow the six steps in `references/metrics.md` §12 and run `scripts/lint_metrics.py` (definitions and `--scan`, which recognizes OTel, Prometheus clients and Micrometer).
@@ -98,7 +110,7 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 
 **Plan before code:** a small change (1–2 files) goes straight in. For a larger change, show a short `instrumentation-plan.md` first and implement in the same response, unless the user asked only for the plan.
 
-**Delivery scope — deliver what was asked, offer the rest.** "Add observability" means instrumenting the code (SDK, auto-instrumentation, business metrics, correlated logs, errors) with the plan and the coverage matrix, and verifying it. SLOs, alert rules, dashboards, runbooks and Collector configs are **separate** deliverables: list them at the end as next steps ("I can generate the SLOs and alerts from this plan") instead of generating everything at once — every extra artifact is more code for the user to review and maintain. Generate them together only when the request mentions them ("with alerts", "production-ready", "dashboard") or when the project does not work without them (e.g. no Collector and no backend that accepts OTLP).
+**Delivery scope — deliver what was asked, offer the rest.** "Add observability" means instrumenting the code (SDK, auto-instrumentation, business metrics, correlated logs, errors) with the plan and the coverage matrix, and verifying it. SLOs, alert rules, dashboards, runbooks and Collector configs are **separate** deliverables: list them at the end as next steps ("I can generate the SLOs and alerts from this plan") instead of generating everything at once — every extra artifact is more code for the user to review and maintain. Generate them together only when the request mentions them ("with alerts", "production-ready", "dashboard") or when the project does not work without them (e.g. no Collector and no backend that accepts OTLP). A **business dashboard** is the case that includes instrumentation: without the counters of the flow there is nothing to show, so one yes covers the missing metrics and the dashboard.
 
 ### `plan`
 - **Typical requests:** "what should I monitor?", "how do I instrument this service?", "plan the observability".
@@ -151,9 +163,10 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 - **Steps:** list every endpoint, inbound (controllers, consumers) and outbound (each `@FeignClient` method, HTTP client, database, queue) → check that each has a metric; those that do not become gaps with the instrumentation proposed → question and audience → separate service from business → standard service dashboard (always, technical signals only) → specific technical ones → business dashboard per journey (if requested or if business metrics exist) → neutral spec → backend format. Grafana + Prometheus/Mimir in a project without its own format: fill in `dashboard.yaml` and generate the service dashboard JSON with `scripts/gen_dashboard.py` (`--scan <src> --metrics <url of /metrics>` to check clients and names).
 - **Minimum of the service dashboard:** rate, error rate and p95/p99 latency **per endpoint**, inbound and for each outbound client (`DSH-08`). Nothing from HAProxy/ingress/mesh and nothing that adds up the whole application (`DSH-07`).
 - **Service ≠ business:** one dashboard, one question, one audience. Orders, conversion, revenue, declines and logins **never** go in the service dashboard. They go in `<journey>-business`, with links both ways and the same annotations (`dashboards.md` §7, `DSH-06`). If the user asks to mix them, explain the cost and propose the link. If they insist, build a separate dashboard, without touching the service standard.
-- **Read:** `dashboards.md`, `backends/<y>.md`.
-- **Deliverable:** `observability/dashboards/` (spec + backend format, versioned); business dashboards in `observability/dashboards/business/`.
-- **Checklist:** [ ] RED, USE and golden signals checked against the table in `dashboards.md` §2 · [ ] RED per endpoint inbound · [ ] RED per endpoint of **each** client in the code, Feign included · [ ] every query filters the service, no proxy metric (shared: `$service` and `$env` in all of them, labels checked on two services) · [ ] each queue consumed has rate, errors, latency and lag · [ ] every metric and label checked, or listed as not verified (Prometheus: `backends/prometheus-grafana.md` §4.1) · [ ] every panel answers the dashboard's question · [ ] percentiles, never averages · [ ] errors as a rate · [ ] unit on every panel · [ ] deploys annotated · [ ] links down to trace and logs · [ ] no business panel in the service dashboard (and no technical one in the business dashboard) · [ ] link between the two.
+- **Business one: the flow first, then the metrics, then the dashboard** (`business-flows.md`). (1) Use the confirmed flow in `business-flows.yaml`; or extract it from what the user documented; or, with neither, propose the flows from the code and brainstorm with the user, one question at a time. Wait for the confirmation and save it. (2) Show what each step has and what is missing, and get one yes for metrics and dashboard. (3) Create the missing metrics and see them coming out. (4) Fill in `business-dashboard.yaml` and generate it with the same script (`dashboards.md` §7). Never deliver a step without a metric as an empty panel. If the user said to decide alone, or named a flow whose metrics already exist, do not stop: `confirmed: false`, first among the pending decisions.
+- **Read:** `dashboards.md`, `backends/<y>.md`; for a business one, `business-flows.md` first.
+- **Deliverable:** `observability/dashboards/` (spec + backend format, versioned); business dashboards in `observability/dashboards/business/`, with `observability/business-flows.yaml` and the metrics created.
+- **Checklist:** [ ] RED, USE and golden signals checked against the table in `dashboards.md` §2 · [ ] RED per endpoint inbound · [ ] RED per endpoint of **each** client in the code, Feign included · [ ] every query filters the service, no proxy metric (shared: `$service` and `$env` in all of them, labels checked on two services) · [ ] each queue consumed has rate, errors, latency and lag · [ ] every metric and label checked, or listed as not verified (Prometheus: `backends/prometheus-grafana.md` §4.1) · [ ] every panel answers the dashboard's question · [ ] percentiles, never averages · [ ] errors as a rate · [ ] unit on every panel · [ ] deploys annotated · [ ] links down to trace and logs · [ ] no business panel in the service dashboard (and no technical one in the business dashboard) · [ ] link between the two · [ ] business: flow confirmed by the user or marked `confirmed: false`, every step with a metric that counts the fact in `counts_when`.
 
 ### `debug`
 - **Typical requests:** "latency went up", "why this error?", "I don't see the data in Grafana".
@@ -174,8 +187,10 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 | Logs | `references/logs.md` |
 | Spans, propagation, sampling | `references/tracing.md` |
 | Which journeys are critical, zero traffic, extreme failures, alert drill | `references/critical-journeys.md` |
+| Which business flows to watch, brainstorm, metrics they need | `references/business-flows.md` |
 | SLI/SLO/error budget | `references/slo.md` |
 | Alerts and runbooks | `references/alerting.md` |
+| On-call, severity, routing, incidents | `references/alerting.md` §2, §7, §9 and §16 |
 | Dashboards | `references/dashboards.md` |
 | OTel Collector | `references/collector.md` |
 | Cost, cardinality, retention | `references/cost-and-cardinality.md` |
@@ -197,6 +212,7 @@ The files in `templates/` are models: copy them into the project and fill them i
    ├── instrumentation-plan.md
    ├── coverage.md
    ├── critical-journeys.yaml # confirmed by the user (read by lint_rules.py)
+   ├── business-flows.yaml    # confirmed by the user (source of the business metrics and dashboards)
    ├── attributes.yaml        # attribute catalog (read by lint_metrics.py)
    ├── budget.yaml            # cardinality budget (read by lint_metrics.py)
    ├── audits/YYYY-MM-DD.md
@@ -215,12 +231,14 @@ The files in `templates/` are models: copy them into the project and fill them i
 | `metrics.yaml`, `attributes.yaml`, `budget.yaml`, `required-tags.yaml` (only to add the project's own rules) | `observability/` (read by the lint) | new metrics |
 | `slo.yaml` | `observability/slo/<journey>.yaml` | `slo` |
 | `critical-journeys.yaml` | `observability/critical-journeys.yaml` | `plan`, `slo`, `alerts` |
+| `business-flows.yaml` | `observability/business-flows.yaml` | `dashboard` of a business flow, before the metrics |
 | `critical-journeys.rules.yaml` + `critical-journeys.test.yaml` | `observability/alerts/` | `alerts`: extreme failures of each critical journey |
 | `alert-rules.yaml` + `alert-rules.test.yaml` | `observability/alerts/` | `alerts` with Prometheus/Mimir/Loki |
 | `alert-rules.grafana.yaml`, `grafana-notifications.yaml` | `observability/alerts/grafana/` | `alerts` Grafana-managed (includes Teams) |
 | `dashboard-spec.md`, `grafana-dashboard.json`, `grafana-dashboard-provider.yaml` | `observability/dashboards/` and `dashboards/grafana/` | `dashboard` |
 | `grafana-datasources.yaml` | `observability/datasources/` | Grafana without links between metric, trace and log |
 | `dashboard.yaml` | `observability/dashboards/<service>.dashboard.yaml` (input of `gen_dashboard.py`) | `dashboard` with Grafana + Prometheus/Mimir |
+| `business-dashboard.yaml`, `grafana-business-dashboard.json` | `observability/dashboards/business/<journey>.dashboard.yaml` (input of `gen_dashboard.py`) and its `grafana/` | `dashboard` of a business flow, after its metrics |
 | `shared-dashboards/` (`otel`, `micrometer`) | `observability/dashboards/shared/` | `dashboard` for every microservice: list of services + `$service` (ready to import) |
 | `runbook.md` | `observability/runbooks/<alert>.md` | every alert |
 | `otel-collector.yaml`, `otel-collector-gateway.yaml`, `docker-compose.observability.yaml` | `observability/collector/` | Collector and local verification |
@@ -232,7 +250,7 @@ Scripts (Python 3.9+ standard library only; they use PyYAML if installed):
 - `python scripts/lint_rules.py observability/ --summary` — SLOs, alerts and dashboards (Grafana JSON): SLO for the whole service, SLI or alert based on the proxy, SLO without a burn rate, alert without runbook/owner, critical entry point without an SLO, critical journey without a metric, a zero alert or an alert for an extreme failure, panel on the proxy (DSH-07), RED per endpoint missing (DSH-08). Accepts any folder (`monitoring/`, `k8s/`…). Exits with 1 if there is an error.
 - `python scripts/alert_drill.py --alert <name> --inject <cmd> --restore <cmd>` — causes a real failure in a local or test environment and checks that the alert fires, reaches Alertmanager and turns off. **Dry-run by default**; `--apply` only after showing the commands and receiving confirmation, never in production. Always restores.
 - `python scripts/grafana_apply.py --path observability/` — **dry-run by default**: shows CREATE/UPDATE/UNCHANGED/CONFLICT for folders, dashboards, templates, contact points and rules, in the right order. Only run with `--apply` after showing the dry-run and receiving explicit confirmation; staging before production. `--include-policies` only if the file owns the notification policy tree (it is replaced entirely). `--force` overwrites dashboards edited in the UI — ask for specific confirmation.
-- `python scripts/gen_dashboard.py observability/dashboards/<service>.dashboard.yaml` — generates the standard service dashboard (`dashboards/grafana/<uid>.json`) with the **Grafana Foundation SDK**, from the YAML and the OpenSLO SLOs. RED per endpoint inbound, per consumer and per client (`convention: otel | micrometer`, `kind: feign`), with ready-made `runtime: jvm` and `kubernetes` blocks. `kind: shared` generates the two dashboards that serve every microservice. Refuses proxy metrics and queries without the service filter (DSH-07); warns about DSH-01/04/06/08 and MET-03. `--metrics <file or URL>` checks that metrics and labels exist; `--scan <src>` finds Feign clients left out. `--check` (CI) exits with 1 if the versioned JSON is out of date. **Exception to the standard library rule:** requires Python ≥ 3.11 and `pip install 'grafana-foundation-sdk~=0.0.22'` — always with the pinned version: without it, pip installs an old release with an epoch (e.g. `1769699998!10.1.0`, for Grafana 10.1). Without the SDK, use `grafana-dashboard.json` as the base.
+- `python scripts/gen_dashboard.py observability/dashboards/<service>.dashboard.yaml` — generates the standard service dashboard (`dashboards/grafana/<uid>.json`) with the **Grafana Foundation SDK**, from the YAML and the OpenSLO SLOs. RED per endpoint inbound, per consumer and per client (`convention: otel | micrometer`, `kind: feign`), with ready-made `runtime: jvm` and `kubernetes` blocks. `kind: shared` generates the two dashboards that serve every microservice; `kind: business`, the one of a business journey (volume, funnel, refusals, value, SLO status). Refuses proxy metrics and queries without the service filter (DSH-07); warns about DSH-01/04/06/08 and MET-03. `--metrics <file or URL>` checks that metrics and labels exist; `--scan <src>` finds Feign clients left out. `--check` (CI) exits with 1 if the versioned JSON is out of date. **Exception to the standard library rule:** requires Python ≥ 3.11 and `pip install 'grafana-foundation-sdk~=0.0.22'` — always with the pinned version: without it, pip installs an old release with an epoch (e.g. `1769699998!10.1.0`, for Grafana 10.1). Without the SDK, use `grafana-dashboard.json` as the base.
 - Script tests: `python3 -m unittest discover -s scripts/tests` (the dashboard generation ones are skipped without the SDK).
 
 ## Final response format

@@ -1,0 +1,68 @@
+# Input of scripts/gen_dashboard.py — business dashboard of ONE journey in Grafana (Prometheus/Mimir).
+# Copy to observability/dashboards/business/<journey>.dashboard.yaml and adjust. Reference: references/dashboards.md §7
+#
+#   python scripts/gen_dashboard.py observability/dashboards/business/checkout.dashboard.yaml
+#   → observability/dashboards/business/grafana/checkout-business.json
+#   --metrics <file or URL of /metrics>: checks that the service emits every metric and label below
+#   --check: for CI
+#
+# Fill it in from the confirmed flow in observability/business-flows.yaml (references/business-flows.md): name → journey;
+# question, owner, services, steps, refusals, value, segments → breakdowns, conversion_target.
+#
+# It answers "is the product working?" for product and business. RED, latency, CPU and pools stay in the service dashboard.
+# The metrics are the ones the code emits for the business fact (references/metrics.md §8), with the Prometheus name:
+# checkout.orders.created → checkout_orders_created_total. A step without a metric is created in the code before generating.
+
+kind: business
+journey: checkout                          # the same name as in business-flows.yaml, critical-journeys.yaml and the SLOs
+title: Checkout — business                 # optional
+question: Is checkout selling normally?
+audience: product, business
+owner: product-checkout
+
+datasource: {type: prometheus, uid: prometheus}    # remove to choose it in a variable
+
+env_label: deployment_environment_name     # Micrometer: env. The same $env as in the service dashboard, so links carry it
+environments: [production, staging]
+# region_label: cloud_region               # optional: $region variable
+# selector: tenant_tier!="internal"        # optional: labels in every query, e.g. to leave tests out
+window: 1h                                 # smoothing of the lines; little volume needs a longer one
+
+# The journey in order, one counter per step. The last one is the result: volume, conversion and segments come from it.
+# match: extra labels, when several steps share a metric.
+steps:
+  - name: Checkouts started
+    metric: checkout_orders_started_total
+  - name: Payments approved
+    metric: checkout_payments_approved_total
+  - name: Orders created
+    metric: checkout_orders_created_total
+conversion_target: 0.6                     # optional: last ÷ first, agreed with product; line and colour
+
+# What the business refused, by a label with FEW values. Not an error of the service (references/errors.md).
+refusals:
+  - name: Payments declined
+    metric: checkout_payments_declined_total
+    by: checkout_decline_reason
+    of: Checkouts started                  # share of which step; default: the first
+
+# Optional: histogram with the value of each result. 'total' adds its sum (revenue).
+value:
+  name: Order value
+  metric: checkout_cart_value              # base name, without _bucket/_sum
+  unit: currencyBRL                        # Grafana unit: currencyUSD, currencyEUR…
+  total: Revenue
+
+# Optional: the last step per segment (few values: never customer or product id)
+breakdowns:
+  - name: Payment method
+    by: checkout_payment_method
+
+# Status of the SLOs of this journey (annotation observability/journey): OK, At risk, Exhausted. File or folder.
+slos:
+  - ../../slo
+
+services: [checkout]                       # links and deploy annotations; the service dashboard links back in its 'links'
+# service_url: /d/microservice-otel?var-service={service}     # when the service only has the shared dashboard
+links: []
+panels: []                                 # free business panels, same format as in dashboard.yaml ({{selector}} works)

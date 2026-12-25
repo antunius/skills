@@ -541,6 +541,7 @@ class FakeGrafana:
     def __init__(self, datasources=("prometheus",)):
         self.datasources = set(datasources)
         self.folders = {}           # uid -> title
+        self.dashboard_folders = {}  # dashboard uid -> folder uid
         self.dashboards = {}        # uid -> {"dashboard", "versions": [(version, message)], "updatedBy"}
         self.templates = {}
         self.contact_points = {}    # uid -> dict
@@ -618,6 +619,7 @@ class FakeGrafana:
             version = (cur["dashboard"]["version"] + 1) if cur else 1
             saved = dict(dash, version=version, id=7)
             versions = (cur["versions"] if cur else []) + [(version, body.get("message", ""))]
+            self.dashboard_folders[uid] = body.get("folderUid")
             self.dashboards[uid] = {"dashboard": saved, "versions": versions, "updatedBy": "sa-apply"}
             return 200, {"uid": uid, "version": version}
         m = re.fullmatch(r"/api/v1/provisioning/templates/(.+)", path)
@@ -695,6 +697,21 @@ class TestGrafanaApply(unittest.TestCase):
 
     def apply(self, *extra):
         return run(grafana_apply.main, ["--url", self.fake.url, "--path", self.obs, *extra])
+
+    def test_shared_and_business_go_to_their_own_folder(self):
+        for sub, name in (("shared", "shared-dashboards/grafana/microservice-otel.json"), ("business", "grafana-business-dashboard.json")):
+            os.makedirs(os.path.join(self.obs, "dashboards", sub, "grafana"))
+            shutil.copy(os.path.join(TEMPLATES, name), os.path.join(self.obs, "dashboards", sub, "grafana"))
+        write(os.path.join(self.obs, "dashboards", "business", "grafana", "provider.yaml"),
+              "apiVersion: 1\nproviders:\n  - {name: business, folder: Checkout product, folderUid: checkout-product}\n")
+        project = grafana_apply.load_project(self.obs, "dashboards")
+        self.assertEqual({"checkout-overview", "microservice-otel", "checkout-business"}, {d["uid"] for _, d in project.dashboards})
+        folders = {os.path.relpath(k, self.obs): v[0] for k, v in project.dashboard_folders.items()}
+        self.assertEqual({"dashboards/grafana": "checkout", "dashboards/business/grafana": "checkout-product"}, folders)
+        code, out, err = self.apply("--only", "dashboards", "--apply")
+        self.assertIn("checkout-business", out, err)
+        self.assertEqual({"checkout-business": "checkout-product", "checkout-overview": "checkout", "microservice-otel": None},
+                         self.fake.dashboard_folders)
 
     def test_dry_run_changes_nothing(self):
         code, out, err = self.apply()

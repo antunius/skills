@@ -32,7 +32,7 @@ import scan_risks  # noqa: E402
 
 ALL_RULES = {
     "RES-HTTP-01", "RES-HTTP-02", "RES-RETRY-01", "RES-RETRY-02", "RES-CB-01", "RES-CONS-01", "RES-CONS-02",
-    "RES-CONS-03", "RES-CONS-04", "RES-CONS-05", "RES-CONS-06", "RES-MSG-01",
+    "RES-CONS-03", "RES-CONS-04", "RES-CONS-05", "RES-CONS-06", "RES-CONS-07", "RES-CONS-08", "RES-MSG-01",
     "RES-MSG-02", "RES-MSG-03", "RES-BIZ-01", "RES-BIZ-02", "RES-BIZ-03", "RES-LIFE-01", "RES-LIFE-02",
     "RES-DB-01", "RES-DB-02", "RES-CACHE-01", "RES-KAFKA-01",
 }
@@ -167,7 +167,7 @@ class TestScanSampleRepo(unittest.TestCase):
         self.assertIn("4 external effects", hit.message)
         self.assertRule("RES-CONS-03", "CheckoutService.java", "medium")
         self.assertRule("RES-CONS-04", "CheckoutService.java", "medium")
-        self.assertRule("RES-CONS-05", "CheckoutService.java", "medium")
+        self.assertRule("RES-CONS-05", "CheckoutService.java", "high")
         self.assertRule("RES-CONS-06", "ShipmentListener.java", "high")
 
     def test_business_rules(self):
@@ -548,7 +548,7 @@ class B {}""")
         code = """class S { private final %s dep; void f(Event e) {
             try { dep.%s; } catch (%s x) { log.error("failed", x); } } }"""
         for typ, call, exc, expected in (
-                ("LedgerRepository", "save(x(e))", "Exception", ["medium"]), ("MongoTemplate", "insert(e)", "Exception", ["medium"]),
+                ("LedgerRepository", "save(x(e))", "Exception", ["high"]), ("MongoTemplate", "insert(e)", "Exception", ["high"]),
                 ("JavaMailSender", "send(m(e))", "Exception", ["low"]), ("LedgerRepository", "findById(e.id())", "Exception", []),
                 ("InboxRepository", "save(x(e))", "DataIntegrityViolationException", [])):
             with self.subTest(typ=typ, exc=exc):

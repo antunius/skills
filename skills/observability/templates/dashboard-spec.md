@@ -97,6 +97,8 @@ Database: `db.client.operation.duration` by `db.operation.name` + `db.collection
 
 > Copy this part to `observability/dashboards/business/<journey>.md`. A journey may depend on several
 > services. This dashboard shows whether the product works, not where the service broke. Reference: `references/dashboards.md` §7.
+> The steps, the owner and the target come from the confirmed flow in `business-flows.yaml` (`references/business-flows.md`).
+> In Grafana with Prometheus/Mimir, `templates/business-dashboard.yaml` generates it: this table is for the other backends.
 
 | | |
 |---|---|
@@ -114,7 +116,8 @@ Database: `db.client.operation.duration` by `db.operation.name` + `db.collection
 | # | Panel | Metric / aggregation | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|
 | 1 | Orders created | rate of `checkout.orders.created` vs same time 1 week ago (`offset 1w`) | timeseries | {order}/min | drop against the previous week without a drop in traffic |
-| 2 | Conversion | completed ÷ started | timeseries | % | drop after a deploy or flag (annotation) |
+| 2 | Conversion | completed ÷ started, against last week; line at the target | timeseries | % | drop after a deploy or flag (annotation) |
+| — | Funnel | total per step, share of the first and of the previous one, against last week | table, one row per step | count, % | the lowest share of the previous step = where people are lost |
 | 3 | Order value | p50/p95 of `checkout.cart.value` | timeseries | currency | sudden change in ticket size |
 
 ### Row 2: outcome by reason

@@ -1,0 +1,30 @@
+business_flows:
+  - name: purchase
+    confirmed: true
+    source: brainstorm
+    impact: 1
+    goal: buy a product
+    question: Are we selling normally?
+    decision: pause the campaign or call the payment provider
+    owner: product-sales
+    services: [orders-service]
+    pulse: Orders created
+    steps:
+      - name: Orders placed
+        counts_when: POST /orders is received
+        metric: sales.orders.placed
+      - name: Payments approved
+        counts_when: the provider authorizes the charge
+        metric: sales.payments.approved
+      - name: Orders created
+        counts_when: the order is committed to the database
+        metric: sales.orders.created
+    refusals:
+      - name: Payments declined
+        counts_when: the provider declines the charge
+        metric: sales.payments.declined
+        by: sales.decline.reason
+        of: Orders placed
+    value: null
+    segments: []
+    conversion_target: null

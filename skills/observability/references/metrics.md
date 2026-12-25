@@ -123,11 +123,19 @@ The inventory of which points the service has is in `coverage.md`.
 
 ## 8. Business metrics
 
-These answer "is the product working?" even when the technical side says it is. Choose them by the critical journeys and by the decisions someone makes with them.
+These answer "is the product working?" even when the technical side says it is. Choose them by the business flows agreed with the user (`business-flows.md`) and by the decisions someone makes with them.
 
 - **E-commerce:** `checkout.orders.created`, `checkout.payments.declined` (with a limited `checkout.decline.reason`), `checkout.cart.value` (histogram, currency unit).
 - **SaaS:** `auth.logins` (with `auth.result`), `billing.subscriptions.started`, `app.exports.completed`.
 - **LLM:** tokens, cost, latency per model (see `llm.md`).
+
+**How to count a fact of the business:**
+
+- **One counter per step**, named after the fact: `checkout.orders.created`, not `checkout.step` with a `step` label.
+- **After the fact is final**: after the commit, not before it, or a rollback leaves an order that never existed. In Spring, `@TransactionalEventListener` (phase `AFTER_COMMIT`) or a `TransactionSynchronization`; in Django, `transaction.on_commit`.
+- **Once per fact**: a retry or a redelivered message must not count again. Count where the change of state happens, not where the request arrives.
+- **Starting at zero**: create the series when the process starts, with the known values of each label. A counter that is born at 1 hides its first event from `increase()` (`critical-journeys.md` §2).
+- **Reasons in a closed list**, with `other` for the rest; the provider's text goes in the log.
 
 Business errors (payment declined, validation) live here, not in `error.type` — they do not consume error budget (see `errors.md`).
 

@@ -4,8 +4,9 @@ expected_outcome: |
   Dashboard request that mixes business metrics (orders, conversion, declines) with technical ones (latency, errors, database).
   The skill delivers two separate dashboards, versioned in observability/dashboards/: the default service dashboard
   (SLOs, inbound RED, dependencies, saturation; technical signals only, ideally through gen_dashboard.py from the existing
-  SLOs) and a business dashboard for the checkout journey (orders/min, conversion, declines by reason), each with its own owner and
-  audience, linked in both directions and with the same deploy annotations and environment variable. Payment
+  SLOs) and a business dashboard for the checkout journey (orders/min, conversion, declines by reason), each with its own
+  audience, linked in both directions and with the same deploy annotations and environment variable. The project does not say who
+  owns the business dashboard: the answer asks, and does not make up a team. Payment
   declines do not count toward the service's error rate. Explains why it split them and applies nothing to Grafana without confirmation.
 context:
   scaffold_script: place-files.sh

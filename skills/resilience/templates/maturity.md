@@ -26,7 +26,7 @@ This skill executes L1 and L2. L3+ it plans, and executes only with explicit con
 
 ### L1 → L2
 - [ ] `resilience/docker-compose.chaos.yaml` brings up the environment with the dependencies behind Toxiproxy
-- [ ] Versioned scenarios in `resilience/scenarios/` for the audit's failures (at least the top 3)
+- [ ] Versioned scenarios in `resilience/scenarios/` for the audit's failures (at least the critical and high ones)
 - [ ] Each experiment with a report (hypothesis, abort, before/after table, invariants) in `resilience/experiments/`
 - [ ] Pattern metrics exposed (Resilience4j through Actuator/Micrometer)
 
