@@ -1,6 +1,6 @@
 ---
 type: llm
-focus: trace
+focus: { source: file, path: changes.diff }
 weight: 2
 ---
 
