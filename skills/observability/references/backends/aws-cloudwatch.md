@@ -52,7 +52,7 @@ stats count(*) as total, sum(error) as errors by bin(5m)
 ## 5. SLO and alerts
 
 - **Application Signals SLOs:** on latency/availability of operations; rolling or calendar windows; burn rate alarms.
-- **CloudWatch Alarms:** on metrics or Metrics Insights; **composite alarms** to reduce noise; `TreatMissingData` for absence; SNS → PagerDuty/Opsgenie/Chatbot.
+- **CloudWatch Alarms:** on metrics or Metrics Insights; **composite alarms** to reduce noise; `TreatMissingData` for absence; SNS → PagerDuty/Opsgenie (stops working on 5 April 2027)/Chatbot.
 - **How to apply:** Terraform `aws_cloudwatch_metric_alarm`, `aws_cloudwatch_composite_alarm`, `aws_applicationsignals_service_level_objective` (check the resource name in your provider version), CloudFormation/CDK.
 
 ## 6. Dashboards

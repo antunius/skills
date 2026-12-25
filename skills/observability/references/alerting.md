@@ -116,7 +116,7 @@ If the service does not emit the metric the alert needs, stop and say so: propos
 
 ## 7. Runbook
 
-One per alert, in `observability/runbooks/`, linked from the rule. Template: `templates/runbook.md`.
+One per alert, in `observability/runbooks/`, linked from the rule. Template: `templates/runbook.md`. Every page also gets the first checks as queries, in `<runbook>.checks.yaml` next to it, run by `scripts/investigate.py` (`investigation.md`).
 
 1. **What it means** — in one sentence, for someone who has never seen the alert.
 2. **User impact** — who is affected and how.
@@ -144,13 +144,13 @@ One per alert, in `observability/runbooks/`, linked from the rule. Template: `te
 - Escalation defined (primary → secondary → manager).
 - **Chat (Teams, Slack, Google Chat)** is for tickets and info, or for a copy of a page — **not** the only destination of a page, because it does not wake anyone up. Microsoft Teams: use **Workflows** webhooks (the Office 365 Connectors were retired); step by step for Grafana in `backends/prometheus-grafana.md`, step 4b. Other backends have their own Teams integration (see `backends/`).
 - The skill **generates rules and routing labels**; it only configures routes and schedules (Alertmanager, PagerDuty, Opsgenie, vendor tool) if the project **already has** that tool configured.
+- **Opsgenie stops working on 5 April 2027:** if the project uses it, record the migration as a pending decision, and do not start new schedules there.
 
 ## 10. Hygiene
 
-Track:
-- alerts per on-call week (more than ~2 pages per shift is a sign of excess);
-- % of alerts that led to an action (those that never do: delete or downgrade);
-- time until someone acknowledges the alert.
+Measure it, do not guess: `scripts/alert_review.py` reads the alert history and gives the load per shift and a verdict per alert (`oncall.md`). The two numbers that matter:
+- incidents per shift (limit: 2 in 12 hours);
+- share of alerts that were accurate **and** led to an action.
 
 Review every quarter and after every incident: **did the alerts detect it before users did?** If not, adjust; if 20 alerts fired, group them.
 
@@ -173,6 +173,7 @@ Review every quarter and after every incident: **did the alerts detect it before
 - **Rule unit tests:** `promtool test rules` (or the vendor equivalent) with "fires" and "does not fire" cases, including low traffic. Template: `templates/alert-rules.test.yaml`.
 - **Staging simulation:** inject the error and confirm the alert fires and turns off.
 - **Confirm that the notification arrives** at the right destination.
+- **Backtest** every new page over the history (`alert_review.py --backtest`), to see how many times it would have woken someone up. With less than a week of history, start it as a ticket for about a week. Exception: `failure_case` alerts of critical journeys (`oncall.md` §4).
 
 ## 14. How to apply
 
@@ -187,8 +188,8 @@ Alerts and runbooks follow the project's language; when in doubt, English (the l
 
 ## 16. Incidents
 
-Incident process and postmortems are out of scope; what matters for this skill: after each incident, record it in the runbook history and review whether the alerts and the SLI captured the problem.
+What to do during and after one is in `incidents.md` (`incident` mode). What matters for the alerts: after each incident, record it in the runbook history and answer whether an alert noticed it before the customers did. If not, that is a corrective action.
 
 ## 17. Anti-patterns
 
-Details in `anti-patterns.md`: `ALR-01` (page on a cause, e.g. CPU > 80%), `ALR-02` (no runbook or no owner), `ALR-03` (flapping), `ALR-04` (no minimum traffic volume), `ALR-05` (one incident generating dozens of alerts), `ALR-06` (job that did not run without an absence alert), `ALR-07` (legacy Teams webhook), `ALR-08` (page to chat only), `ALR-09` (service without an absence alert), `ALR-10` (alert based on the proxy), `ALR-11` (SLO without a burn rate alert), `ALR-12` to `ALR-14` (extreme failures of a critical journey), `ASY-03` (DLQ without an alert).
+Details in `anti-patterns.md`: `ALR-01` (page on a cause, e.g. CPU > 80%), `ALR-02` (no runbook or no owner), `ALR-03` (flapping), `ALR-04` (no minimum traffic volume), `ALR-05` (one incident generating dozens of alerts), `ALR-06` (job that did not run without an absence alert), `ALR-07` (legacy Teams webhook), `ALR-08` (page to chat only), `ALR-09` (service without an absence alert), `ALR-10` (alert based on the proxy), `ALR-11` (SLO without a burn rate alert), `ALR-12` to `ALR-14` (extreme failures of a critical journey), `ALR-15` (fires and nobody acts), `ALR-16` (page never proven), `ALR-17` (page without checks that run), `ASY-03` (DLQ without an alert).

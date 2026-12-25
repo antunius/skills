@@ -22,6 +22,9 @@ recording rules down to the source metric. Files in other formats are ignored. C
   DSH-07  dashboard panel on a proxy metric, or on a metric without any filter (the whole application)
   DSH-08  service dashboard without rate, error rate and latency per endpoint, inbound or outbound
   ALR-02  alert without runbook_url or team · ALR-04  burn rate page without a minimum traffic volume
+  ALR-17  page without first checks that run (*.checks.yaml)
+  INC-01  postmortem (incidents/*.md) without actions, or action without an owner or a priority
+  INC-02  a customer noticed first and no action changes an alert or an SLO
 
 IDs are from references/anti-patterns.md. Exit code 1 if there is an error, 0 otherwise (warnings do not fail).
 """
@@ -37,6 +40,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import obs_yaml  # noqa: E402
+from investigate import load_checks  # noqa: E402
 from lint_metrics import ERROR, WARNING, Finding, snake  # noqa: E402
 
 PROXY = re.compile(r"\b(haproxy|nginx|traefik|envoy|istio|kong|apisix|caddy|contour|aws_\w*elb|aws_alb)[._]", re.I)
@@ -46,7 +50,8 @@ TRANSPORT = re.compile(r"^(http|rpc|grpc|messaging|spring_kafka|spring_rabbitmq|
 RESOURCE = re.compile(r"\b(container|kube|node|jvm|process|hikaricp|tomcat|go|python|nodejs|dotnet)_")
 OPERATION_LABELS = {
     "http_route", "route", "uri", "http_url", "url_template", "handler", "path", "endpoint", "operation", "operation_name",
-    "rpc_method", "grpc_method", "method_name", "messaging_destination_name", "destination", "topic", "queue",
+    "rpc_method", "grpc_method", "method_name", "messaging_destination_name", "messaging_source_name",
+    "spring_kafka_listener_id", "destination", "topic", "queue",
     "db_operation_name", "db_collection_name", "job_name", "client_name", "clientname",
 }
 BACKEND_LABELS = {
@@ -87,6 +92,7 @@ class Alert:
     location: str
     expanded: str = ""
     prometheus: bool = False            # promtool can test it (Grafana-managed rules have no unit tests)
+    hold: str = ""                      # the rule's `for`
 
 
 @dataclass
@@ -108,7 +114,17 @@ class Journey:
 
 
 @dataclass
+class Postmortem:
+    name: str
+    location: str
+    header: Dict[str, str] = field(default_factory=dict)            # first table: field → value
+    actions: List[Dict[str, str]] = field(default_factory=list)     # one per row of the table with an Owner column
+
+
+@dataclass
 class Project:
+    checks: set = field(default_factory=set)                # alerts with a *.checks.yaml
+    postmortems: List[Postmortem] = field(default_factory=list)
     journeys: List[Journey] = field(default_factory=list)
     tested: Dict[str, set] = field(default_factory=dict)    # alert → {True: a test where it fires, False: where it does not}
     dashboards: List[Dashboard] = field(default_factory=list)
@@ -176,7 +192,7 @@ def _read_doc(doc: Any, path: str, project: Project) -> None:
             elif rule.get("alert") or rule.get("title"):
                 project.alerts.append(Alert(str(rule.get("alert") or rule.get("title")), list(_queries(rule)),
                                             _map(rule.get("labels")), _map(rule.get("annotations")), path,
-                                            prometheus=bool(rule.get("alert"))))
+                                            prometheus=bool(rule.get("alert")), hold=str(rule.get("for") or "")))
 
 
 def _read_coverage(text: str, path: str, project: Project) -> None:
@@ -195,6 +211,32 @@ def _read_coverage(text: str, path: str, project: Project) -> None:
             slo = row["slo"]
             if row["crit"] == "C" and "inbound" in line and (not slo or slo[0] in "❌—-"):
                 project.uncovered.append((cells[0], path))
+
+
+def is_blank(value: str) -> bool:
+    """Empty, or a placeholder of the template that nobody filled in."""
+    return not value.strip() or value.strip().startswith("<") or value.strip().lower() in ("-", "—", "?", "tbd", "todo", "n/a")
+
+
+def _read_postmortem(text: str, path: str, project: Project) -> None:
+    title = re.search(r"^#\s+Postmortem:?\s*(.*)$", text, re.M | re.I)
+    if not title:
+        return
+    pm = Postmortem(title[1].strip() or os.path.basename(path), path)
+    columns: List[str] = []
+    for line in text.splitlines():
+        if not line.lstrip().startswith("|"):
+            columns = []
+            continue
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        names = [c.lower().strip("*") for c in cells]
+        if "owner" in names and "action" in names:
+            columns = names
+        elif columns and len(cells) == len(columns) and not set("".join(cells)) <= set("-: "):
+            pm.actions.append(dict(zip(columns, cells)))
+        elif not columns and len(cells) == 2 and names[0]:
+            pm.header.setdefault(names[0], cells[1])
+    project.postmortems.append(pm)
 
 
 def _read_dashboard(text: str, path: str, project: Project) -> None:
@@ -220,12 +262,19 @@ def load_project(paths: List[str]) -> Tuple[Project, List[Finding]]:
             continue
         for folder, dirs, names in os.walk(p):
             dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-            files += [os.path.join(folder, n) for n in sorted(names) if n.endswith((".yaml", ".yml", ".json")) or n == "coverage.md"]
+            files += [os.path.join(folder, n) for n in sorted(names) if n.endswith((".yaml", ".yml", ".json")) or n == "coverage.md" or
+                      (n.endswith(".md") and os.path.basename(folder) == "incidents")]
     for path in files:
         with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
         if path.endswith(".md"):
             _read_coverage(text, path, project)
+            _read_postmortem(text, path, project)
+            continue
+        if path.endswith((".checks.yaml", ".checks.yml")):
+            checks, errors = load_checks([path])
+            project.checks |= {c.alert for c in checks}
+            findings += [Finding(WARNING, "UNRESOLVED", path, e.split(": ", 1)[-1]) for e in errors]
             continue
         if path.endswith(".json"):
             _read_dashboard(text, path, project)
@@ -505,6 +554,29 @@ def lint_journeys(project: Project) -> List[Finding]:
     return out
 
 
+def lint_postmortem(pm: Postmortem) -> List[Finding]:
+    out = []
+    if not pm.actions:
+        out.append(Finding(ERROR, "INC-01", pm.name, "no corrective action: the same incident can happen again", pm.location))
+    for a in pm.actions:
+        missing = [k for k in ("owner", "priority") if is_blank(a.get(k, ""))]
+        if missing:
+            out.append(Finding(ERROR, "INC-01", pm.name, f"action '{a.get('action')}' without {' and '.join(missing)}", pm.location))
+    by = pm.header.get("detected by", "").lower()
+    if by.startswith("customer") and not any(re.search(r"alert|slo", a.get("changes", ""), re.I) for a in pm.actions):
+        out.append(Finding(ERROR, "INC-02", pm.name, "a customer noticed first and no action changes an alert or an SLO; fill in "
+                           "the Changes column", pm.location))
+    return out
+
+
+def lint_checks(project: Project) -> List[Finding]:
+    """One finding for all of them: it is a gap of the runbooks, not of each alert."""
+    pages = [a for a in project.alerts if str(a.labels.get("severity")).lower() in ("page", "critical")]
+    without = sorted({a.name for a in pages} - project.checks)
+    return [Finding(WARNING, "ALR-17", f"{len(without)} page(s)", "without first checks that run (*.checks.yaml next to the "
+                    f"runbook): {', '.join(without)}", pages[0].location)] if without else []
+
+
 def journeys_table(project: Project) -> str:
     rows = ["| Critical journey | Confirmed | " + " | ".join(FAILURE_CASES) + " |", "|---" * (len(FAILURE_CASES) + 2) + "|"]
     for j in project.journeys:
@@ -522,7 +594,9 @@ def lint(project: Project) -> List[Finding]:
         findings += lint_slo(slo, project)
     for a in project.alerts:
         findings += lint_alert(a)
-    findings += lint_journeys(project)
+    findings += lint_journeys(project) + lint_checks(project)
+    for pm in project.postmortems:
+        findings += lint_postmortem(pm)
     for d in project.dashboards:
         findings += lint_dashboard(d, project)
     for point, path in project.uncovered:
@@ -557,7 +631,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     findings += lint(project)
     findings.sort(key=lambda f: (f.severity != ERROR, f.code, f.target))
     errors = sum(1 for f in findings if f.severity == ERROR)
-    counts = {"journeys": len(project.journeys), "slos": len(project.slos), "alerts": len(project.alerts), "dashboards": len(project.dashboards)}
+    counts = {"journeys": len(project.journeys), "slos": len(project.slos), "alerts": len(project.alerts), "dashboards": len(project.dashboards),
+              "postmortems": len(project.postmortems)}
     if args.format == "json":
         print(json.dumps({"errors": errors, "warnings": len(findings) - errors, **counts,
                           "findings": [asdict(f) for f in findings]}, ensure_ascii=False, indent=2))
@@ -569,6 +644,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         for f in findings:
             print(f.text())
         print(f"\n{counts['journeys']} critical journey(s), {counts['slos']} SLO(s), {counts['alerts']} alert(s) and {counts['dashboards']} dashboard(s) read" +
+              (f", and {counts['postmortems']} postmortem(s)" if project.postmortems else "") +
               ("" if any(counts.values()) else " — nothing was validated; check the path"))
         print(f"{errors} error(s), {len(findings) - errors} warning(s)")
     return 1 if errors else 0

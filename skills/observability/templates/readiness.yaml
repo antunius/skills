@@ -1,0 +1,27 @@
+# What only the team knows about being ready for on-call. Copy to observability/readiness.yaml.
+# Read by scripts/readiness.py, which gets everything else from the SLOs, alerts, runbooks and dashboards.
+#
+# Ask; do not fill in. "ok: true" needs a date and evidence that someone can open, and is valid for 180 days.
+# References: references/readiness.md
+
+services:
+  - service: checkout
+    answers:
+      - {item: rotation, ok: true, date: "2026-01-10", evidence: "schedule payments-primary and payments-backup"}
+      - {item: notification, ok: true, date: "2026-01-10", evidence: "test page acknowledged in 2 minutes"}
+      - {item: rollback, ok: true, date: "2025-12-18", evidence: "pipeline run 4812, 6 minutes"}
+      - {item: drill, ok: false, date: "2026-01-10", evidence: "test environment has no payment provider yet"}
+
+    # What is missing and the team decided to live with, for now. Expires on the date.
+    # Not accepted: journeys, metric, zero_alert, owner, rotation, notification.
+    risks:
+      - item: drill
+        reason: the provider's test environment arrives in February
+        owner: payments
+        until: "2026-02-28"
+
+# Questions that came from incidents and apply to every service.
+extra:
+  - item: client_timeouts
+    question: Does every outbound call have a timeout shorter than the caller's?
+    from: 2026-01-14-checkout-stopped

@@ -1,0 +1,17 @@
+apiVersion: openslo/v1
+kind: SLO
+metadata:
+  name: order-confirmation-success
+  annotations:
+    observability/journey: order-confirmation
+spec:
+  service: orders-service
+  indicator:
+    spec:
+      ratioMetric:
+        bad:
+          metricSource: {spec: {query: 'sum(rate(spring_kafka_listener_seconds_count{application="orders-service",spring_kafka_listener_id="order-confirmation",error!="none"}[5m]))'}}
+        total:
+          metricSource: {spec: {query: 'sum(rate(spring_kafka_listener_seconds_count{application="orders-service",spring_kafka_listener_id="order-confirmation"}[5m]))'}}
+  objectives:
+    - target: 0.995

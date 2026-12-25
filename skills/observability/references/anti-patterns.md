@@ -17,7 +17,7 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 
 - [MET — metrics](#met--metrics) · [ATR — attributes](#atr--attributes) · [ERR — errors](#err--errors) · [LOG — logs](#log--logs) · [TRC — tracing](#trc--tracing)
 - [SLO](#slo) · [ALR — alerts](#alr--alerts) · [DSH — dashboards](#dsh--dashboards) · [COL — Collector](#col--collector) · [CST — cost](#cst--cost)
-- [FE — frontend and mobile](#fe--frontend-and-mobile) · [ASY — asynchronous](#asy--asynchronous) · [LLM](#llm)
+- [FE — frontend and mobile](#fe--frontend-and-mobile) · [ASY — asynchronous](#asy--asynchronous) · [LLM](#llm) · [INC — incidents](#inc--incidents)
 
 ---
 
@@ -325,6 +325,21 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Why:** it guards a rare situation; a wrong label is only discovered in the incident.
 - **Fix:** both cases, and the drill when there is a test environment. Source: `critical-journeys.md` §6.
 
+**ALR-15 · Alert that fires and nobody acts · high**
+- **Detect:** `alert_review.py` with the log: accurate, and no action in any answer. Without history, ask the team.
+- **Why:** it interrupts for nothing; the person learns to dismiss it, and dismisses the next one, which mattered.
+- **Fix:** page → ticket, ticket → info or delete. On a critical journey or an SLO, tune it instead. Source: `oncall.md` §2.
+
+**ALR-16 · Page turned on without proof · medium**
+- **Detect:** a new `severity: page` without a backtest, a trial or "fires" and "does not fire" tests; `alert_review.py` shows pages that never fired and have no tests.
+- **Why:** nobody knows whether it catches the problem or how often it lies until it wakes someone up.
+- **Fix:** tests + `--backtest`; without a week of history, a week as a ticket. Source: `oncall.md` §4.
+
+**ALR-17 · Page without first checks that run · low**
+- **Detect:** no `*.checks.yaml` names the alert; `lint_rules.py`.
+- **Why:** the first ten minutes go into typing queries by hand, at night, and each person skips a different one.
+- **Fix:** one check per known hypothesis, proven against a past incident. Source: `investigation.md`.
+
 ## DSH — dashboards
 
 **DSH-01 · More than ~20 panels · low**
@@ -476,3 +491,22 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Detect:** silent retries on 429 without a metric; no quota alert.
 - **Why:** an exhausted quota shows up as slowness or an intermittent failure with no visible cause.
 - **Fix:** `error.type="429"`, quota metric and alert. Source: `llm.md`, `errors.md`.
+
+## INC — incidents
+
+Only if the project keeps postmortems.
+
+**INC-01 · Postmortem without actions, or action without an owner or a priority · high**
+- **Detect:** the Actions table of `observability/incidents/*.md`; `lint_rules.py`.
+- **Why:** what belongs to nobody is not done, and the same incident comes back.
+- **Fix:** owner who accepted it, priority and a result anyone can check. Source: `incidents.md` §6.
+
+**INC-02 · A customer noticed first and the detection did not change · high**
+- **Detect:** "Detected by: customer" and no action that changes an alert or an SLO; `lint_rules.py`. An incident known to the team whose flow still has no metric or alert for that failure is the same finding.
+- **Why:** the cause was fixed, but the next failure of that journey will also be reported by a customer.
+- **Fix:** alert or SLO for the journey, and the metric it needs, proven with a backtest over the day of the incident. Source: `incidents.md` §4.
+
+**INC-03 · Postmortem that blames a person · medium**
+- **Detect:** names of people in the causes; "human error", "forgot", "did not pay attention" as a cause.
+- **Why:** people hide facts when they fear the consequence, and the condition that allowed the mistake stays there.
+- **Fix:** roles instead of names; what the system allowed and what would have caught it. Source: `incidents.md` §5.

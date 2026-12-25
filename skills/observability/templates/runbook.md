@@ -20,6 +20,8 @@ for at least 1 hour and is still failing in the last 5 minutes — at this pace,
 
 ## First checks (5 minutes)
 
+Run them all at once: `python scripts/investigate.py --alert <AlertName> --prometheus <url>` (hypotheses in `<this runbook>.checks.yaml`). Then, by hand:
+
 1. **Service dashboard** (<link>): is the error rate from a single `error.type` or several? Did it start together with a deploy (blue annotation)?
 2. **Dependencies** ("Outbound dependencies" row): any critical dependency with errors or high latency?
 3. **Example traces** (<link to Explore/Tempo filtered by `status=error` and route>): where does the error originate?

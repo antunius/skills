@@ -1,0 +1,19 @@
+groups:
+  - name: orders
+    rules:
+      - alert: PlaceOrderErrorBudgetBurnFast
+        expr: |
+          sum(rate(http_server_requests_seconds_count{application="orders-service",method="POST",uri="/orders",status=~"5.."}[1h]))
+            / sum(rate(http_server_requests_seconds_count{application="orders-service",method="POST",uri="/orders"}[1h])) > (14.4 * 0.005)
+          and on() sum(increase(http_server_requests_seconds_count{application="orders-service",method="POST",uri="/orders"}[1h])) > 100
+        for: 2m
+        labels: {severity: page, team: orders, service: orders-service, journey: place-order}
+        annotations:
+          summary: Placing orders is consuming the error budget 14x faster than normal
+          runbook_url: https://git.example.com/orders/runbooks/place-order.md
+      - alert: HikariPoolSaturated
+        expr: max(hikaricp_connections_active{application="orders-service"} / hikaricp_connections_max{application="orders-service"}) > 0.8
+        labels: {severity: page, team: orders, service: orders-service}
+        annotations:
+          summary: Connection pool above 80%
+          runbook_url: https://git.example.com/orders/runbooks/pool.md

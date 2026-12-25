@@ -1,0 +1,17 @@
+apiVersion: openslo/v1
+kind: SLO
+metadata:
+  name: place-order-availability
+  annotations:
+    observability/journey: place-order
+spec:
+  service: orders-service
+  indicator:
+    spec:
+      ratioMetric:
+        bad:
+          metricSource: {spec: {query: 'sum(rate(http_server_requests_seconds_count{application="orders-service",method="POST",uri="/orders",status=~"5.."}[5m]))'}}
+        total:
+          metricSource: {spec: {query: 'sum(rate(http_server_requests_seconds_count{application="orders-service",method="POST",uri="/orders"}[5m]))'}}
+  objectives:
+    - target: 0.995
