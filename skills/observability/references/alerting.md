@@ -132,7 +132,7 @@ One per alert, in `observability/runbooks/`, linked from the rule. Template: `te
 - **Grouping:** alerts from the same service/incident in a single notification.
 - **Inhibition:** a dependency being down suppresses the alerts of the services that depend on it (the database went down → do not send 15 service alerts).
 - **Deduplication** across replicas/regions.
-- **Scheduled silence** during maintenance.
+- **Scheduled silence** during maintenance; for a recurring window, a mute timing kept as code.
 - **`for` and hysteresis** against flapping (on-off).
 - **Rate, not count.**
 - **Minimum traffic volume — mandatory** in error rate and burn rate alerts: add "and the number of events in the window > N" to the condition (configurable per service). One failed request at 3 a.m. is not "100% errors". The price is silence at low volume, so critical journeys also get the `all_failing` and `stopped` alerts (`critical-journeys.md`).
