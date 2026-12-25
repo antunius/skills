@@ -1,6 +1,6 @@
 ---
 name: observability
-description: Designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Use whenever the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, runbooks, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch, or asks to instrument code, understand why something does not show up in Grafana or know whether a service is healthy, even without saying "observability". Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
+description: Answers questions about, designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Always use it, before answering, when the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, runbooks, incident response, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch — even in a quick or conceptual question ("what is burn rate?") — or asks to instrument code, why something does not show up in Grafana or whether a service is healthy. Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
 argument-hint: "[audit|slo|alerts|dashboard|plan|instrument|debug] [service, folder or journey]"
 ---
 
@@ -24,8 +24,19 @@ Arguments received: `$ARGUMENTS`
 
 - **First word is a mode** (synonyms and the user's language count: `auditar`, `alertas`, `slos`): run **only** that mode, whole, with its checklist. The rest of the text is the target. Offer the other modes at the end, in one line.
 - **Missing prerequisite** (e.g. `alerts` without an SLO per journey, `slo` without the service's metric): say what is missing and which mode creates it. Do not fill the hole with a general SLO or with the proxy's metric. If the user asked you to decide on your own, create the minimum prerequisite and say so.
+- **A question, not a task** ("what is burn rate?", "what goes in a runbook?"): answer it (see "Questions").
 - **No argument, but the conversation has a clear request:** recognize the mode from the request (see "Modes").
 - **No argument and no request, or a vague one** ("improve the observability here"): run the opening conversation below before any analysis. Do not start a mode on your own.
+
+### Questions
+
+The user wants to know something, not to have something done. Answer in the same turn:
+
+1. **Read the reference of the subject** in the "Reference map" before answering, even if you know the answer: it holds the position this skill takes. Read only what the question needs.
+2. **Answer first**, in the user's language and at the size of the question. Look at the repository only if the question is about it ("is our alert right?").
+3. **Do not** create files, run a whole mode or start the opening conversation.
+4. If it helps, **offer in one line** the mode that applies the answer ("I can write the runbooks of your alerts: `alerts`").
+5. If the references do not cover it, say that the answer is general knowledge and not a rule of this skill.
 
 ### Opening conversation
 
@@ -179,6 +190,7 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 | Which business flows to watch, brainstorm, metrics they need | `references/business-flows.md` |
 | SLI/SLO/error budget | `references/slo.md` |
 | Alerts and runbooks | `references/alerting.md` |
+| On-call, severity, routing, incidents | `references/alerting.md` §2, §7, §9 and §16 |
 | Dashboards | `references/dashboards.md` |
 | OTel Collector | `references/collector.md` |
 | Cost, cardinality, retention | `references/cost-and-cardinality.md` |
