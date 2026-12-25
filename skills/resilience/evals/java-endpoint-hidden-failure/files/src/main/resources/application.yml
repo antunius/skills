@@ -1,0 +1,14 @@
+spring:
+  application:
+    name: checkout-service
+  datasource:
+    url: jdbc:postgresql://localhost:5432/checkout
+    username: checkout
+    password: checkout
+  jpa:
+    hibernate:
+      ddl-auto: update
+  http:
+    client:
+      connect-timeout: 1s
+      read-timeout: 3s

@@ -2,7 +2,7 @@
 """Heuristic scan for resilience risks in Java/Kotlin + Spring projects — no external dependencies.
 
     python scan_risks.py <repo> [--format text|json|markdown] [--output FILE]
-                                [--fail-on high|medium|low] [--include-tests]
+                                [--fail-on high|medium|low] [--include-tests] [--flows | --failure-points]
 
 Reads .java/.kt files and application*.{yml,yaml,properties}. The configuration is flattened into dotted keys
 with relaxed binding (lowercase, without '-' or '_'), so `connect-timeout`, `connectTimeout` and
@@ -26,7 +26,9 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import error_paths as ep  # noqa: E402
 import res_yaml  # noqa: E402
+from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
 
 HIGH, MEDIUM, LOW = "high", "medium", "low"
 SEVERITY_RANK = {LOW: 1, MEDIUM: 2, HIGH: 3}
@@ -71,6 +73,10 @@ FIX = {
                "(Error swallowed in the middle of the flow)",
     "multi-store": "Inbox + progress per step with an idempotent key, reordering, outbox or saga; @Transactional covers a "
                    "single database — references/faults/consistency.md (Failure in the middle of a flow)",
+    "ignored": "Check the result, or throw instead of returning false/null — references/faults/consistency.md "
+               "(Error swallowed in the middle of the flow)",
+    "background": "Wait for the result and handle the error, or record the step before it runs (outbox) — "
+                  "references/faults/consistency.md (Error swallowed in the middle of the flow)",
     "acks": "acks=all + enable.idempotence=true in the producer — references/java-spring.md §4",
 }
 
@@ -115,7 +121,8 @@ WRITE_MAPPING = re.compile(
 REMOTE_NAME = re.compile(r"(?:Client|Gateway)$")
 HTTP_LIB_TYPE = re.compile(r"^(?:Rest|Web|Http|OkHttp|CloseableHttp)\w*Client$")
 READ_VERB = re.compile(
-    r"^(?:get|find|list|search|fetch|read|load|query|check|is|has|exists|count|quot|consult|busc|obt|obter|cota|"
+    r"^(?:(?:is|has|check|list)(?!(?-i:[a-z]))|"             # isPaid() reads; issue() and checkout() do not
+    r"get|find|search|fetch|read|load|query|exists|count|quot|consult|busc|obt|obter|cota|"
     r"calcul|verific|valid|lista|pesquis|simul)", re.I)
 # Flow with durable state: persisted saga or workflow engine. "compensate()" alone is not enough (lost in a crash).
 DURABLE_FLOW = re.compile(
@@ -123,10 +130,6 @@ DURABLE_FLOW = re.compile(
     r"\borg\.axonframework\b|\bSagaLifecycle\b", re.I)
 COMPENSATION = re.compile(r"\bcompensa\w*\s*\(|\bcompensate\w*\s*\(|\bestorn\w*\s*\(|\brefund\w*\s*\(", re.I)
 LOOP = re.compile(r"\bfor\s*\(|\.\s*forEach\s*(?:\(|\{)")
-# The catch does something besides logging: rethrows, exits, compensates or records the state.
-HANDLED_CATCH = re.compile(
-    r"\bthrow\b|\breturn\b|\bcontinue\b|\.\s*save\w*\s*\(|\bset\w*(?:Status|Estado)\w*\s*\(|"
-    r"pendent|pending|falh\w*\s*\(|fail\w*\s*\(|compensa|estorn|refund|outbox|reagend|retry", re.I)
 # Where a step writes: type of the field → store. Types that are not here and end in Client/Gateway count as HTTP.
 STORE_TYPES = [(re.compile(rx), kind) for rx, kind in (
     (r"^(?:NamedParameter)?Jdbc(?:Template|Operations|Client|AggregateTemplate)$|^EntityManager$|^DSLContext$|^R2dbcEntityTemplate$",
@@ -155,8 +158,6 @@ FLOW_ENTRY = re.compile(r"@(KafkaListener|KafkaHandler|RabbitListener|SqsListene
 EVENT_LISTENER = re.compile(r"@(?:Transactional)?EventListener\b")
 COLLECTION_FIELD = r"\b(?:List|Collection|Set|Iterable|ObjectProvider|Optional)\s*<\s*(?:\?\s*extends\s+)?(\w+)(?:\s*<[^<>]*>)?\s*>\s+%s\b"
 COLLECTION_FIELD_KT = r"\b%s\s*:\s*(?:List|Collection|Set|Iterable)\s*<\s*(?:out\s+)?(\w+)"
-# Inserting and ignoring the duplicate is the idempotency idiom, not a swallowed error.
-DUPLICATE_CATCH = re.compile(r"DuplicateKey|DataIntegrityViolation|ConstraintViolation|OptimisticLock")
 HONEST_FALLBACK = re.compile(
     r"\bthrow\b|pend|fail|falh|unavailable|indispon|degrad|estimat|estimad|outbox|enqueue|retry|reagend|"
     r"Optional\s*\.\s*empty|return\s+(?:false|null)\b", re.I)
@@ -360,20 +361,6 @@ def mask_source(text: str) -> str:
         else:
             i += 1
     return "".join(out)
-
-
-def match_brace(masked: str, open_idx: int, open_ch: str = "{", close_ch: str = "}") -> int:
-    """Index of the closing character matching masked[open_idx] (or len-1 if it does not close)."""
-    depth = 0
-    for i in range(open_idx, len(masked)):
-        ch = masked[i]
-        if ch == open_ch:
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                return i
-    return len(masked) - 1
 
 
 def header_start(masked: str, pos: int, floor: int) -> int:
@@ -882,7 +869,7 @@ class Scanner:
                              "previous ones have already been applied and redoing the batch repeats them", "batch", conf)
                     break
     @staticmethod
-    def _swallowing(meth: Method) -> List[Tuple[int, int, int]]:
+    def _swallowing(meth: Method, methods: List[Method] = []) -> List[Tuple[int, int, int]]:
         """(start, end, catch position) of each try whose catch hides the error."""
         out, body = [], meth.masked_body
         for m in re.finditer(r"\btry\b[^{]*\{", body):
@@ -893,7 +880,7 @@ class Scanner:
                 if not c:
                     break
                 cend = match_brace(body, pos + c.end() - 1)
-                if not HANDLED_CATCH.search(meth.body[pos + c.end():cend]) and not DUPLICATE_CATCH.search(c.group(0)):
+                if not HANDLED_CATCH.search(ep.handling(meth.body[pos + c.end():cend], methods)) and not DUPLICATE_CATCH.search(c.group(0)):
                     out.append((m.end(), end, pos + len(c.group(0)) - len(c.group(0).lstrip())))
                     break
                 pos = cend + 1
@@ -1043,7 +1030,7 @@ class Scanner:
                 leaf(pos, label, "http")
         for pos, name, targets, every in self._fan_out(src, meth):
             nested(pos, name, targets, every)
-        hidden = self._swallowing(meth)
+        hidden = self._swallowing(meth, src.methods)
         loops = [(m.start(), match_brace(body, m.end() - 1, body[m.end() - 1], ")" if body[m.end() - 1] == "(" else "}"))
                  for m in re.finditer(r"\.\s*forEach\s*[({]", body)]
         for m in re.finditer(r"\b(?:for|while)\s*\(", body):
@@ -1124,30 +1111,74 @@ class Scanner:
                      f"{flow.entry}(): {len(flow.steps)} writes in {flow.units()} separate commits ({names}) — a failure or crash "
                      f"midway leaves the previous ones applied{extra}. Test a failure in each step (--flows)", "multi-store", MEDIUM)
         self._swallowed_steps()
+        self._ignored_results()
+
+    def _ignored_results(self) -> None:
+        """The method turns the failure of a write into false/null and the caller does not look at it."""
+        quiet: Dict[int, str] = {}
+        for src in self.sources:
+            for meth in src.methods:
+                spans = [(a, b) for a, b, verdict, _, _ in ep.catch_spans(meth, src.methods) if verdict == "default"]
+                if spans:
+                    top: Dict[int, List[FlowStep]] = {}
+                    self._steps(src, meth, top=top)
+                    inside = [st for p in sorted(top) if any(a <= p <= b for a, b in spans) for st in top[p]]
+                    if inside:
+                        quiet[id(meth)] = LOW if self._accessory(inside) else HIGH
+        for src in self.sources:
+            for meth in src.methods:
+                for pos, typ, name, targets in self._callees(src, meth):
+                    levels = [quiet[id(t)] for _, t in targets if id(t) in quiet]
+                    if levels and ep.discarded(meth.masked_body, pos, src.kotlin):
+                        label = f"{typ}.{name}" if typ else name
+                        self.add("RES-CONS-07", max(levels, key=SEVERITY_RANK.get), src.rel, meth.line_of(pos),
+                                 f"{meth.name}(): {label} answers false/null/empty when it fails and nobody checks it — the flow goes "
+                                 "on as if the step had succeeded", "ignored", MEDIUM)
+
+    @staticmethod
+    def _accessory(steps: List[FlowStep]) -> bool:
+        return all(st.store in ("redis", "mail") for st in steps)
 
     def _swallowed_steps(self) -> None:
         for src in self.sources:
             if DURABLE_FLOW.search(src.masked) or DURABLE_FLOW.search(src.text[:src.text.find("{")]):
                 continue
             for meth in src.methods:
-                hidden = self._swallowing(meth)
+                hidden = self._swallowing(meth, src.methods)
                 fallback = re.search(r"fallbackMethod\s*=\s*\"(\w+)\"", meth.header)
-                if not hidden and not fallback:
+                detached = ep.is_async(src, meth)
+                threads = ep.background_spans(meth.masked_body)
+                chained = re.search(r"\bonError\w+|\bwhenComplete|\bexceptionally|\bonStatus\b|\bsubscribe\b", meth.masked_body)
+                if not (hidden or fallback or detached or threads or chained):
                     continue
                 top: Dict[int, List[FlowStep]] = {}
                 self._steps(src, meth, top=top)
+                lost: List[Tuple[int, FlowStep]] = []
+                for p in sorted(top):
+                    end = ep.local_end(meth, p, src.methods)
+                    reactive = ep.reactive_end(meth.masked_body, meth.body, p, src.methods)
+                    if reactive == "swallowed":
+                        self.add("RES-CONS-05", LOW if self._accessory(top[p]) else HIGH, src.rel, meth.line_of(p),
+                                 f"{meth.name}(): error from {top[p][0].label} swallowed in the call chain (onError…/onStatus) — the "
+                                 "flow goes on as if the step had succeeded; acceptable only for an accessory step", "swallow", MEDIUM)
+                    elif "background" in (end, reactive) or (end is None and detached):
+                        lost += [(p, st) for st in top[p]]
+                if lost:
+                    self.add("RES-CONS-08", LOW if self._accessory([st for _, st in lost]) else HIGH, src.rel, meth.line_of(lost[0][0]),
+                             f"{meth.name}(): {', '.join(dict.fromkeys(st.label for _, st in lost))} runs in the background and its "
+                             "error reaches nobody, at most the log — the caller answers, or the message is committed, before the step is done",
+                             "background", MEDIUM)
                 for a, b, catch in hidden:
                     inside = [st for p in sorted(top) if a <= p <= b for st in top[p]]
                     if inside:
-                        accessory = all(st.store in ("redis", "mail") for st in inside)
-                        self.add("RES-CONS-05", LOW if accessory else MEDIUM, src.rel, meth.line_of(catch),
+                        self.add("RES-CONS-05", LOW if self._accessory(inside) else HIGH, src.rel, meth.line_of(catch),
                                  f"{meth.name}(): error from {inside[0].label} swallowed in the catch — the flow goes on as if the "
                                  "step had succeeded; acceptable only for an accessory step, never for payment or stock",
                                  "swallow", MEDIUM)
                 if fallback and top:
                     target = next((x for x in src.methods if x.name == fallback.group(1)), None)
                     if target and not HONEST_FALLBACK.search(target.body):
-                        self.add("RES-CONS-05", MEDIUM, src.rel, target.line,
+                        self.add("RES-CONS-05", HIGH, src.rel, target.line,
                                  f"{target.name}(): fallback of a write ({next(iter(top.values()))[0].label}) with no error, pending "
                                  "or failed state — whoever calls it takes the step as done", "swallow", LOW)
 
@@ -1420,12 +1451,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="minimum severity that makes the exit code 1 (default: medium)")
     ap.add_argument("--flows", action="store_true",
                     help="lists, step by step, the listeners/endpoints/jobs with two or more writes (always exit 0)")
+    ap.add_argument("--failure-points", action="store_true",
+                    help="lists every external call, read or write: what was already done and who finds out if it fails (always exit 0)")
     ap.add_argument("--include-tests", action="store_true", help="includes src/test in the scan")
     args = ap.parse_args(argv)
     if not os.path.isdir(args.repo):
         print(f"error: directory not found: {args.repo}", file=sys.stderr)
         return 2
-    if args.flows:
+    if args.failure_points:
+        import failure_points
+        scanner = Scanner(args.repo, args.include_tests)
+        scanner.scan()
+        findings, text = [], failure_points.render(failure_points.collect(scanner), args.format, args.repo)
+    elif args.flows:
         scanner = Scanner(args.repo, args.include_tests)
         scanner.scan()
         findings, text = [], render_flows(scanner.flows(), args.format, args.repo)
