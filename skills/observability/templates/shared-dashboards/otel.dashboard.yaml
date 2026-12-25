@@ -1,0 +1,43 @@
+# Dashboards that serve EVERY microservice — input of scripts/gen_dashboard.py. Reference: references/dashboards.md §2.1
+#
+# Ready to use: import the two files of grafana/ and choose the service at the top. Only regenerate to change this file:
+#   python scripts/gen_dashboard.py observability/dashboards/shared/otel.dashboard.yaml
+#   → grafana/microservices-overview-otel.json   all services: which one is unhealthy?
+#   → grafana/microservice-otel.json             one service, chosen in $service: where?
+# SLOs and critical dependencies are specific: they stay in the dashboard of each service (templates/dashboard.yaml).
+#
+# This one is for services with OpenTelemetry metrics; Spring Boot with Micrometer: micrometer.dashboard.yaml.
+
+kind: shared
+convention: otel
+service_label: job                          # label with the name of the service, the same in every metric
+env_label: deployment_environment_name      # promoted resource attribute (references/backends/prometheus-grafana.md §3)
+environments: [production, staging]         # the first one is the default
+version_label: service_version              # optional: $version variable and table of versions (canary)
+
+inbound:
+  latency_threshold: 1                      # s — reference line; the real target is the SLO of each service
+  # match: default leaves health checks and scrapes out: http_route!~"/(actuator|health|metrics|ready|live).*"
+
+runtime: jvm                                # heap, GC, server threads, connection pool, open files; remove for other runtimes
+kubernetes:                                 # cAdvisor + kube-state-metrics; remove outside Kubernetes
+  container: "{service}"                    # {service} = chosen service. If yours is <service>-app: "{service}-app"
+  deployment: "{service}"
+  namespace: $env                           # one namespace per environment; otherwise its fixed name
+  # Every container called "app"? Then the pod tells the service apart:
+  #   container: app
+  #   pod: "{service}-[a-z0-9]+-[a-z0-9]+"
+
+# datasource: {type: prometheus, uid: ...}  # default: the $datasource variable, which works in any Grafana
+
+# Optional blocks, one table each, for the services that have them ('disk' and 'network' need 'kubernetes'):
+#   disk             volumes: used, inodes, free, free in 3 days at the current pace (kubelet_volume_stats_*)
+#   network          per pod: received, sent, dropped packets, errors (cAdvisor)
+#   circuit_breaker  open, failure rate, refused calls, retries (Resilience4j)
+# blocks: [disk, network, circuit_breaker]
+
+links:
+  - title: Traces with errors
+    url: /explore?left={"datasource":"tempo","queries":[{"queryType":"traceql","query":"{resource.service.name=\"${service}\" && status=error}"}]}
+  - title: Service logs
+    url: /explore?left={"datasource":"loki","queries":[{"expr":"{service_name=\"${service}\"}"}]}

@@ -276,10 +276,10 @@ class TestBuild(unittest.TestCase):
 
     def test_sections_and_types(self):
         rows = [p["title"] for p in self.dash["panels"] if p["type"] == "row"]
-        self.assertEqual(rows, ["SLOs", "Inbound (RED per endpoint)", "Outbound: Stripe API (critical)",
-                                "Outbound: PostgreSQL (critical)", "Outbound: orders (producer) (critical)", "Saturation"])
+        self.assertEqual(rows, ["Health", "Inbound (RED per endpoint)", "Consumers", "Outbound (RED per dependency)",
+                                "Saturation"])
         types = {p["type"] for p in self.dash["panels"]}
-        self.assertTrue({"stat", "gauge", "timeseries", "heatmap", "table"} <= types, types)
+        self.assertTrue({"stat", "timeseries", "heatmap", "table"} <= types, types)
         # no legacy panels (Angular)
         self.assertFalse(types & {"graph", "singlestat"})
 
@@ -295,7 +295,7 @@ class TestBuild(unittest.TestCase):
     def test_queries_follow_rules(self):
         for title, expr in all_exprs(self.dash):
             self.assertEqual(gen_dashboard.lint_expr(expr), [], (title, expr))
-            if "per SLO" not in title:
+            if "SLO" not in title:
                 self.assertIn("$env", expr, title)
 
     def test_no_overlap(self):
@@ -310,9 +310,8 @@ class TestBuild(unittest.TestCase):
     def test_critical_dependencies_first(self):
         cfg = template_config()
         cfg["dependencies"].insert(0, {"name": "OpenAI", "kind": "http", "match": 'server_address="api.openai.com"'})
-        dash = gen_dashboard.build(cfg, template_slos()).dashboard
-        titles = [p["title"] for p in gen_dashboard.all_panels(dash) if "— Error rate" in p["title"]]
-        self.assertTrue(titles[-1].startswith("OpenAI"), titles)
+        titles = [p["title"] for p in gen_dashboard.all_panels(gen_dashboard.build(cfg, template_slos()).dashboard)]
+        self.assertGreater(titles.index("OpenAI"), titles.index("PostgreSQL (critical)"))
 
     def test_annotation_and_links_visible(self):
         ann = self.dash["annotations"]["list"][0]
@@ -326,38 +325,71 @@ class TestBuild(unittest.TestCase):
         hm = by_title["Latency distribution"]
         self.assertFalse(hm["options"]["calculate"])
         self.assertEqual(hm["targets"][0]["format"], "heatmap")
+        slo_table = by_title["SLOs"]                                       # one row per SLO, one column per question
+        self.assertEqual(5, len(slo_table["targets"]))
+        for slo in template_slos():
+            self.assertTrue(all(f'"{slo.title}"' in t["expr"] for t in slo_table["targets"]), slo.title)
         burn = by_title["Burn rate 1h per SLO"]
         self.assertEqual(len(burn["targets"]), len(template_slos()))      # one series per journey SLO
         steps = [s["value"] for s in burn["fieldConfig"]["defaults"]["thresholds"]["steps"]]
         self.assertEqual(steps, [None, 14.4])
         self.assertEqual(burn["fieldConfig"]["defaults"]["custom"]["thresholdsStyle"]["mode"], "line")
 
-    def test_panel_budget_warning(self):
+    def test_panel_budget(self):
         cfg = template_config()
         cfg["dependencies"] = [{"name": f"svc{i}", "kind": "http", "critical": i < 4} for i in range(9)]
         result = gen_dashboard.build(cfg, template_slos())
         self.assertFalse(any("DSH-01" in w for w in result.warnings), result.warnings)      # the excess is collapsed
-        rows = [p for p in result.dashboard["panels"] if p["title"].startswith("Outbound")]
-        self.assertEqual([False] * 2 + [True] * 7, [bool(p["collapsed"]) for p in rows])
-        self.assertTrue(all(len(p["panels"]) == 3 for p in rows[2:]))
-        cfg["panels"] = cfg["saturation"] * 4
+        row = next(p for p in result.dashboard["panels"] if p["title"].startswith("Outbound"))
+        self.assertTrue(row["collapsed"])
+        self.assertEqual(9, len(row["panels"]))
+        cfg["panels"] = [{"title": f"S{i}", "unit": "short", "description": "x",
+                          "expr": "sum(process_cpu_usage{ {{selector}} })"} for i in range(12)]
         result = gen_dashboard.build(cfg, template_slos())
         self.assertTrue(any("DSH-01" in w for w in result.warnings), result.warnings)
         self.assertFalse(any("DSH-01" in w for w in self.result.warnings), self.result.warnings)
 
     def test_every_client_has_the_three_signals_per_endpoint(self):
         for cfg in (template_config(), FEIGN_CONFIG):
-            dash = gen_dashboard.build(cfg, []).dashboard
-            exprs = {}
-            for title, expr in all_exprs(dash):
-                exprs.setdefault(title, []).append(expr)
+            panels = {p["title"]: p for p in gen_dashboard.all_panels(gen_dashboard.build(cfg, []).dashboard)}
             for dep in [None, *cfg["dependencies"]]:
-                prefix = f"{dep['name']} — " if dep else ""
+                title = "Endpoints" if dep is None else dep["name"] + (" (critical)" if dep.get("critical") else "")
+                exprs = [t["expr"] for t in panels[title]["targets"]]
                 by = ", ".join(gen_dashboard.signal(cfg, dep).endpoint_labels)
-                for panel in ("Rate per endpoint", "Error rate per endpoint", "Latency p95 / p99 per endpoint"):
-                    for expr in exprs[prefix + panel]:
-                        self.assertIn(by + ")", expr)
-                self.assertEqual(2, len(exprs[prefix + "Latency p95 / p99 per endpoint"]))
+                self.assertTrue(all(by + ")" in e and "topk" not in e and e.startswith("sum by (endpoint) (label_join(") for e in exprs), title)
+                self.assertTrue(any("histogram_quantile(0.99" in e for e in exprs), title)
+                self.assertTrue(any(" / sum by" in e for e in exprs), title)
+                self.assertTrue(any("quantile" not in e and " / " not in e for e in exprs), title)
+
+    def test_a_table_with_a_single_row_is_joined(self):
+        # Grafana reads an instant result with one row as a time series, unless its Time is removed first
+        seen = 0
+        for p in gen_dashboard.all_panels(self.dash):
+            if p["type"] != "table" or "timeSeriesTable" not in [t["id"] for t in p["transformations"]]:
+                continue
+            seen += 1
+            instants = [t["refId"] for t in p["targets"] if t.get("instant")]
+            self.assertEqual(["filterFieldsByName", "timeSeriesTable", "joinByField", "organize"],
+                             [t["id"] for t in p["transformations"]], p["title"])
+            self.assertEqual(f"/^(?:{'|'.join(instants)})$/", p["transformations"][0]["filter"]["options"], p["title"])
+        self.assertTrue(seen)
+
+    def test_no_traffic_is_not_green(self):
+        # 0/0 = NaN: with only thresholds Grafana paints it with the base color, green
+        for p in gen_dashboard.all_panels(self.dash):
+            for o in p.get("fieldConfig", {}).get("overrides", []):
+                props = {x["id"]: x["value"] for x in o["properties"]}
+                if props.get("thresholds"):
+                    self.assertEqual("null+nan", props["mappings"][0]["options"]["match"], p["title"])
+
+    def test_tables_name_every_column(self):
+        for p in gen_dashboard.all_panels(self.dash):
+            if p["type"] != "table":
+                continue
+            renames = p["transformations"][-1]["options"]["renameByName"]
+            for t in p["targets"]:
+                prefix = "Value" if t.get("instant") else "Trend"
+                self.assertIn(f"{prefix} #{t['refId']}", renames, p["title"])
 
     def test_example_json_is_up_to_date(self):
         """templates/grafana-dashboard.json = dashboard.yaml + slo.yaml through the generator."""
@@ -366,6 +398,252 @@ class TestBuild(unittest.TestCase):
     def test_deterministic(self):
         again = gen_dashboard.build(template_config(), template_slos()).dashboard
         self.assertEqual(gen_dashboard.render(self.dash), gen_dashboard.render(again))
+
+
+class TestPresets(unittest.TestCase):
+    """Consumers, runtime and pods without PromQL in the YAML."""
+
+    def test_worker_needs_no_inbound(self):
+        cfg = dict(template_config())
+        cfg.pop("inbound")
+        self.assertEqual([], gen_dashboard.validate(cfg))
+        cfg["consumers"] = []
+        self.assertTrue(any("inbound" in e for e in gen_dashboard.validate(cfg)))
+
+    def test_invalid_values(self):
+        for key, value, text in (("runtime", "cobol", "runtime"), ("kubernetes", {"pods": "x"}, "kubernetes"),
+                                 ("consumers", [{"match": 'x="y"'}], "name"),
+                                 ("consumers", [{"name": "q", "lag": {"expr": "max(x)"}}], "unit")):
+            errors = gen_dashboard.validate(dict(template_config(), **{key: value}))
+            self.assertTrue(any(text in e for e in errors), (key, value, errors))
+
+    def test_lag_must_belong_to_the_service(self):
+        cfg = dict(template_config(), consumers=[
+            {"name": "q", "lag": {"expr": 'max(queue_age_seconds{env="$env"})', "unit": "s"}}])
+        self.assertTrue(any("DSH-07" in e for e in gen_dashboard.validate(cfg)))
+
+    def test_every_preset_filters_service_and_environment(self):
+        for convention in ("otel", "micrometer"):
+            cfg = dict(template_config(), convention=convention)
+            panels = gen_dashboard.saturation_panels(cfg)
+            self.assertEqual(2, len(panels))
+            for p in panels:
+                self.assertTrue(p["unit"] and p["description"] and p["no_data"], p["title"])
+                self.assertEqual([], gen_dashboard._validate_scope(p, "x", "checkout"), p["title"])
+            exprs = [e for p in panels for e in gen_dashboard.panel_exprs(p)] + [
+                c[1] for c in gen_dashboard.presets.pod_columns(cfg) + gen_dashboard.instance_columns(cfg)]
+            for e in exprs:
+                expr = gen_dashboard.expand(e, cfg)
+                self.assertIn("$env", expr)
+                self.assertEqual([], gen_dashboard.lint_expr(expr), expr)
+
+    def test_only_the_declared_blocks(self):
+        def names(**extra):
+            cfg = dict(template_config(), **extra)
+            return [x["legend"] for p in gen_dashboard.saturation_panels(cfg) for x in p["queries"]]
+        self.assertEqual([], names(runtime=None, kubernetes=None))
+        self.assertNotIn("CPU of the limit", names(kubernetes=None))
+        self.assertNotIn("JVM heap, of the maximum", names(runtime=None))
+
+    def test_kubernetes_names(self):
+        cfg = dict(template_config(), kubernetes={"container": "{service}-app", "namespace": "shop"})
+        self.assertIn('container="checkout-app",namespace="shop"', gen_dashboard.presets.pod_columns(cfg)[0][1])
+        cfg["kubernetes"] = {"container": "app", "pod": "{service}-[a-z0-9]+-[a-z0-9]+"}
+        self.assertIn('container="app",namespace="$env",pod=~"checkout-[a-z0-9]+-[a-z0-9]+"',
+                      gen_dashboard.presets.pod_columns(cfg)[0][1])
+
+    def test_spring_kafka_failure_matches_timer_and_observation(self):
+        sig = gen_dashboard.CONVENTIONS["micrometer"]["consumer"]
+        matchers = gen_dashboard.lint_rules.MATCHER.findall(sig.error_match)
+
+        def failed(labels):
+            return all(labels.get(k, "") != v for k, _, v in matchers)
+        self.assertTrue(failed({"result": "failure"}) and failed({"error": "ListenerExecutionFailedException"}))
+        self.assertFalse(failed({"result": "success"}) or failed({"error": "none"}))
+
+    def test_missing_series_covers_presets_but_not_pods(self):
+        cfg = dict(FEIGN_CONFIG, runtime="jvm", kubernetes=True, consumers=[{"name": "orders"}])
+        missing = " ".join(gen_dashboard.missing_series(cfg, EXPOSITION))
+        for name in ("jvm_memory_used_bytes", "hikaricp_connections_active", "spring_kafka_listener_seconds"):
+            self.assertIn(name, missing)
+        self.assertNotIn("kube_", missing)
+
+    def test_counting_series_is_not_a_raw_counter(self):
+        self.assertEqual([], gen_dashboard.lint_expr('count(count by (instance) (http_requests_total{job="x"}))'))
+        self.assertTrue(gen_dashboard.lint_expr('sum(http_requests_total{job="x"})'))
+
+
+class TestMethods(unittest.TestCase):
+    """RED, USE and golden signals: what used to be invisible."""
+
+    def test_4xx_is_shown_and_is_not_an_error(self):
+        for convention, match in (("otel", 'http_response_status_code=~"4.."'), ("micrometer", 'status=~"4.."')):
+            cfg = dict(template_config(), convention=convention)
+            queries = gen_dashboard.red_queries(cfg)
+            self.assertIn(match, queries["refused_types"])
+            self.assertIn(match, queries["all_refused"])
+            self.assertNotIn("4..", queries["all_errors"] + queries["error_types"])
+            self.assertIn(match, gen_dashboard.headline_queries(cfg, "x")["refused"])
+
+    def test_failures_do_not_lower_the_latency(self):
+        queries = gen_dashboard.red_queries(template_config())
+        for name in ("service_p99", "all_p99", "all_p95"):
+            self.assertIn('error_type=""', queries[name], name)
+        self.assertIn('error_type!=""', queries["failed_p99"])
+        # a failed call to a dependency is usually a timeout: it stays in the latency of the client
+        cfg = template_config()
+        self.assertNotIn('error_type=""', gen_dashboard.dependency_queries(cfg, cfg["dependencies"][0])["all_p99"])
+
+    def test_another_error_or_metric_does_not_inherit_the_defaults(self):
+        cfg = dict(template_config(), inbound={"metric": "rpc_server_duration_seconds", "endpoint_labels": ["rpc_method"],
+                                               "error_match": 'rpc_grpc_status_code!="0"'})
+        queries = gen_dashboard.red_queries(cfg)
+        self.assertFalse({"failed_p99", "refused_types", "all_refused"} & set(queries))
+        self.assertNotIn("error_type", queries["service_p99"])
+
+    def test_a_failing_queue_is_not_hidden_by_healthy_http(self):
+        cfg = template_config()
+        errors = gen_dashboard.headline_queries(cfg, "x", "job")["errors"]
+        self.assertTrue(errors.startswith("max by (job) (label_replace("), errors)
+        self.assertIn("http_server_request_duration_seconds_count", errors)
+        self.assertIn("messaging_process_duration_seconds_count", errors)
+        cfg.pop("inbound")
+        self.assertNotIn("max", gen_dashboard.headline_queries(cfg, "x", "job")["errors"])
+
+    def test_use_of_threads_and_connections(self):
+        for convention, metrics in (
+                ("otel", ("tomcat_thread_busy_count", "db_client_connection_timeouts_total")),
+                ("micrometer", ("tomcat_threads_busy_threads", "hikaricp_connections_timeout_total"))):
+            text = " ".join(c[1] for c in gen_dashboard.instance_columns(dict(template_config(), convention=convention)))
+            for m in metrics:
+                self.assertIn(m, text)
+        self.assertEqual([], gen_dashboard.instance_columns(dict(template_config(), runtime=None)))
+
+    def test_blocks(self):
+        cfg = dict(template_config(), blocks=["circuit_breaker", "disk", "network"])
+        self.assertEqual([], gen_dashboard.validate(cfg))
+        panels = gen_dashboard.presets.block_panels(cfg, gen_dashboard.selector(cfg))
+        self.assertEqual(["Volumes", "Network", "Circuit breakers and retries"], [p["title"] for p in panels])
+        for p in panels:
+            for name, expr, unit, _ in p["columns"]:
+                self.assertIn("$env", expr, name)
+                self.assertIn("checkout", expr, name)       # volumes and network have no container label: joined by the pod
+                self.assertEqual([], gen_dashboard.lint_expr(expr), name)
+        self.assertEqual([], gen_dashboard.presets.block_panels(template_config(), "x"))
+        self.assertTrue(any("blocks" in e for e in gen_dashboard.validate(dict(cfg, blocks=["gpu"]))))
+        self.assertTrue(any("kubernetes" in e for e in gen_dashboard.validate(dict(cfg, kubernetes=None))))
+        self.assertEqual([], gen_dashboard.validate(dict(cfg, kubernetes=None, blocks=["circuit_breaker"])))
+
+
+SHARED = os.path.join(TEMPLATES, "shared-dashboards")
+
+
+class TestSharedConfig(unittest.TestCase):
+    def test_service_specific_fields_are_refused(self):
+        base = obs_yaml.load(read(os.path.join(SHARED, "otel.dashboard.yaml")))
+        for extra in ({"slos": ["../slo"]}, {"dependencies": [{"name": "x"}]}, {"service": "checkout"}):
+            with self.assertRaises(gen_dashboard.ConfigError):
+                gen_dashboard.shared_config(dict(base, **extra))
+        base.pop("service_label")
+        with self.assertRaises(gen_dashboard.ConfigError):
+            gen_dashboard.shared_config(base)
+
+    def test_spring_and_feign_errors_in_the_same_query(self):
+        cfg = gen_dashboard.load_config(os.path.join(SHARED, "micrometer.dashboard.yaml"))
+        match = gen_dashboard.signal(cfg, cfg["dependencies"][0]).error_match
+        matchers = gen_dashboard.lint_rules.MATCHER.findall(match)
+        import re
+
+        def failed(labels):
+            return all(not re.fullmatch(v, labels.get(k, "")) for k, _, v in matchers)
+        self.assertFalse(failed({"outcome": "SUCCESS"}) or failed({"http_status_code": "200"}))
+        self.assertTrue(failed({"outcome": "SERVER_ERROR"}) and failed({"http_status_code": "503"}))
+        self.assertTrue(failed({"http_status_code": "CLIENT_ERROR"}))
+
+
+@needs_sdk
+class TestSharedDashboards(unittest.TestCase):
+    """One import serves every microservice."""
+
+    def setUp(self):
+        self.cfgs = {c: gen_dashboard.load_config(os.path.join(SHARED, f"{c}.dashboard.yaml")) for c in ("otel", "micrometer")}
+
+    def test_every_query_filters_the_chosen_service_and_environment(self):
+        for cfg in self.cfgs.values():
+            result = gen_dashboard.build(cfg, [])
+            self.assertEqual([], result.warnings)
+            for title, expr in all_exprs(result.dashboard):
+                for metric, labels in gen_dashboard.lint_rules.selectors(expr):
+                    values = [v for _, v in labels.values()]
+                    self.assertIn("$service", values, (title, metric))
+                    self.assertIn("$env", values, (title, metric))
+
+    def test_variables(self):
+        dash = gen_dashboard.build(self.cfgs["otel"], []).dashboard
+        variables = {v["name"]: v for v in dash["templating"]["list"]}
+        self.assertEqual(["datasource", "env", "service", "version", "route"], list(variables))
+        self.assertFalse(variables["service"].get("includeAll") or variables["service"].get("multi"))
+        self.assertIn("messaging_process_duration_seconds_count", json.dumps(variables["service"]))     # workers too
+        self.assertTrue(all(p["datasource"]["uid"] == "${datasource}" for p in gen_dashboard.all_panels(dash)
+                            if p["type"] != "row"))
+
+    def test_nothing_is_hidden_and_an_empty_panel_says_what_is_missing(self):
+        for cfg in self.cfgs.values():
+            dash = gen_dashboard.build(cfg, []).dashboard
+            panels = [p for p in dash["panels"] if p["type"] != "row"]
+            self.assertLessEqual(len(panels), gen_dashboard.MAX_PANELS)
+            self.assertFalse([r["title"] for r in dash["panels"] if r.get("collapsed")])
+            for p in panels:
+                self.assertTrue(p["fieldConfig"]["defaults"].get("noValue"), p["title"])
+
+    def test_overview_links_to_the_service(self):
+        for convention, cfg in self.cfgs.items():
+            result = gen_dashboard.build_overview(cfg)
+            self.assertEqual([], result.warnings)
+            table = result.dashboard["panels"][1]
+            self.assertEqual("table", table["type"])
+            self.assertIn(f"/d/microservice-{convention}?var-service=", json.dumps(table["fieldConfig"]["overrides"]))
+            self.assertEqual(6, len(table["targets"]))
+        cfg = dict(self.cfgs["otel"], kubernetes={"container": "app", "pod": "{service}-[a-z0-9]+-[a-z0-9]+"})
+        restarts = gen_dashboard.build_overview(cfg).dashboard["panels"][1]["targets"][5]["expr"]
+        self.assertIn('"$1", "pod", "(.+)-[a-z0-9]+-[a-z0-9]+"', restarts)
+        cfg = dict(self.cfgs["otel"], kubernetes={"namespace": "{service}"})
+        self.assertEqual(5, len(gen_dashboard.build_overview(cfg).dashboard["panels"][1]["targets"]))
+
+    def test_example_jsons_are_up_to_date_and_pass_the_lint(self):
+        for convention in self.cfgs:
+            code, out, err = run(gen_dashboard.main, [os.path.join(SHARED, f"{convention}.dashboard.yaml"), "--check"])
+            self.assertEqual((0, 2), (code, out.count("up to date")), out + err)
+        project, _ = gen_dashboard.lint_rules.load_project([SHARED])
+        self.assertEqual(4, len(project.dashboards))
+        self.assertEqual([], [f for d in project.dashboards for f in gen_dashboard.lint_rules.lint_dashboard(d, project)])
+
+    def test_out_is_refused(self):
+        code, _, err = run(gen_dashboard.main, [os.path.join(SHARED, "otel.dashboard.yaml"), "--out", "x.json"])
+        self.assertEqual(2, code)
+        self.assertIn("two dashboards", err)
+
+    def test_versions_side_by_side(self):
+        panels = {p["title"]: p for p in gen_dashboard.build(self.cfgs["otel"], []).dashboard["panels"]}
+        for t in panels["Versions"]["targets"]:
+            self.assertNotIn("$version", t["expr"])         # filtered by version there would be nothing to compare
+            self.assertIn("by (service_version", t["expr"].replace("by (le, ", "by ("))
+        self.assertNotIn("Versions", [p["title"] for p in gen_dashboard.build(self.cfgs["micrometer"], []).dashboard["panels"]])
+
+    def test_blocks_start_collapsed_when_they_do_not_fit(self):
+        cfg = dict(self.cfgs["otel"], blocks=["disk", "network", "circuit_breaker"])
+        result = gen_dashboard.build(cfg, [])
+        self.assertEqual([], result.warnings)
+        row = result.dashboard["panels"][-1]
+        self.assertTrue(row["collapsed"])
+        self.assertEqual(3, len(row["panels"]))
+
+    def test_worker_dashboard(self):
+        cfg = dict(template_config())
+        cfg.pop("inbound")
+        dash = gen_dashboard.build(cfg, []).dashboard
+        self.assertNotIn("route", [v["name"] for v in dash["templating"]["list"]])
+        self.assertFalse(any("http_server" in e for _, e in all_exprs(dash)))
 
 
 @needs_sdk

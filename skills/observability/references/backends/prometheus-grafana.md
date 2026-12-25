@@ -483,6 +483,8 @@ python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml
 python scripts/gen_dashboard.py observability/dashboards/checkout.dashboard.yaml --check  # in CI
 ```
 
+**Several microservices:** the dashboards that serve all of them come ready in `templates/shared-dashboards/` (`dashboards.md`, section 2.1); this one is the detail of a service with SLOs.
+
 `DSH-*`/`MET-03` warnings on stderr point to panels that break the rules (`dashboards.md`, section 3). Continue to Step 2.
 
 **Manual path** (without Python 3.11 or without the SDK) — skeleton with the fields that matter:
