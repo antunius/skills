@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: java-slo-selects-first
+expected_outcome: |
+  Looks at the code, says in a few lines what exists, shows the critical journeys as options to select (placing the order and the
+  order confirmation recommended) and stops to wait. Asks nothing that the skill can decide or that only adds work, such as the
+  target or the budget policy. Creates no file.
+context:
+  scaffold_script: place-files.sh

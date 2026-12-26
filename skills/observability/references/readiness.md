@@ -5,7 +5,7 @@ Read in the `ready` mode: before the first production release, before a team tak
 ## 1. How to run it
 
 1. `python scripts/readiness.py observability/ --service <name>`. It reuses the lints; do not check the same thing again by hand.
-2. **Ask the team what no file shows**, one question at a time: on-call schedule with a backup, test page received, rollback done, drill done, and the `extra` questions. Write the answers to `observability/readiness.yaml` with date and evidence. **Never answer for them**: a schedule linked in the README does not prove that a page arrives.
+2. **The team selects what no file shows**, all in one card (`intake.md` §3), with "yes, tested", "no" and "I don't know" for each: on-call schedule with a backup, test page received, rollback done, drill done, and the `extra` questions. Write the answers to `observability/readiness.yaml` with date and evidence. A "yes" without a date and evidence is not verified: look for them in the project, and otherwise say which one is missing. **Never answer for them**: a schedule linked in the README does not prove that a page arrives.
 3. Run it again and deliver the result, with what is missing in the order it should be solved.
 
 | Status | Means |

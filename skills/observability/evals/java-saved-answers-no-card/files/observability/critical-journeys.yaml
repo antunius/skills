@@ -1,0 +1,9 @@
+critical_journeys:
+  - name: place-order
+    confirmed: true
+    service: orders-service
+    metric: http_server_requests_seconds
+  - name: order-confirmation
+    confirmed: true
+    service: orders-service
+    metric: spring_kafka_listener_seconds

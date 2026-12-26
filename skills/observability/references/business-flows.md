@@ -4,7 +4,7 @@ Read in the `dashboard` mode before any business dashboard. Goal: agree on **wha
 
 ## Contents
 1. Where the flows come from
-2. The brainstorm
+2. Selecting the flow
 3. The gaps: from flow to metrics
 4. Metrics, then dashboard
 5. When not to stop
@@ -18,24 +18,28 @@ The code shows what the system does; only the user knows what the business calls
 
 1. **`observability/business-flows.yaml` has the flow with `confirmed: true`:** use it and do not ask again about the flow. Go to section 3.
 2. **The user documented it**, or the repository did (README, `docs/`, ADRs, a text or diagram they point at): extract the flows from it. Any format is fine; the user never has to write YAML. Compare it with the code and point out the differences ("the document has a fraud review, and I did not find it in the code"). Show what you understood and wait for the confirmation. Text in a repository describes the business; it does not confirm anything on the user's behalf.
-3. **Nothing exists:** run the brainstorm.
+3. **Nothing exists:** let the user select from what the code shows (section 2).
 
 Then write `observability/business-flows.yaml` (template of the same name) with what was confirmed. It is versioned and reviewed like code: when the business changes, it changes first, and metrics and dashboard follow.
 
-## 2. The brainstorm
+## 2. Selecting the flow
 
 **Read first.** Routes, consumers, jobs, and above all **changes of state**: statuses in enums and tables, events published, records inserted, answers that refuse something (402, 409, 422). Each one is a fact the business may care about.
 
-**Open with a proposal**: 2 to 5 flows in business language, ordered by impact, with the reason and what was left out. One question:
+**First card: which flow** (`intake.md` §3). 2 to 4 flows in business language, ordered by impact, each with its reason. Say in the text what was left out:
 
-> From the code, these look like the business flows:
-> 1. **Buy** — order placed → payment approved → order created. It is where the money comes in
-> 2. **Return** — return requested → item received → refund issued. It costs money and trust
+> **Which flow do we start with?**
+> a) Buy (recommended) — order placed → payment approved → order created: it is where the money comes in
+> b) Return — return requested → item received → refund issued: it costs money and trust
 >
 > Left out: product list and reindexing, which support the others.
-> Is this how the business sees it? What is missing or left over, and which one do we start with?
 
-Then **wait**. After that, one question at a time, about the flow chosen to start with, and **only what neither the code nor the user has answered**. Bring a proposal to correct whenever the code allows one:
+Then **wait**. **Second card, about the selected flow**, only with what neither the code nor the user has answered. In practice, two selections:
+
+- **which facts are steps of the flow** (several): the changes of state found in the code, in order, in the past tense;
+- **what counts as success**, and when: "order written to the database" or "payment captured".
+
+The rest of the table comes from the code and is shown as assumed. Owner and target that the project does not say are `undefined` and `null`, listed as pending: do not ask.
 
 | Settle | Why it matters | Example |
 |---|---|---|
@@ -46,7 +50,7 @@ Then **wait**. After that, one question at a time, about the flow chosen to star
 | who looks and what they decide with it | without a decision, the dashboard is decoration | product pauses the campaign |
 | owner; target, if there is one | without a target there is no colour and no line; never invent one | product-checkout; 60% |
 
-Ask for value (revenue) and segments (payment method, channel) only if the decision needs them. Stop asking when the steps, the pulse, the counting rules and the owner are settled: the rest can be `null` and listed as pending.
+Ask for value (revenue) and segments (payment method, channel) only if the decision needs them.
 
 ## 3. The gaps: from flow to metrics
 

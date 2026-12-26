@@ -138,13 +138,22 @@ class TestReview(Base):
     def test_noise_alone_never_deletes(self):
         _, doc = self.review(series("Noisy", [(i * 10, i * 10 + 2) for i in range(50)]))
         self.assertNotIn("delete", self.row(doc)["verdict"])
-        self.assertIn("ask", self.row(doc)["verdict"])
+        self.assertIn("possible noise", self.row(doc)["verdict"])
         self.assertIn("ALR-03", self.row(doc)["verdict"])
+
+    def test_possible_noise_needs_repetition_and_short_firings(self):
+        far = [(i * 1500, i * 1500 + 5) for i in range(6)]
+        cases = ((far, {}, True), (far[:4], {}, False), ([(a, a + 60) for a, _ in far], {}, False),
+                 (far, {"failure_case": "stopped"}, False))
+        for times, labels, noisy in cases:
+            _, doc = self.review(series("Noisy", times, **labels))
+            self.assertEqual(noisy, "possible noise" in self.row(doc)["verdict"], (len(times), labels))
+            self.assertNotIn("ask", self.row(doc)["verdict"])
 
     def test_one_answer_does_not_change_a_rule(self):
         _, doc = self.review(series("Noisy", [(0, 5), (2000, 2005)]),
                              log="answers:\n  - {alert: Noisy, at: 2025-12-22T00:03Z, accurate: false, acted: false}\n")
-        self.assertEqual((1, "ask: 1 without an answer"), (self.row(doc)["answered"], self.row(doc)["verdict"]))
+        self.assertEqual((1, "keep"), (self.row(doc)["answered"], self.row(doc)["verdict"]))
 
     def test_critical_journey_and_slo_are_never_deleted(self):
         for name, labels in (("Stopped", {"failure_case": "stopped"}), ("CheckoutErrorBudgetBurnFast", {})):

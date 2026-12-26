@@ -326,7 +326,7 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Fix:** both cases, and the drill when there is a test environment. Source: `critical-journeys.md` §6.
 
 **ALR-15 · Alert that fires and nobody acts · high**
-- **Detect:** `alert_review.py` with the log: accurate, and no action in any answer. Without history, ask the team.
+- **Detect:** `alert_review.py` with the log: accurate, and no action in any answer. Without a log, it is only "possible noise".
 - **Why:** it interrupts for nothing; the person learns to dismiss it, and dismisses the next one, which mattered.
 - **Fix:** page → ticket, ticket → info or delete. On a critical journey or an SLO, tune it instead. Source: `oncall.md` §2.
 

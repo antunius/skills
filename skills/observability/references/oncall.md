@@ -28,11 +28,7 @@ Read in the `oncall` mode, when someone complains about noise, and before turnin
    ```
 
    Use `--selector 'team="payments",env="production"'` in a shared Prometheus. Check the "data for N% of it" line before concluding anything: a short retention looks like a quiet month.
-3. **Ask what the metrics do not know**, one alert at a time, starting with the pages that fired the most (five are enough):
-
-   > `PoolSaturated` woke someone up 22 times in 28 days, 14 of them at night, for about 2 minutes each. When it fired, was there a real problem? Did someone have to do something, or did it go away alone?
-
-   Write the answers to `observability/oncall-log.yaml` (template of the same name) and run it again. If nobody can answer now, the verdict stays "ask"; do not fill it in.
+3. **Ask nothing.** The history shows how often, how long and at what time; it does not show whether the problem was real or whether someone acted, and few people remember it weeks later. If the team keeps `observability/oncall-log.yaml` (template of the same name, filled in at the handoff), the script uses it. Without it, say that this is not known and stop at "possible noise".
 4. **Show the verdicts with the evidence** and propose the changes. **Change no rule in this mode:** with the user's yes, go on in the `alerts` mode.
 
 | Evidence | Verdict |
@@ -43,12 +39,13 @@ Read in the `oncall` mode, when someone complains about noise, and before turnin
 | 3 or more firings within an hour (`ALR-03`) | `for`, longer window, hysteresis |
 | always fires together with others (`ALR-05`) | group or inhibit; keep the one that shows the symptom |
 | never fired | keep if a test or a drill proves it; otherwise prove it |
-| fired and nobody answered | ask; silence is not evidence that it is useless |
+| repeated and short, or flapping, without answers in the log | possible noise: tune or group it, never delete; silence is not evidence that it is useless |
+| fired a few times, without answers in the log | keep |
 
 **Limits of the verdict:**
 - Noise alone never deletes an alert: it takes at least two human answers.
 - An alert of a critical journey or an SLO burn rate is **never** deleted or downgraded here, only tuned. Without it `ALR-11`, `ALR-12` or `ALR-13` come back. If nobody acts on it, the threshold, the volume or the journey itself is wrong.
-- Raising a threshold only to get quiet hides the problem. First ask what makes it fire.
+- Raising a threshold only to get quiet hides the problem. First find out what makes it fire.
 
 **Above the limit?** The next work of the team is stability, not features: fix the causes of the incidents that repeat. Say so in the report, with the shifts and the alerts that caused it.
 
@@ -56,7 +53,7 @@ Read in the `oncall` mode, when someone complains about noise, and before turnin
 
 At the end of the shift: `python scripts/alert_review.py --prometheus <url> --handoff 12h --rules observability/ --log observability/oncall-log.yaml`. It lists what is still firing, what fired and resolved, and which pages nobody answered. The person adds what no metric shows: changes half done, silences that expire, what to watch. Template: `templates/oncall-handoff.md`.
 
-An unanswered page is asked about at the handoff, while whoever was on call still remembers.
+This is the moment to fill in `oncall-log.yaml` (real problem? did someone act?), while whoever was on call still remembers. It is what later turns "possible noise" into a decision.
 
 ## 4. Before turning on a new page
 

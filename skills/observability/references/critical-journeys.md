@@ -3,7 +3,7 @@
 Read in the `plan`, `slo`, `alerts` and `audit` modes. Goal: no journey that costs money or customers stops without someone being told first.
 
 ## Contents
-1. Ask which ones they are
+1. The user selects which ones
 2. What every critical journey must have
 3. The extreme failures
 4. Zero: when it is a failure and when it is normal
@@ -11,22 +11,22 @@ Read in the `plan`, `slo`, `alerts` and `audit` modes. Goal: no journey that cos
 6. Prove it with a real failure
 7. Anti-patterns
 
-## 1. Ask which ones they are
+## 1. The user selects which ones
 
 The code shows the entry points; only the user knows which one hurts. **Never choose in silence.**
 
 1. If `observability/critical-journeys.yaml` exists with `confirmed: true`, use it and do not ask again. Ask only about new entry points that look critical.
-2. Otherwise, build a proposal from `coverage.md` (routes, consumers, jobs) with the reason for each one, and ask **one** question, with the list to correct:
+2. Otherwise, take the candidates from `coverage.md` (routes, consumers, jobs) and show them **to select, several at once** (`intake.md` §3), each with what happens if it stops:
 
-   > From the code, I would treat these as critical:
-   > 1. place an order — `POST /orders` — without it there is no sale
-   > 2. order confirmation — consumer of `orders.created` — the customer waits for the e-mail
+   > **Which journeys are critical?** If one stops for 10 minutes, the company loses money or a customer complains.
+   > a) Place an order (recommended) — `POST /orders`: without it there is no sale
+   > b) Order confirmation (recommended) — consumer of `orders.created`: the customer waits for the e-mail
+   > c) Product list — `GET /products`: annoying, but it does not stop the sale
    >
-   > Left out: `GET /products`, `POST /admin/reindex`.
-   > If one of them stops for 10 minutes, does the company lose money or does a customer complain? Is anything missing or left over?
+   > Left out: `POST /admin/reindex`, internal use.
 
    Then **wait**. Include journeys that do not start in this service (a job from another team, a partner's webhook) if the user mentions them.
-3. Next question, only if the metrics backend cannot answer it: **is there an hour or a day on which zero is normal** for each one? It defines `traffic` (section 4).
+3. In the same card, for `alerts` and only if the metrics backend cannot answer it: **when is it normal to have no traffic?** (never, at night, on weekends) It defines `traffic` (section 4).
 4. Write the answer to `observability/critical-journeys.yaml` (template of the same name), with `confirmed: true`.
 
 **The user said to decide alone, or nobody can answer (CI):** choose, record `confirmed: false`, and list the choice first among the pending decisions. **In `audit`** do not stop: assess the proposed list, record `SLO-08` and ask at the end.
