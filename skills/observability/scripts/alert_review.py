@@ -41,6 +41,7 @@ PAGE = ("page", "critical")
 ENV_LABELS = ("env", "environment", "deployment_environment_name", "cluster")
 LOG_FIELDS = {"alert", "at", "from", "to", "accurate", "acted", "note"}
 FLAPS_PER_HOUR = 3
+NOISY_FIRINGS, NOISY_MEDIAN = 5, 600   # fires this often and is gone in less than 10 minutes
 MIN_ANSWERS = 2                 # one answer is an anecdote; do not change a rule because of it
 
 
@@ -214,7 +215,9 @@ def verdict(mine: List[Firing], incidents: List[List[Firing]], keep: bool) -> st
         others = sorted({f.alert for i in crowded for f in i} - {mine[0].alert})
         out.append(f"group with {', '.join(others)} (ALR-05)")
     if not acted and (page or out) and len(answers) < MIN_ANSWERS:
-        out.append(f"ask: {len(mine) - len(answers)} without an answer")
+        noisy = len(mine) >= NOISY_FIRINGS and sorted(f.end - f.start for f in mine)[len(mine) // 2] < NOISY_MEDIAN
+        if not keep and (out or noisy):
+            out.append("possible noise: nobody recorded whether it was useful")
     return "; ".join(out) or "keep"
 
 

@@ -1,6 +1,6 @@
 # Alerts and runbooks
 
-Read in the `alerts`, `slo` and `audit` modes. Goal: alerts that wake someone up only when users are being affected and there is an action to take — every alert with an owner and a runbook.
+Read in the `alerts`, `runbook`, `slo` and `audit` modes. Goal: alerts that wake someone up only when users are being affected and there is an action to take — every alert with an owner and a runbook.
 
 ## Contents
 1. Principles
@@ -117,6 +117,8 @@ If the service does not emit the metric the alert needs, stop and say so: propos
 ## 7. Runbook
 
 One per alert, in `observability/runbooks/`, linked from the rule. Template: `templates/runbook.md`. Every page also gets the first checks as queries, in `<runbook>.checks.yaml` next to it, run by `scripts/investigate.py` (`investigation.md`).
+
+**Mitigations are only the ones that exist.** A rollback, a flag or a scale command comes from the repository or from the user's selection (`intake.md` §2). Otherwise write it under "Pending" and leave the step out: at 3 a.m., a command that does not exist costs more than an empty line.
 
 1. **What it means** — in one sentence, for someone who has never seen the alert.
 2. **User impact** — who is affected and how.

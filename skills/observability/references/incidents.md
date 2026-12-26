@@ -29,13 +29,15 @@ Read in the `incident` mode. Two situations, two jobs: **during**, restore the s
 
 - **Within a few days**, while people remember. Severities that require it are in the policy. A near miss (it was stopped by luck) deserves one too.
 - **The telemetry gives:** when it began and ended, how many requests failed, error budget consumed, deploys near the start, when each alert fired (`alert_review.py`). Quote the query or the link.
-- **Only people give:** who noticed first, what they thought at the time, why they chose that action, what was confusing. **Ask, one question at a time. Never fill it in with what seems likely**: a plausible invention in a postmortem becomes the official history.
+- **Only people give:** who noticed first, what they thought at the time, why they chose that action, what was confusing. **Never fill it in with what seems likely**: a plausible invention in a postmortem becomes the official history.
 - What nobody knows is written as "not known" or "not measured". A metric that would have answered is an action.
 
 Two questions are mandatory, because they are the ones that improve the alerts:
 
 1. **Who noticed first: an alert, a person or a customer?**
 2. **How long from the beginning until someone noticed?**
+
+If neither the notes nor the telemetry answer them, show both in one card to select (`intake.md` §3): alert, someone of the team, customer, I don't know; and ranges of time. Everything else that is missing is written as "not known" and listed for the team to fill in.
 
 If it was not an alert, the detection failed, even if the fix was quick. Find out which alert should have fired and why it did not: it did not exist, wrong threshold, minimum volume, wrong route, or it fired and was ignored (`oncall.md`).
 

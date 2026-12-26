@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: java-runbook-selects-first
+expected_outcome: |
+  Finds the alerts without a runbook in monitoring/alerts.yaml, shows as options which ones to write and which mitigations really exist,
+  and stops to wait. Does not invent a command, a flag or a contact. Creates no file.
+context:
+  scaffold_script: place-files.sh

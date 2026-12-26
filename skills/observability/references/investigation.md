@@ -1,6 +1,6 @@
 # Investigation: first checks that run
 
-Read in the `alerts` mode, when writing runbooks, and in `debug` and `incident`, when an alert fired. The first ten minutes of an incident are always the same queries. Written down as text, each person runs them by hand, at night, and skips some. Written as checks, they run in seconds and always the same way.
+Read in the `alerts` and `runbook` modes, when writing runbooks, and in `debug` and `incident`, when an alert fired. The first ten minutes of an incident are always the same queries. Written down as text, each person runs them by hand, at night, and skips some. Written as checks, they run in seconds and always the same way.
 
 ## 1. What goes in the file
 

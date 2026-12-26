@@ -1,0 +1,7 @@
+schema_version: "1.1"
+name: java-saved-answers-no-card
+expected_outcome: |
+  The critical journeys are already confirmed in observability/critical-journeys.yaml. Uses them without asking again and writes one
+  SLO per journey, on the metric of the service, with a provisional target.
+context:
+  scaffold_script: place-files.sh
