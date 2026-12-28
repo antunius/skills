@@ -1,6 +1,6 @@
 ---
 name: resilience
-description: Injects real failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with the right microservice pattern — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — proving it with a before/after experiment. Use whenever the user asks "what if this API/database/Kafka/Redis goes down or gets slow?" or "what if one step of the endpoint/consumer fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, liveness/readiness, or wants to reproduce an incident. Do not use for logic bugs without failure/concurrency, telemetry (use observability) or pure load testing.
+description: Injects real failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with the right microservice pattern — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — proving it with a before/after experiment. Use whenever the user asks "what if this API/database/Kafka/Redis goes down or gets slow?" or "what if one step of the endpoint/consumer fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, liveness/readiness, wants to reproduce an incident, or asks why its audit missed one. Not for logic bugs without failure/concurrency, telemetry or postmortems (use observability), or load testing.
 ---
 
 # Resilience
@@ -71,6 +71,7 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
 
 ### `audit`
 - **Typical requests:** "is our service resilient?", "what happens if X goes down?", "review this project's resilience".
+- **"Why did the audit not catch this?"**, or a failure of this kind that **reached production** (duplicate charge, lost event, oversell): follow `references/missed-failures.md` first. It says why the audit was silent, before any code changes, and then goes to `inject`, `fix` and `verify` for the regression test.
 - **Steps:** `python scripts/scan_risks.py <repo> --format markdown` `--flows` (the long flows, step by step) and `--failure-points` (**every external call, read or write**: what was already done and who finds out if it fails) → read each finding and each failure point in the code (the heuristic makes mistakes) → severity of each failure point by the rule below → failure point × protection matrix (`templates/audit-report.md`) covering HTTP, database, messaging, consistency, business rules, cache, lifecycle, overload, network/config → prioritize by business impact × probability.
 - **Read:** `references/patterns.md`, `references/faults/*.md` for the domains present; `references/environment.md` to run.
 - **Every external call is a potential failure,** and the inventory is where it gets an answer. For each one say what happens if it fails, and mark it **essential** (money, stock, order, legal document, or what the user names) or **accessory**; if you cannot tell, essential. The first row that matches gives the severity, so two audits agree:
@@ -96,7 +97,8 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
 - **Checklist:** [ ] every external call of `--failure-points` in the report, with what happens if it fails and its severity · [ ] every multi-step flow with an owner for each failure · [ ] each finding confirmed in the code · [ ] business invariants listed · [ ] every critical and high risk with an experiment scenario · [ ] each of them executed, or with the reason why not · [ ] steps tested/total stated for each long flow, with the reason for each step left out · [ ] each proven failure with a test, or offered, or with the reason why there is none · [ ] `up.sh`, `test.sh`, `down.sh` and `README.md` in the project, tested · [ ] environment torn down.
 
 ### `inject`
-- **Typical requests:** "simulate the database going down", "I want to see what happens with slow shipping", "test a duplicate message".
+- **Typical requests:** "simulate the database going down", "I want to see what happens with slow shipping", "test a duplicate message", "reproduce the incident".
+- **Reproducing something that happened:** start from what triggered it, and confirm that the symptom of the scenario is the one seen in production. If it is different, the hypothesis is wrong.
 - **Steps:** choose the failure in the catalog → choose the injector (`references/injectors.md`) → copy `templates/docker-compose.chaos.yaml` and the scenario from `templates/scenarios/` → fill in hypothesis, steady state, abort and invariants → `python scripts/chaos.py scenario validate` → go/no-go → `scenario run`.
 - **Deliverable:** `resilience/experiments/YYYY-MM-DD-<target>.md` (`templates/experiment-report.md`) + the scenario in `resilience/scenarios/`.
 - **Checklist:** [ ] falsifiable hypothesis · [ ] numeric abort · [ ] invariants declared · [ ] failure undone at the end (the script guarantees it; check).
@@ -120,21 +122,18 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
 - **Checklist:** [ ] pattern chosen by symptom, not by fashion · [ ] common mistake avoided · [ ] time budget closed · [ ] metrics exposed · [ ] test reproduces the failure.
 
 ### `verify`
-- **Steps:** same scenario, same load, after the fix; fill in the before/after table; all invariants green. If it does not pass, go back to `fix` — do not loosen the assertion.
+- **Steps:** same scenario, same load, after the fix; fill in the before/after table; all invariants green. If it does not pass, go back to `fix` — do not loosen the assertion. A failure that already happened in production stays covered by a regression test in the CI.
 
 ### `gameday`
 - **Typical requests:** "I want to run a gameday", "train the team for incidents".
 - **Steps:** `templates/gameday.md`: goal, scenarios from the catalog (from the simplest to the broadest), roles (facilitator, executor, observer, abort owner), window, communication, debrief with findings → tickets. Maturity level from `templates/maturity.md`.
-
-### `postmortem`
-- **Typical requests:** "we had an incident when X went down", "reproduce the incident".
-- **Steps:** timeline → trigger failure → scenario that reproduces it locally → run and confirm it reproduces the symptom → fix → run again → the scenario becomes a regression test in CI.
 
 ## Reference map
 
 | Situation | Read |
 |---|---|
 | Experiment method, go/no-go, maturity, anti-patterns | `references/experiments.md` |
+| Failure that reached production without the audit pointing it out | `references/missed-failures.md` |
 | Choosing and using the injector | `references/injectors.md` |
 | Bringing the app up in Docker (with or without a Dockerfile), isolation, smoke test, shutdown | `references/environment.md` |
 | Pattern index: when to use, when NOT to use, anti-pattern | `references/patterns.md` |
@@ -179,13 +178,14 @@ Templates in `templates/` are models: copy them to the project and fill them in,
 | `docker-compose.app.yaml` | `resilience/` | bring the app up in compose, isolated from the internet |
 | `Dockerfile.chaos`, `Dockerfile.chaos.dockerignore` | `resilience/` | project without a Dockerfile that compiles on its own |
 | `application-chaos.yaml` | `src/main/resources/application-chaos.yaml` | point the app to the proxy, Chaos Monkey |
-| `scenarios/*.yaml` | `resilience/scenarios/` | `inject`, `verify`, `postmortem` |
+| `scenarios/*.yaml` | `resilience/scenarios/` | `inject`, `verify` |
 | `flows/*.yaml` | `resilience/flows/` | flow with several steps: one failure per step |
 | `experiment-report.md` | `resilience/experiments/YYYY-MM-DD-<target>.md` | every experiment |
 | `resilience4j.application.yaml` | merge into `application.yaml` | `fix` with Resilience4j |
 | `tests/*` (`KnownFailure`, `FlowStepFailureTest`, `FlowStepFailureIT`) | `src/test/java/...` | failure of a step in a long flow, found in Docker |
 | `patterns/*` (idempotency, idempotent steps, inbox, outbox, saga) | `src/main/...` + SQL migration | `fix` for business rules/consistency |
 | `FaultInjectionIT.java` | `src/test/java/...` | every `fix` |
+| `skill-gap.md` | `resilience/experiments/YYYY-MM-DD-<name>.skill-gap.md` | a rule of the skill failed or does not exist for a failure that reached production |
 | `gameday.md`, `maturity.md` | `resilience/gamedays/` | `gameday` |
 
 Scripts (Python 3.9+ standard library only; they use PyYAML if installed). Common contract: `--format text|json|markdown`, `--output FILE`, exit **0** ok, **1** findings/hypothesis refuted, **2** invalid input or no-go.
@@ -203,6 +203,7 @@ Scripts (Python 3.9+ standard library only; they use PyYAML if installed). Commo
 - Pattern applied and why that one and not another (including what was discarded).
 - Files created or changed (paths).
 - Before/after table and invariants; say what was **actually executed** and what was only prepared.
+- If the failure had reached production: why the audit did not point it out (one outcome of `references/missed-failures.md`, with evidence) and what changes (`not run`: the scan in the CI).
 - Open items: suggested tickets, business decisions (e.g. which fallback is acceptable), alerts to create with the `observability` skill.
 
 Artifacts follow the project's language; the conversation follows the user's language.
@@ -211,5 +212,6 @@ Artifacts follow the project's language; the conversation follows the user's lan
 
 - Logic bug unrelated to failure, concurrency or duplication → `debugging-wizard`.
 - Instrumenting metrics, logs, traces, SLOs, alerts → `observability`.
+- Postmortem, timeline, detection and mitigation times, incident analysis → `observability` (`incident` mode). It asks this skill only why its audit missed the failure.
 - Load testing to size capacity (without an injected failure) → a load tool (k6, Gatling) directly.
 - CI/CD pipelines and infrastructure in general → `devops-engineer`.

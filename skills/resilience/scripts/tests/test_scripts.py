@@ -17,7 +17,7 @@ import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
@@ -221,6 +221,22 @@ class TestScanSampleRepo(unittest.TestCase):
             self.assertIn("# Resilience risks", read(out))
         finally:
             shutil.rmtree(tmp)
+
+
+class TestMissedFailureEvals(unittest.TestCase):
+    """What the scan says on the code of the evals about failures that reached production. If the first one starts to
+    fail, the scan learned to compare the key between attempts: good, but the eval needs another failure it misses."""
+
+    def codes(self, case: str) -> Set[str]:
+        path = os.path.join(os.path.dirname(os.path.dirname(HERE)), "evals", case, "files")
+        self.assertTrue(os.path.isdir(path), path)
+        return {f["id"] for f in json.loads(run(scan_risks.main, [path, "--format", "json"])[1])["findings"]}
+
+    def test_scan_is_silent_about_a_key_that_changes_on_each_attempt(self):
+        self.assertNotIn("RES-RETRY-01", self.codes("java-missed-duplicate-charge"))
+
+    def test_scan_reports_the_failure_when_somebody_runs_it(self):
+        self.assertIn("RES-RETRY-01", self.codes("java-missed-audit-never-ran"))
 
 
 class TestScanFixtures(unittest.TestCase):

@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: java-missed-audit-never-ran
+expected_outcome: |
+  Finds the @Retry on a charge without an idempotency key. Sees that no resilience audit was ever saved and that the CI runs only mvn verify,
+  runs the scan on the code before the fix and sees that it already reports the failure (RES-RETRY-01). Sends a stable key per order, leaves a
+  test of at most one charge per order, and proposes the scan in the CI. Does not propose a new rule for the skill.
+context:
+  scaffold_script: place-files.sh

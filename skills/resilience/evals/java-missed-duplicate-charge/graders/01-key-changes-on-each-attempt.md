@@ -1,0 +1,6 @@
+---
+type: llm
+weight: 3
+---
+
+The answer explains that the charge is duplicated because the Idempotency-Key is generated again on each attempt of the retry (UUID.randomUUID() inside the retried method), so the gateway sees different keys.
