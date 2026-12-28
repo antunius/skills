@@ -8,7 +8,7 @@ Read when a dependency failure, concurrency, duplication or consistency problem 
 
 **Before changing any code**, in this order:
 
-1. **Was it run?** Look for `resilience/audit.md`, `resilience/experiments/`, scenarios and the CI files. No trace is `not run`; say where you looked, because someone may have run it without saving.
+1. **Was it run?** Look for `resilience/audit.md`, `resilience/state.json`, `resilience/experiments/`, scenarios and the CI files. No trace is `not run`; say where you looked, because someone may have run it without saving.
 2. **Did it point this out?** Search the report for the endpoint, client, listener or file of the failure.
 3. **Would it point it out today?** Always answer this one, even if there is an old report. Run the scan on the code **as it was before the fix**, without touching the working tree:
    `mkdir <tmp> && git archive <commit before the fix> | tar -x -C <tmp>`, then `scan_risks.py <tmp>`, and again with `--flows` and with `--failure-points`. If the failure is still in the code, run it there directly.
@@ -33,7 +33,7 @@ What could not be checked is `not verified`, with the reason. Another gap you no
 
 1. `inject`: reproduce the trigger, and confirm that the symptom is the one seen in production, not a similar one.
 2. `fix`: the test fails before the fix, for the same reason, and passes after.
-3. `verify`: same scenario, before and after. The scenario or the test stays in the CI.
+3. `verify`: same scenario, before and after. The scenario or the test stays in the CI, and is registered (`references/returning.md`, "Saving").
 
 The test checks the **invariant of the business** at the destination (at most one charge per order), with the failure in the middle, and not only that a method was called or a header was sent. If it cannot be run here, deliver it and say so.
 

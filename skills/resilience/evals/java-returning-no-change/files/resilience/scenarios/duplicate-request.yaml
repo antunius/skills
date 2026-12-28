@@ -1,0 +1,19 @@
+name: duplicate-request
+description: "The same order sent twice"
+maturity: L2
+target: http://localhost:8080
+hypothesis: "The same order sent twice: each effect is applied exactly 1 time within 15 s"
+abort: {max_error_rate: 0.5, max_p99_ms: 10000}
+load:
+  method: POST
+  path: /orders
+  headers: {Content-Type: application/json}
+  body: {customerId: c-1, sku: SKU-1, quantity: 1}
+  requests: 2
+  concurrency: 2
+faults:
+  - {type: toxic, proxy: postgres, toxic: latency, attributes: {latency: 300}}
+invariants:
+  - name: applied once
+    command: "docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from orders\""
+    expect: 1

@@ -22,8 +22,7 @@ microservice without a YAML per service: one with a $service variable and the li
 refusals by reason, value and status of the SLOs, with links to the services (references/dashboards.md, section 7).
 
 Rows generated for one service (references/dashboards.md, section 2): Health (strip + versions + one table with every
-SLO + burn rate) → Inbound (service: traffic, errors by type with 4xx, p50/p95/p99; per endpoint: one table, errors and p99 over time;
-heatmap) → Consumers ('consumers': table + lag) → Outbound (one table per client, critical ones first) → Saturation
+SLO + burn rate) → Inbound (traffic, errors and p99 per endpoint over time; tables of endpoints, failure causes and 4xx) → Consumers ('consumers': table + lag) → Outbound (one table per client, critical ones first) → Saturation
 ('runtime: jvm', 'kubernetes') → optional 'blocks' (disk, network, circuit_breaker) → free panels ('saturation', 'panels'). A row of consumers, clients or saturation that
 does not fit in the panel budget (DSH-01) starts collapsed. Variables $env, $route (+ $version),
 deploy annotations (tags deploy + service) and links at the top.
@@ -440,7 +439,7 @@ def _and(sel: str, match: str) -> str:
 
 
 def endpoint_queries(sig: Signal, sel: str) -> Dict[str, str]:
-    """RED per endpoint: rate, error rate, p95 and p99. all_*: every endpoint, for the tables; the charts are top 10."""
+    """RED per endpoint: rate, error rate, p50, p95 and p99. all_*: every endpoint, for the tables; the charts are top 10."""
     by = ", ".join(sig.endpoint_labels)
     total = f"sum by ({by}) (rate({sig.metric}_count{{{sel}}}[$__rate_interval]))"
     failed = f"sum by ({by}) (rate({sig.metric}_count{{{sel},{sig.error_match}}}[$__rate_interval]))"
@@ -449,6 +448,7 @@ def endpoint_queries(sig: Signal, sel: str) -> Dict[str, str]:
         "requests": total,
         # "or total * 0": an endpoint without errors shows 0%, which is different from having no data
         "errors": f"({failed} or {total} * 0) / {total}",
+        "p50": f"histogram_quantile(0.50, {buckets})",
         "p95": f"histogram_quantile(0.95, {buckets})",
         "p99": f"histogram_quantile(0.99, {buckets})",
     }
@@ -471,24 +471,45 @@ def inbound_selector(cfg: Dict[str, Any]) -> str:
 
 def red_queries(cfg: Dict[str, Any]) -> Dict[str, str]:
     sig, sel = signal(cfg), inbound_selector(cfg)
-    by, m = ", ".join(sig.endpoint_labels), sig.metric
-    queries = endpoint_queries(sig, sel)
-    queries["heatmap"] = f"sum by (le) (increase({m}_bucket{{{sel}}}[$__rate_interval]))"
-    queries["total"] = f"sum(rate({m}_count{{{sel}}}[$__rate_interval]))"
-    queries["last_week"] = f"sum(rate({m}_count{{{sel}}}[$__rate_interval] offset 1w))"
-    for p in (50, 95, 99):
-        queries[f"service_p{p}"] = (f"histogram_quantile(0.{p}, sum by (le) "
-                                    f"(rate({m}_bucket{{{_and(sel, sig.ok_match)}}}[$__rate_interval])))")
-    if sig.ok_match:
-        queries["failed_p99"] = (f"histogram_quantile(0.99, sum by (le) "
-                                 f"(rate({m}_bucket{{{sel},{sig.error_match}}}[$__rate_interval])))")
-    if sig.client_match and sig.client_by:
-        queries["refused_types"] = (f"sum by ({', '.join(sig.client_by)}) "
-                                    f"(rate({m}_count{{{sel},{sig.client_match}}}[$__rate_interval]))")
-    if sig.error_by:
-        queries["error_types"] = (f"sum by ({', '.join(sig.error_by)}) "
-                                  f"(rate({m}_count{{{sel},{sig.error_match}}}[$__rate_interval]))")
-    return queries
+    total = f"sum(rate({sig.metric}_count{{{sel}}}[$__rate_interval]))"
+    return {**endpoint_queries(sig, sel), "total": total}
+
+
+def last_week(expr: str) -> str:
+    return expr.replace("[$__rate_interval]", "[$__rate_interval] offset 1w")
+
+
+# "@ end()": a trend is a range query, and without it each instant would choose its own top
+PERIOD = "[$__range] @ end()"
+
+
+def _per_endpoint(sig: Signal, sel: str, func: str, window: str, keep: Tuple[str, ...] = (), suffix: str = "_count",
+                  **names: List[str]) -> str:
+    """Rate or increase with the labels of the endpoint joined in 'endpoint', and those of each name in 'names' in it."""
+    names = {"endpoint": sig.endpoint_labels, **names}
+    labels = [*keep, *(x for found in names.values() for x in found)]
+    expr = f"sum by ({', '.join(labels)}) ({func}({sig.metric}{suffix}{{{sel}}}{window}))"
+    for name, found in names.items():
+        expr = f'label_join({expr}, "{name}", " ", {", ".join(chr(34) + x + chr(34) for x in found)})'
+    return f"sum by ({', '.join([*keep, *names])}) ({expr})"
+
+
+def _keyed(expr: str, labels: List[str], keep: bool = False) -> str:
+    """'id', the key that joins the columns of a table with more than one label. keep: the labels are columns too."""
+    joined = f'label_join({expr}, "id", " ", {", ".join(chr(34) + x + chr(34) for x in labels)})'
+    return joined if keep else f"sum by (id) ({joined})"
+
+
+def breakdown_queries(sig: Signal, sel: str, match: str, name: str, labels: List[str]) -> Dict[str, str]:
+    """Requests that match (failures, or 4xx) per endpoint and per 'labels', which become the column 'name'."""
+    names, sel = ({name: labels} if labels else {}), _and(sel, match)
+    keys = ["endpoint", *names]
+    top = f"topk(10, {_per_endpoint(sig, sel, 'increase', PERIOD, **names)} > 0)"
+    buckets = _per_endpoint(sig, sel, "rate", PERIOD, ("le",), "_bucket", **names)
+    return {"count": _keyed(top, keys, keep=True),
+            "share": _keyed(f"({top} / on() group_left() sum(increase({sig.metric}_count{{{sel}}}{PERIOD})))", keys),
+            "trend": _keyed(f"({_per_endpoint(sig, sel, 'rate', '[$__rate_interval]', **names)} and {top})", keys),
+            "p99": _keyed(f"(histogram_quantile(0.99, {buckets}) and {top})", keys)}
 
 
 def dependency_queries(cfg: Dict[str, Any], dep: Dict[str, Any]) -> Dict[str, str]:
@@ -535,6 +556,45 @@ def headline_queries(cfg: Dict[str, Any], base: str, by: str = "", window: str =
         either = " or ".join(f'label_replace({e}, "from", "{i}", "", "")' for i, e in enumerate(out["errors"]))
         out["errors"] = [f"max{group} ({either})"]
     return {k: " or ".join(v) for k, v in out.items() if v}
+
+
+FAILING_ENDPOINTS = 20
+
+
+def failing_endpoint_queries(cfg: Dict[str, Any], base: str, by: str) -> Dict[str, str]:
+    """The endpoints and queues that failed most in the selected period, in every service. Ordered by the number of
+    failures and not by the rate: one failed call in an endpoint nobody uses is 100%. 'id' is the key that joins the
+    columns, because two services can have the same endpoint."""
+    sources = [(signal(cfg), str(cfg["inbound"].get("match") or ""))] if cfg.get("inbound") is not None else []
+    sources += [(signal(cfg, c, "consumer"), "") for c in (cfg.get("consumers") or [])[:1]]
+
+    def per_endpoint(func: str, window: str, failed: bool = False) -> str:
+        return "(" + " or ".join(_per_endpoint(sig, _and(_and(base, match), sig.error_match if failed else ""), func, window, (by,))
+                                 for sig, match in sources) + ")"
+    keys = [by, "endpoint"]
+    total = per_endpoint("increase", PERIOD)
+    failed = f"topk({FAILING_ENDPOINTS}, {per_endpoint('increase', PERIOD, True)} > 0)"
+    now, failed_now = (per_endpoint("rate", "[$__rate_interval]", x) for x in (False, True))
+    return {"failures": _keyed(failed, keys, keep=True),
+            "errors": _keyed(f"({failed} / {total})", keys),
+            "trend": _keyed(f"(({failed_now} or {now} * 0) / {now} and {failed})", keys),
+            "requests": _keyed(f"({total} and {failed})", keys)}
+
+
+QUESTION = re.compile(r"[^.?]*\?")
+
+
+def asks(description: Any) -> bool:
+    """DSH-09: the description of a panel starts with the question it answers."""
+    return bool(QUESTION.match(str(description or "")))
+
+
+def question_warnings(cfg: Dict[str, Any]) -> List[str]:
+    """DSH-09 in what the YAML describes; the ready-made panels are checked by the tests."""
+    found = [(p.get("title"), p.get("description")) for x in ("saturation", "panels") for p in cfg.get(x) or []]
+    found += [(f"{c['name']}: lag", c["lag"]["description"]) for c in cfg.get("consumers") or [] if (c.get("lag") or {}).get("description")]
+    return [f"DSH-09: panel '{title}': start the description with the question it answers, and say how to read the answer"
+            for title, description in found if not asks(description)]
 
 
 def lint_expr(expr: str) -> List[str]:
@@ -676,7 +736,7 @@ def _import_sdk():
     if sys.version_info < (3, 11):
         raise ConfigError(f"generating the JSON requires Python >= 3.11 (this is {sys.version.split()[0]})")
     try:
-        from grafana_foundation_sdk.builders import (dashboard, gauge, heatmap, prometheus, stat,
+        from grafana_foundation_sdk.builders import (dashboard, gauge, prometheus, stat,
                                                      table, timeseries, common as cb)
         from grafana_foundation_sdk.cog.encoder import JSONEncoder
         from grafana_foundation_sdk.models import common, dashboard as dm, prometheus as pm
@@ -735,27 +795,19 @@ class _Kit:
         return panel.id(next(self._ids)).title(title).description(desc).unit(unit) \
             .datasource(self.ds).span(w).height(h)
 
-    def ts(self, title, desc, unit, queries, w=12, steps=None, line=False, h=9, no_data="", styles=None, bars=False,
-           by_query=None, stack=False):
-        """styles: {series name: {property: value}}, e.g. the dashed reference line of last week. by_query: the same, by refId."""
+    def ts(self, title, desc, unit, queries, w=12, steps=None, line=False, h=9, no_data="", styles=None, stack=False):
+        """styles: {series name: {property: value}}, e.g. the dashed reference line of last week."""
         cb, common, dm = self.sdk["cb"], self.sdk["common"], self.sdk["dm"]
         p = self.sdk["timeseries"].Panel().legend(
             cb.VizLegendOptions().show_legend(True).display_mode(common.LegendDisplayMode.TABLE)
             .placement(common.LegendPlacement.BOTTOM).calcs(["lastNotNull", "max"])).tooltip(
             cb.VizTooltipOptions().mode(common.TooltipDisplayMode.MULTI).sort(common.SortOrder.DESCENDING))
         p = p.line_width(2).show_points(common.VisibilityMode.NEVER).axis_grid_show(True)
-        if bars:
-            p = p.draw_style(common.GraphDrawStyle.BARS).fill_opacity(70).line_width(0).stacking(
-                cb.StackingConfig().mode(common.StackingMode.NORMAL)).color_scheme(
-                self.sdk["dashboard"].FieldColor().mode(dm.FieldColorModeId.SHADES).fixed_color("red"))
-        else:
-            p = p.fill_opacity(35 if stack else 8).gradient_mode(common.GraphGradientMode.OPACITY)
+        p = p.fill_opacity(35 if stack else 8).gradient_mode(common.GraphGradientMode.OPACITY)
         if stack:
             p = p.stacking(cb.StackingConfig().mode(common.StackingMode.NORMAL))
         for name, props in (styles or {}).items():
             p = p.override_by_name(name, [dm.DynamicConfigValue(id_val=k, value=v) for k, v in props.items()])
-        for ref, props in (by_query or {}).items():
-            p = p.override_by_query(ref, [dm.DynamicConfigValue(id_val=k, value=v) for k, v in props.items()])
         for b in queries:
             p = p.with_target(b)
         p = p.axis_soft_min(0)          # an axis that starts at the minimum turns noise into an incident
@@ -808,10 +860,12 @@ class _Kit:
                 "thresholds": {"mode": "absolute", "steps": [{"value": v, "color": c} for v, c in steps]}}
 
     def grid(self, title, desc, key: str, columns, w=24, h=8, no_data="", sort="", key_props=None, instant=(),
-             gauges=(), desc_sort=True):
+             gauges=(), desc_sort=True, labels=None, from_zero=()):
         """One table row per endpoint, pod, SLO or service. columns: (name, query, unit, thresholds or None).
         Each cell has the value and its trend; those in 'instant' have only the value, in the color of the threshold
-        (Grafana draws a sparkline in gray when the color comes from thresholds). 'gauges': proportions drawn as a bar."""
+        (Grafana draws a sparkline in gray when the color comes from thresholds). 'gauges': proportions drawn as a bar.
+        'labels': {label of the first query: column name}, shown in place of the key, which then only joins the columns.
+        'from_zero': trends drawn from zero; with the automatic scale a constant 100% is drawn at the bottom, like a zero."""
         dm, cb = self.sdk["dm"], self.sdk["cb"]
         p, trends, renames = self.sdk["table"].Panel(), {}, {}
         for i, (name, expr, unit, steps) in enumerate(columns):
@@ -831,10 +885,10 @@ class _Kit:
             p = p.override_by_name(name, [dm.DynamicConfigValue(id_val=k, value=v) for k, v in {
                 "unit": unit, **({"custom.minWidth": 220, "min": 0, "max": 1} if name in gauges else
                                  {"custom.width": max(100, 8 * len(name) + 32)} if name in instant else {"custom.minWidth": 110}), "custom.cellOptions": cell,
-                **self.whole(unit), **self.colors(steps)}.items()])
-        order = [key, *renames]
+                **({"min": 0} if name in from_zero else {}), **self.whole(unit), **self.colors(steps)}.items()])
         if len(instant) == 1:           # Grafana only numbers the value when there is more than one table query
-            renames["Value"] = next(iter(instant))
+            renames = {k2: v for k, v in renames.items() for k2 in ([k, "Value"] if k.startswith("Value") else [k])}
+        order = [*(labels or [key]), *renames]
         steps_ = []
         if instant and trends:
             # Grafana takes an instant result with one row (or none) for a time series; without its Time it does not
@@ -845,30 +899,51 @@ class _Kit:
             steps_.append(("timeSeriesTable", trends, None))
         # joined by the row's key, not "merge": with merge, one metric that does not exist breaks the whole table
         steps_ += [("joinByField", {"byField": key, "mode": "outer"}, None),
-                   ("organize", {"excludeByName": {f"Time{n}": True for n in ("", *(f" {i + 1}" for i in range(len(columns))))},
+                   ("organize", {"excludeByName": {**{f"Time{n}": True for n in ("", *(f" {i + 1}" for i in range(len(columns))))},
+                                                   **({key: True} if labels else {})},
                                  "indexByName": {x: i for i, x in enumerate(order)},
-                                 "renameByName": {key: key.capitalize(), **renames}}, None)]
+                                 "renameByName": {**(labels or {key: key.capitalize()}), **renames}}, None)]
         for id_val, options, only in steps_:
             p = p.with_transformation(dm.DataTransformerConfig(id_val=id_val, options=options, filter_val=only))
-        p = p.override_by_name(key.capitalize(), [dm.DynamicConfigValue(id_val=k, value=v) for k, v in {
+        p = p.override_by_name(next(iter(labels.values())) if labels else key.capitalize(), [dm.DynamicConfigValue(id_val=k, value=v) for k, v in {
             "custom.minWidth": 190, **(key_props or {})}.items()])
         if sort:
             p = p.sort_by([cb.TableSortByFieldState().display_name(sort).desc(desc_sort)])
         return self.finish(p, title, desc, "short", w, h, no_data)
 
-    def red_grid(self, title, desc, queries: Dict[str, str], sig: Signal, limit=None, key="endpoint", **extra):
+    def red_grid(self, title, desc, queries: Dict[str, str], sig: Signal, limit=None, key="endpoint", median=False, **extra):
         """Rate, errors and latency per endpoint in a single table (DSH-08). A narrow one leaves the trends out."""
         slow = [(None, "green"), (float(limit), "red")] if limit is not None else None
         columns = [("Rate", "requests", "reqps", None), ("Error rate", "errors", "percentunit", _error_steps()),
                    ("p95", "p95", "s", None), ("p99", "p99", "s", slow)]
         if "all_refused" in queries:
             columns.insert(2, ("4xx", "refused", "percentunit", None))
+        if median:                      # only p99 high = a few slow requests; p50 too = all of them
+            columns.insert(-2, ("p50", "p50", "s", None))
         if extra.get("w", 24) >= 16:
             columns[2:2] = [("Error trend", "errors", "percentunit", None)]
             columns.append(("p99 trend", "p99", "s", None))
         return self.grid(title, desc, key, [
             (name, one_label(queries[f"all_{q}"], sig.endpoint_labels, key), unit, steps) for name, q, unit, steps in columns],
-            sort="Error rate", instant=[c[0] for c in columns if c[0] in ("Error rate", "4xx", "p95", "p99")], **extra)
+            sort="Error rate", instant=[c[0] for c in columns if c[0] in ("Error rate", "4xx", "p50", "p95", "p99")],
+            from_zero=("Error trend",), **extra)
+
+    def breakdown(self, title, desc, sig: Signal, sel: str, match: str, column: str, labels: List[str], count: str, h: int,
+                  no_data: str, failures: bool):
+        """Which requests, in which endpoint: one row per endpoint and cause (failures) or status (4xx)."""
+        x = breakdown_queries(sig, sel, match, column.lower(), labels)
+        columns = [(count, x["count"], "short", None), ("Trend", x["trend"], "reqps", None)]
+        if failures:
+            columns = [columns[0], ("Share", x["share"], "percentunit", None), columns[1], ("p99", x["p99"], "s", None)]
+        return self.grid(title, desc, "id", columns, h=h, sort=count, no_data=no_data, from_zero=("Trend",),
+                         instant=[c[0] for c in columns if c[0] != "Trend"],
+                         labels={"endpoint": "Endpoint", **({column.lower(): column} if labels else {})})
+
+    def traffic(self, title, desc, expr: str, no_data=""):
+        return self.ts(title, desc, "reqps", [self.q(expr, "now"), self.q(last_week(expr), "last week", "B")], w=8, no_data=no_data,
+                       styles={"last week": {"custom.lineStyle": {"fill": "dash", "dash": [6, 6]}, "custom.fillOpacity": 0,
+                                             "custom.lineWidth": 1, "color": {"mode": "fixed", "fixedColor": "gray"}},
+                               "now": {"color": {"mode": "fixed", "fixedColor": "blue"}}})
 
     def free(self, p: Dict[str, Any], cfg: Dict[str, Any]):
         """Panel in the format of 'saturation' (YAML or dashboard_presets.py)."""
@@ -906,8 +981,9 @@ class _Kit:
 
 def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
     kit = _Kit(cfg)
-    sdk, q, ts, single, finish, row = kit.sdk, kit.q, kit.ts, kit.single, kit.finish, kit.row
-    D, dm, common, pm, ds, warnings = sdk["dashboard"], sdk["dm"], sdk["common"], sdk["pm"], kit.ds, kit.warnings
+    sdk, q, ts, row = kit.sdk, kit.q, kit.ts, kit.row
+    D, dm, common, ds, warnings = sdk["dashboard"], sdk["dm"], sdk["common"], kit.ds, kit.warnings
+    warnings += question_warnings(cfg)
     service, shared = cfg["service"], is_shared(cfg)
     convention = cfg.get("convention", "otel")
 
@@ -986,46 +1062,30 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
         lat_steps = [(None, "green"), (float(limit), "red")] if limit is not None else None
         missing = no_data("inbound")
         d = d.with_row(row("Inbound (RED per endpoint)"))
-        d = d.with_panel(ts(
-            "Traffic, now and last week", "Drop against last week on every endpoint = problem before the service (LB, DNS, "
-            "client).", "reqps", [q(rq["total"], "now"), q(rq["last_week"], "last week", "B")], w=8, h=10, no_data=missing,
-            styles={"last week": {"custom.lineStyle": {"fill": "dash", "dash": [6, 6]}, "custom.fillOpacity": 0,
-                                  "custom.lineWidth": 1, "color": {"mode": "fixed", "fixedColor": "gray"}},
-                    "now": {"color": {"mode": "fixed", "fixedColor": "blue"}}}))
-        d = d.with_panel(ts(
-            "Errors by type, and 4xx", "Red bars: failures of the service; a new type right after a deploy (blue annotation) = "
-            "regression. Orange lines: 4xx, refused requests; a jump in 401/403 = broken authentication, in 400/404 = a "
-            "client or a contract that changed.", "reqps",
-            ([q(rq["error_types"], " ".join(f"{{{{{x}}}}}" for x in inbound.error_by))] if "error_types" in rq else
-             [q(rq["errors"], "")]) + (
-                [q(rq["refused_types"], " ".join(f"{{{{{x}}}}}" for x in inbound.client_by), "B")] if "refused_types" in rq else []),
-            w=8, h=10, bars=True, no_data=missing, by_query={"B": {
-                "custom.drawStyle": "line", "custom.stacking": {"mode": "none"}, "custom.fillOpacity": 0,
-                "custom.lineWidth": 2, "color": {"mode": "shades", "fixedColor": "orange"}}} if "refused_types" in rq else None))
-        d = d.with_panel(ts(
-            "Latency p50 / p95 / p99", "Only p99 rising = few slow requests (lock, GC, one dependency); all three = the "
-            "whole service. Click an exemplar to open the trace." + (
-                " Without the failures: they have their own line, because fast ones would lower the p99. Failures near a "
-                "round number = a timeout." if "failed_p99" in rq else ""), "s",
-            [q(rq["service_p50"], "p50"), q(rq["service_p95"], "p95", "B"), q(rq["service_p99"], "p99", "C", exemplar=True)]
-            + ([q(rq["failed_p99"], "p99 of failures", "D", exemplar=True)] if "failed_p99" in rq else []),
-            w=8, h=10, steps=lat_steps, line=True, no_data=missing,
-            styles={**{n: {"color": {"mode": "fixed", "fixedColor": c}}
-                       for n, c in (("p50", "light-blue"), ("p95", "blue"), ("p99", "purple"))},
-                    **({"p99 of failures": {"color": {"mode": "fixed", "fixedColor": "red"}, "custom.fillOpacity": 0,
-                                            "custom.lineStyle": {"fill": "dash", "dash": [6, 6]}}} if "failed_p99" in rq else {})}))
-        d = d.with_panel(kit.red_grid(
-            "Endpoints", "One row per endpoint, worst error rate first. One alone = localized regression; all of them = "
-            "dependency or resource.", rq, inbound, limit, no_data=missing))
+        d = d.with_panel(kit.traffic(
+            "Traffic, now and last week", "Is this a normal amount of traffic? A drop against last week on every endpoint = "
+            "problem before the service (LB, DNS, client).", rq["total"], missing))
         name = " ".join(f"{{{{{x}}}}}" for x in inbound.endpoint_labels)
-        d = d.with_panel(ts("Error rate per endpoint", "When did it start, and does it match a deploy?", "percentunit",
+        d = d.with_panel(ts("Error rate per endpoint", "When did the errors start, and where? Right after a deploy (blue "
+                            "annotation) = roll back. The cause is in the table of failures.", "percentunit",
                             [q(rq["errors"], name)], w=8, no_data=missing))
-        d = d.with_panel(ts("Latency p99 per endpoint", "p99 above the line = latency SLO at risk.", "s",
+        d = d.with_panel(ts("Latency p99 per endpoint", "When did it get slow, and where? Above the line = latency SLO at risk. "
+                            "Click an exemplar to open the trace.", "s",
                             [q(rq["p99"], name, exemplar=True)], w=8, steps=lat_steps, line=True, no_data=missing))
-        hm = sdk["heatmap"].Panel().calculate(False).with_target(
-            q(rq["heatmap"], "{{le}}").format(pm.PromQueryFormat.HEATMAP))
-        d = d.with_panel(finish(hm, "Latency distribution",
-                                "Two bands (bimodal) = two paths, e.g. cached and uncached.", "s", 8, 9, no_data=missing))
+        d = d.with_panel(kit.red_grid(
+            "Endpoints", "Which endpoint is unhealthy? Worst error rate first. One alone = localized regression; all of them = "
+            "dependency or resource. Only p99 high = a few slow requests (lock, GC, one dependency); p50 too = all of them.",
+            rq, inbound, limit, median=True, no_data=missing))
+        d = d.with_panel(kit.breakdown(
+            "Failure causes", "Why are requests failing? Most failures in the period first. One cause in several endpoints = a "
+            "dependency or a resource; a new one after a deploy = regression. Here p99 is of the failures: near a round number "
+            "= a timeout, a few ms = refused at once. Trend at zero = it already stopped.", inbound, inbound_selector(cfg),
+            inbound.error_match, "Cause", inbound.error_by, "Failures", 8, "No HTTP request failed in this period. Messages: see the Consumers row", True))
+        if inbound.client_match and inbound.client_by:
+            d = d.with_panel(kit.breakdown(
+                "Refused requests (4xx)", "Who is being refused, and where? Not a failure of the service, but a jump in 401/403 = "
+                "broken authentication; in 400/404 = a client or a contract that changed.", inbound, inbound_selector(cfg),
+                inbound.client_match, "Status", inbound.client_by, "Requests", 6, "No HTTP request was refused in this period", False))
 
     # Rows 3 to 5 — consumers, outbound clients and saturation. RED per endpoint is mandatory (DSH-08), so what does
     # not fit in the panel budget starts collapsed instead of being left out.
@@ -1052,7 +1112,7 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
     before, panels = kit.panel_count, []
     for c in critical_first("consumers"):
         panels.append(kit.red_grid(
-            named(c), "Rate at zero with lag = stuck consumer; zero without lag = nobody is publishing. Errors together with "
+            named(c), "Are messages being processed? Rate at zero with lag = stuck consumer; zero without lag = nobody is publishing. Errors together with "
             "an outbound row = that dependency.", consumer_queries(cfg, c), signal(cfg, c, "consumer"), key="destination", w=16, h=7,
             no_data=no_data("consumer")))
         panels.append(kit.free(dict(lag_panel(cfg, c), width=8, height=7), cfg))
@@ -1063,7 +1123,7 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
     for dep in deps:
         half = dep.get("kind") in ("db", "messaging") if shared else len(deps) > 1 and not dep.get("critical")
         panels.append(kit.red_grid(
-            named(dep), "Errors or latency here together with inbound = probable cause. Rate falling with stable inbound = "
+            named(dep), "Is a dependency the cause? Errors or latency here together with inbound = probable cause. Rate falling with stable inbound = "
             "open circuit breaker or cache; rising = retries.", dependency_queries(cfg, dep), signal(cfg, dep),
             w=12 if half else 24, h=6, no_data=no_data(str(dep.get("kind")))))
     if panels:
@@ -1075,14 +1135,14 @@ def build(cfg: Dict[str, Any], slos: List[Slo]) -> Result:
     if instance_columns(cfg):
         columns = instance_columns(cfg)
         panels.append(kit.grid(
-            INSTANCES, "Threads or connections at the maximum with a low CPU = waiting for something slow: see the outbound row. "
+            INSTANCES, "Are requests waiting for a thread or a connection? Threads or connections at the maximum with a low CPU = waiting for something slow: see the outbound row. "
             "Timeouts (in the period) = requests that gave up waiting for a connection. A missing column = metric turned "
             "off (Tomcat threads: languages/java-kotlin.md).", "instance", columns, h=6, sort="Connections",
             instant=[c[0] for c in columns if not c[0].endswith(" trend")],
             no_data="No thread or pool metric: turn on the runtime metrics, HikariCP and Tomcat"))
     if cfg.get("kubernetes"):
         panels.append(kit.grid(
-            "Pods", "One pod bad = that instance (node, hot partition); all of them = load or a leak. A restart outside a "
+            "Pods", "Is it one pod or all of them? One pod bad = that instance (node, hot partition); all of them = load or a leak. A restart outside a "
             "deploy deserves a look.", "pod", presets.pod_columns(cfg), h=6, sort="Memory of the limit",
             instant=[c[0] for c in presets.pod_columns(cfg)],
             no_data="No cAdvisor or kube-state-metrics for this service: check 'kubernetes' in the YAML"))
@@ -1149,7 +1209,7 @@ def _health_strip(kit: _Kit, cfg: Dict[str, Any]):
         replicas, columns = presets.replica_queries(cfg), {c[0]: c for c in presets.pod_columns(cfg)}
         items += [("Replicas missing", f"{replicas['desired']} - {replicas['available']}", "short", [(None, "green"), (1, "red")]),
                   ("Restarts", f"sum({columns['Restarts'][1]})", "short", columns["Restarts"][3])]
-    return kit.strip("Now", "Rate and latency are of HTTP or, in a worker without HTTP, of the messages. Error rate: the "
+    return kit.strip("Now", "Is the service healthy right now? Rate and latency are of HTTP or, in a worker without HTTP, of the messages. Error rate: the "
                      "worst of HTTP and messages. 4xx is not an error of this service, but a jump is worth a look. "
                      "Restarts: in the period of the dashboard.", items,
                      no_data="No HTTP or consumer metric for this service")
@@ -1169,8 +1229,8 @@ def _versions(kit: _Kit, cfg: Dict[str, Any]):
         columns.append(("4xx", h["refused"], "percentunit", None))
     columns += [("Latency p99", h["p99"], "s", _slow_steps(cfg)), ("p99 trend", h["p99"], "s", None)]
     return kit.grid(
-        "Versions", "Two rows = rollout or canary in progress. The new version worse than the old one, with the same traffic = "
-        "roll back.", label, columns, h=5, sort="Error rate", key_props={"displayName": "Version"},
+        "Versions", "Is the new version worse? Two rows = rollout or canary in progress. The new version worse than the old one, with the same traffic = "
+        "roll back.", label, columns, h=5, from_zero=("Error trend",), sort="Error rate", key_props={"displayName": "Version"},
         instant=("Instances", "Error rate", "4xx", "Latency p99"),
         no_data=f"No metric with the label {label}: promote service.version, or remove 'version_label' from the YAML")
 
@@ -1185,7 +1245,7 @@ def _slo_panels(d, kit: _Kit, slos: List[Slo]):
     target = " or ".join(f'label_replace(vector({slo.target}), "slo", "{slo.title}", "", "")' for slo in slos)
     names = ("Target", "SLI", "Budget left", "Burn 1h", "Burn 6h")
     d = d.with_panel(kit.grid(
-        "SLOs", "Budget below 25% = follow the error budget policy; negative = exhausted. SLO queries do not follow $env. A "
+        "SLOs", "How much error budget is left? Budget below 25% = follow the error budget policy; negative = exhausted. SLO queries do not follow $env. A "
         "long window is expensive: prefer recording rules (dashboards.md, section 10).", "slo", [
             ("Target", target, "percentunit", None), ("SLI", column("sli"), "percentunit", None),
             ("Budget left", column("budget"), "percentunit", [(None, "red"), (0, "orange"), (0.25, "green")]),
@@ -1193,7 +1253,7 @@ def _slo_panels(d, kit: _Kit, slos: List[Slo]):
             ("Burn 6h", column("burn_6h"), "x", [(None, "green"), (BURN_SLOW, "red")])],
         w=16, h=7, sort="Burn 1h", instant=names))
     return d.with_panel(kit.ts(
-        "Burn rate 1h per SLO", f"The line that goes above {BURN_FAST:g} is the journey that is paging.", "x",
+        "Burn rate 1h per SLO", f"Which journey is burning its budget? The line that goes above {BURN_FAST:g} is the journey that is paging.", "x",
         [kit.q(x["burn_1h"], slo.title, f"A{i}") for i, (slo, x) in enumerate(queries)], w=8, h=7,
         steps=[(None, "green"), (BURN_FAST, "red")], line=True))
 
@@ -1239,22 +1299,35 @@ def build_overview(cfg: Dict[str, Any]) -> Result:
         items.append(("Slow (p99)", f"count(({now['p99']}) > {slow[1][0]:g}) or vector(0)", "short",
                       [(None, "green"), (1, "red")]))
     items += [("Total rate", total["rate"], "reqps", None)]
-    d = d.with_panel(kit.strip("Now", "How many services need attention; the table says which.", items,
+    d = d.with_panel(kit.strip("Now", "How many services need attention? The table says which.", items,
                                no_data="No service reports the standard metrics in this environment"))
     source_var = "&var-datasource=${datasource}" if kit.ds_variable else ""
     link = {"title": "Open the service", "targetBlank": False,
             "url": f"/d/{uid}?var-service=${{__value.raw}}&var-env=$env{source_var}&${{__url_time_range}}"}
     d = d.with_panel(kit.grid(
-        "Services", "Worst error rate first, of HTTP or messages. Click the service to see which endpoint or dependency it is. A service missing "
-        "here emits no HTTP or consumer metric.", label, columns, h=12, sort="Error rate", instant=("Error rate", "4xx", "Latency p99", "Restarts"),
+        "Services", "Which service is unhealthy? Worst error rate first, of HTTP or messages. Click the service to see which endpoint or dependency it is. A service missing "
+        "here emits no HTTP or consumer metric.", label, columns, h=12, sort="Error rate", from_zero=("Error trend",), instant=("Error rate", "4xx", "Latency p99", "Restarts"),
         key_props={"links": [link], "displayName": "Service"},
         no_data="No service reports the standard metrics in this environment"))
+    failing = failing_endpoint_queries(cfg, base, label)
+    d = d.with_panel(kit.grid(
+        "Endpoints with the most errors", f"Which endpoints fail most? The {FAILING_ENDPOINTS} endpoints and queues with the most failures in the selected "
+        "period, of every service. Many failures with a low rate = a busy endpoint; few with a high rate = a broken one. Click "
+        "the service for the detail. Trend back at zero = it already stopped.", "id",
+        [("Failures", failing["failures"], "short", None), ("Error rate", failing["errors"], "percentunit", _error_steps()),
+         ("Error trend", failing["trend"], "percentunit", None), ("Requests", failing["requests"], "short", None)], h=10, sort="Failures",
+        instant=("Failures", "Error rate", "Requests"), labels={label: "Service", "endpoint": "Endpoint"},
+        from_zero=("Error trend",),
+        key_props={"links": [link]}, no_data="No endpoint failed in this period"))
     trend = headline_queries(cfg, base, label)
+    d = d.with_panel(kit.traffic(
+        "Traffic of all services, now and last week", "Is the problem before the services? All the traffic dropping against last "
+        "week = gateway, DNS or client. HTTP requests; messages only where there is no HTTP.", total["rate"]))
     for title, key, unit, desc in (
-            ("Rate per service", "rate", "reqps", "Every service dropping together = problem before them (gateway, DNS)."),
-            ("Error rate per service", "errors", "percentunit", "The first to rise is usually the cause; the others call it."),
-            ("Latency p99 per service", "p99", "s", "The first to rise is usually the cause; the others wait for it.")):
-        d = d.with_panel(kit.ts(title, f"10 highest. {desc}", unit, [kit.q(f"topk(10, {trend[key]})", f"{{{{{label}}}}}")], w=8))
+            ("Error rate per service", "errors", "percentunit", "Which service failed first? It is usually the cause; the others call it. "
+             "Which endpoint: the table above."),
+            ("Latency p99 per service", "p99", "s", "Which service got slow first? It is usually the cause; the others wait for it.")):
+        d = d.with_panel(kit.ts(title, f"{desc} 10 highest.", unit, [kit.q(f"topk(10, {trend[key]})", f"{{{{{label}}}}}")], w=8))
     out = json.loads(json.dumps(d.build(), cls=kit.sdk["JSONEncoder"]))
     _strip_placement(out)
     return Result(out, kit.warnings)

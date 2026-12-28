@@ -1,4 +1,4 @@
-package com.example.app; // ADJUST: src/test/java/...
+package com.example.app.resilience; // ADJUST: src/test/java/<project's package>/resilience/
 
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;

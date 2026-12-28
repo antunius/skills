@@ -75,7 +75,7 @@ class FaultInjectionIT {
     static final WireMockContainer WIREMOCK = new WireMockContainer("wiremock/wiremock:3.9.1")
             .withNetwork(NETWORK)
             .withNetworkAliases("wiremock")
-            // copy templates/wiremock/mappings/shipping-ok.json to src/test/resources/wiremock/mappings/
+            // copy templates/wiremock/mappings/ok/shipping-ok.json to src/test/resources/wiremock/mappings/
             .withMappingFromResource("shipping-ok", "wiremock/mappings/shipping-ok.json");
 
     @Container

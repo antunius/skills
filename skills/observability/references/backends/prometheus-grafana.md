@@ -149,7 +149,26 @@ Also: the Prometheus **Status → TSDB Status** page (top metrics and labels); i
 { resource.service.name = "checkout" && duration > 2s }
 ```
 
-10. **Exemplar → trace:** enable exemplars on the panel (Prometheus with `--enable-feature=exemplar-storage`; Mimir supports them) and configure the "Exemplars → Tempo" link by the `trace_id` label in the Prometheus data source.
+```logql
+# 10. Error lines of a service (OTLP: the level is structured metadata; no parsing, cheaper)
+{service_name="checkout"} | detected_level="error"
+# text and a field of the JSON line; the text filter comes first because it discards lines before the parsing
+{service_name="checkout"} |= "timeout" | json | duration_ms > 500
+
+# 11. Lines per route, from a JSON field
+sum by (route) (count_over_time({service_name="checkout"} | json | __error__="" [5m]))
+
+# 12. Share of lines that are errors (of the lines, not of the requests)
+sum(rate({service_name="checkout"} | detected_level="error" [5m])) / sum(rate({service_name="checkout"}[5m]))
+
+# 13. p95 of a number that only exists in the log
+quantile_over_time(0.95, {service_name="checkout"} | json | unwrap duration_ms | __error__="" [5m]) by (route)
+```
+
+- `__error__=""` leaves out the lines the parser did not understand. Count them once (`__error__!=""`): if there are many, the result is about only part of the traffic.
+- Recipes 11–13 read every line on each refresh: good for investigating, or for a service that has no metric yet. A page alert, an SLI or a permanent panel comes from a metric (`logs.md`, `alerting.md`).
+
+14. **Exemplar → trace:** enable exemplars on the panel (Prometheus with `--enable-feature=exemplar-storage`; Mimir supports them) and configure the "Exemplars → Tempo" link by the `trace_id` label in the Prometheus data source.
 
 Absence and jobs:
 
@@ -782,6 +801,8 @@ curl -s http://localhost:8888/metrics \
 
 The names may end in `_total`, depending on the version. By default the port only answers on the Collector's own `localhost`.
 
+**Grafana Alloy:** the same counters, on port `12345` (`curl -s http://localhost:12345/metrics`), with a `component_id` label that says which component lost the data.
+
 **4. Did the backend store it?** Ask it directly, without Grafana: section 4.1, items 2 and 3, and the Loki and Tempo endpoints at its end. A name that is there but different from the one in the query is the translation in section 3.
 
 **5. Does Grafana read it?** Data source health (section 3.1), then the time range, the environment variable of the dashboard, and the tenant (`X-Scope-OrgID`) in Mimir, Loki and Tempo.
@@ -793,6 +814,64 @@ Report the hop where it stopped and the evidence (code or counter), not a list o
 ## 9. Grafana Alloy
 
 Grafana's distribution of the Collector (successor of the Grafana Agent), with its own syntax ("Alloy syntax") and OTel and Prometheus components. Use it when the project is already on the Grafana stack and prefers Grafana's agent; the concepts in `collector.md` (processor order, `memory_limiter`, batch, redaction, tail sampling) apply equally. Do not mix Alloy and the Collector doing the same job on the same host.
+
+Each block is a component, and `output`/`forward_to` point to the next one. Minimum for OTLP, with the order of `collector.md` §5:
+
+```alloy
+otelcol.receiver.otlp "default" {
+	grpc {
+		endpoint = "0.0.0.0:4317"
+	}
+
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		metrics = [otelcol.processor.memory_limiter.default.input]
+		logs    = [otelcol.processor.memory_limiter.default.input]
+		traces  = [otelcol.processor.memory_limiter.default.input]
+	}
+}
+
+otelcol.processor.memory_limiter "default" {
+	check_interval         = "1s"
+	limit_percentage       = 80
+	spike_limit_percentage = 20
+
+	output {
+		metrics = [otelcol.processor.batch.default.input]
+		logs    = [otelcol.processor.batch.default.input]
+		traces  = [otelcol.processor.batch.default.input]
+	}
+}
+
+otelcol.processor.batch "default" {
+	output {
+		metrics = [otelcol.exporter.otlphttp.backend.input]
+		logs    = [otelcol.exporter.otlphttp.backend.input]
+		traces  = [otelcol.exporter.otlphttp.backend.input]
+	}
+}
+
+otelcol.exporter.otlphttp "backend" {
+	client {
+		endpoint = sys.env("OTLP_ENDPOINT") // Grafana Cloud: https://otlp-gateway-<region>.grafana.net/otlp
+		auth     = otelcol.auth.basic.backend.handler
+	}
+}
+
+otelcol.auth.basic "backend" {
+	username = sys.env("OTLP_USERNAME") // Grafana Cloud: instance ID
+	password = sys.env("OTLP_PASSWORD")
+}
+```
+
+1. **Check the file:** `alloy fmt --test config.alloy` and `alloy validate config.alloy`.
+2. **Then start it.** `validate` does not build the components: a configuration it accepts can still fail at startup. Real case, on v1.23.0: the documentation recommends the `client_auth` block in `otelcol.auth.basic`; it passes `validate` and the process stops with `no credential source provided`. Hence the older form above, marked as deprecated.
+3. **See the components:** the UI at `http://localhost:12345` shows the graph and the health of each one. "Healthy" means it was built, not that data goes through it: for that, the counters in section 8.1, hop 3.
+
+**Beyond this** (Kubernetes discovery, pod logs, Prometheus scrape, clustering, Fleet Management, modules): use the [component reference](https://grafana.com/docs/alloy/latest/reference/components/) or Grafana's own [`alloy` skill](https://github.com/grafana/skills/tree/main/skills/grafana-core/alloy), if installed. Check what comes from it with steps 1 and 2.
 
 ## 10. VictoriaMetrics
 

@@ -1,0 +1,19 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-engine
+  namespace: billing
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app.kubernetes.io/name: billing-engine }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: billing-engine }
+    spec:
+      containers:
+        - name: billing-engine
+          image: registry.acme.example/billing-engine:7.4.2
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }

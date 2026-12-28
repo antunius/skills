@@ -1,4 +1,4 @@
-package com.example.app; // ADJUST: src/test/java/...
+package com.example.app.resilience; // ADJUST: src/test/java/<project's package>/resilience/
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

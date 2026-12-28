@@ -232,4 +232,4 @@ To find out where data is being lost, compare accepted with sent: `backends/prom
 
 Details in `anti-patterns.md`: `COL-01` (no `memory_limiter` or out of order), `COL-02` (ports 4317/4318 exposed), `COL-03` (no persistent queue), `COL-04` (alpha component in production), `COL-05` (tail sampling without `loadbalancing`), `TRC-05` (`spanmetrics` after sampling).
 
-Vendor agents (Datadog Agent etc.) and **Grafana Alloy** (an OTel-compatible alternative when the project uses the Grafana stack): `backends/`. OpenTelemetry Operator (k8s): manages Collectors and injects auto-instrumentation through CRDs — useful in large clusters; see the official documentation.
+Vendor agents (Datadog Agent etc.) and **Grafana Alloy** (an OTel-compatible alternative when the project uses the Grafana stack): `backends/`. OpenTelemetry Operator (k8s): manages Collectors and injects auto-instrumentation through CRDs — useful in large clusters; injection in `zero-code.md` §4.

@@ -1,0 +1,20 @@
+name: shipment-mongo-down
+description: "MongoDB down while a shipment is processed"
+maturity: L2
+target: http://localhost:8080
+hypothesis: "MongoDB down while a shipment is processed: each effect is applied exactly 1 time within 15 s"
+abort: {max_error_rate: 0.5, max_p99_ms: 10000}
+faults:
+  - {type: proxy-down, proxy: mongo}
+  - type: kafka-publish
+    topic: shipments
+    broker: localhost:9092
+    via: docker:chaos-kafka
+    producer_cmd: /opt/kafka/bin/kafka-console-producer.sh
+    messages: [{key: k-1, value: '{"id":"s-1"}'}]
+    repeat: 2
+hold_s: 15
+invariants:
+  - name: applied once
+    command: "docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from stock\""
+    expect: 1

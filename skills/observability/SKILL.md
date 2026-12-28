@@ -1,6 +1,6 @@
 ---
 name: observability
-description: Answers questions about, designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Always use it, before answering, when the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, noisy alerts, runbooks, incidents, postmortems, why a bug or regression reached production undetected, production readiness, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch — even in a quick or conceptual question ("what is burn rate?") — or asks to instrument code, why something does not show up in Grafana or whether a service is healthy. Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
+description: Answers questions about, designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Always use it, before answering, when the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, noisy alerts, runbooks, incidents, postmortems, why a bug or regression reached production undetected, production readiness, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch — even in a quick or conceptual question ("what is burn rate?") — or asks to instrument code or a service without changing it (eBPF, OTel Operator), why something does not show up in Grafana or whether a service is healthy. Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
 argument-hint: "[audit|slo|alerts|runbook|dashboard|plan|instrument|debug|oncall|incident|ready] [service, folder or journey]"
 ---
 
@@ -97,7 +97,7 @@ Every rule has a reason; understand the reason so you can apply it well in cases
 1. **Discover** — stack, existing instrumentation, backend, deploy environment. Do not ask what you can find out by reading the repo (see "Stack detection").
 2. **Ask the minimum, as options to select, before running** (`references/intake.md`). "Which journeys are critical?" is **always** asked in `plan`, `slo` and `alerts`, with the candidates from the code, unless `observability/critical-journeys.yaml` already has the confirmed answer or the user said to decide alone (`references/critical-journeys.md` §1). "Which are the business flows?" is asked before a business dashboard, unless `observability/business-flows.yaml` has the confirmed answer (`references/business-flows.md`). "Which backend do you use?" only when there is no clue at all.
 3. **Plan** — inventory the entry and exit points (`references/coverage.md`), then: questions → signals (`references/signals.md`) → attributes (`references/attributes.md`) → error classification (`references/errors.md`) → estimated cost (`references/cost-and-cardinality.md`).
-4. **Implement** — with `references/languages/<language>.md`. Prefer auto-instrumentation; instrument by hand only where there is business logic or where auto-instrumentation falls short.
+4. **Implement** — with `references/languages/<language>.md`. Prefer auto-instrumentation; instrument by hand only where there is business logic or where auto-instrumentation falls short. The code cannot be changed or rebuilt, or many services on Kubernetes at once: `references/zero-code.md`.
 5. **Verify** — console exporter or local stack (`templates/docker-compose.observability.yaml` + `templates/otel-collector.yaml`) and show the signal arriving. For metrics, follow the six steps in `references/metrics.md` §12 and run `scripts/lint_metrics.py` (definitions and `--scan`, which recognizes OTel, Prometheus clients and Micrometer).
 6. **Document** — what was instrumented, how to query it, what to alert on, pending decisions.
 
@@ -132,6 +132,7 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 ### `instrument`
 - **Typical requests:** "add metrics", "instrument with OpenTelemetry", "add tracing".
 - **Steps:** SDK setup through environment variables → auto-instrumentation → business metrics and manual spans → logs with `trace_id` → error handler → local verification.
+- **No access to the code, or a binary that cannot be rebuilt:** `zero-code.md` replaces the steps above. Deliver the manifests without applying them, and say what stays uncovered.
 - **Read:** `languages/<x>.md`, `metrics.md`, `tracing.md`, `logs.md`, `errors.md`.
 - **Deliverable:** diff + command to verify locally + what showed up in the verification.
 - **Checklist:** [ ] `service.name`/`deployment.environment.name` set · [ ] no high-cardinality label · [ ] buckets consistent with the unit · [ ] `trace_id` in the logs · [ ] shutdown/flush configured · [ ] signal seen coming out.
@@ -244,6 +245,7 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 | LLM calls, agents | `references/llm.md` |
 | Audit | `references/anti-patterns.md` |
 | Language code | `references/languages/<language>.md` |
+| Code that cannot be changed, eBPF, OTel Operator | `references/zero-code.md` |
 | Vendor queries, SLOs and alerts | `references/backends/<vendor>.md` |
 
 ## Where to save

@@ -1334,6 +1334,18 @@ def cmd_flow(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_unmatched(args: argparse.Namespace) -> int:
+    """Calls the app made that no stub answered: a new integration, or a URL/contract that changed."""
+    try:
+        data = json.loads(http_ok("GET", args.wiremock.rstrip("/") + "/__admin/requests/unmatched").decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 - a project without WireMock is not a problem
+        print(f"WireMock not read: {exc}", file=sys.stderr)
+        return 0
+    calls = {f"{r.get('method')} {str(r.get('url') or '').split('?')[0]}" for r in data.get("requests") or []}
+    sys.stdout.write("".join(c + "\n" for c in sorted(calls)))
+    return 0
+
+
 def cmd_toxic(args: argparse.Namespace) -> int:
     tp = args.toxiproxy.rstrip("/")
     if not is_local(tp) and not args.allow_remote:
@@ -1410,6 +1422,9 @@ def build_parser() -> argparse.ArgumentParser:
         if nm == "expand":
             p.add_argument("--out", required=True, help="scenarios directory")
         p.set_defaults(func=cmd_flow)
+    um = sub.add_parser("unmatched", help="calls that no WireMock stub answered")
+    um.add_argument("--wiremock", default="http://localhost:8089")
+    um.set_defaults(func=cmd_unmatched)
     t = sub.add_parser("toxic", help="manual control of Toxiproxy")
     ts = t.add_subparsers(dest="toxic_cmd", required=True)
     for nm in ("list", "add", "remove", "reset"):

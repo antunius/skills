@@ -26,7 +26,7 @@ version_label: service_version               # optional: $version variable and t
 # Sets the default metric, endpoint labels and error filter of 'inbound' and of each dependency:
 #   otel        http_server_request_duration_seconds, http_request_method + http_route, error_type!=""
 #   micrometer  http_server_requests_seconds, method + uri, 5xx (Spring Boot; outbound: non-2xx/3xx or no response)
-# Inbound also shows 4xx apart (not an error) and leaves the failures out of the latency (they have their own line).
+# Inbound also shows 4xx apart (not an error) and leaves the failures out of the latency (they have their own table).
 #   With another error_match or metric, give ok_match (its opposite) and client_error_match (the 4xx) to keep both.
 # To override in any entry: metric (base name, without _bucket/_count), endpoint_labels: [..], error_match: '..'
 convention: otel
@@ -70,7 +70,7 @@ consumers:
     lag:
       expr: max(orders_queue_oldest_message_age_seconds{ {{selector}} })
       unit: s
-      description: Age of the oldest message. Rising = consumers are not keeping up; above 300 s it pages.
+      description: Are consumers keeping up? Age of the oldest message; rising = no, and above 300 s it pages.
 
 # Ready-made blocks (scripts/dashboard_presets.py). Together: CPU with throttling and GC, container memory with heap;
 # one row per instance with threads and connections.
@@ -89,12 +89,12 @@ kubernetes:                     # one row per pod: CPU and memory of the limit, 
 # Free panels (same format in saturation and panels). {{selector}} becomes selector + $env (+ $version).
 #   Only what is the service's: every metric uses {{selector}}, a label with the service's name, or a resource of its own
 #   declared in service_filter (e.g. service_filter: queue="orders"). Proxy metrics are refused (DSH-07).
-#   title, unit and description (what to look for) required; viz: timeseries | stat | gauge | table
+#   title, unit and description (the question it answers, then how to read the answer: DSH-09) required; viz: timeseries | stat | gauge | table
 #   expr: <PromQL>  or  queries: [{expr: ..., legend: ...}];  thresholds: [{value: 0.8, color: red}];  width: 1–24
 # saturation: what 'runtime' and 'kubernetes' do not cover (a cache, a thread pool, another runtime). Example:
 #   - title: Cache hit ratio
 #     unit: percentunit
-#     description: A drop sends the traffic to the database.
+#     description: Is the cache still protecting the database? A drop sends the traffic to it.
 #     expr: sum(rate(cache_gets_total{ {{selector}},result="hit"}[$__rate_interval])) / sum(rate(cache_gets_total{ {{selector}} }[$__rate_interval]))
 saturation: []
 
