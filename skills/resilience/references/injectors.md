@@ -41,7 +41,7 @@ HTTP API (port 8474): `GET /proxies`, `POST /proxies` (`{name, listen, upstream,
 
 ## 2. WireMock
 
-HTTP mock of the external dependency. Stubs in `wiremock/mappings/*.json` (see `templates/wiremock/mappings/`), or created at runtime through `POST /__admin/mappings` (`chaos.py` creates and deletes them by `id`).
+HTTP mock of the external dependency. Healthy stubs in `wiremock/mappings/ok/` (loaded on startup) and failure ones in `wiremock/mappings/faults/` (see `templates/wiremock/mappings/`), or created at runtime through `POST /__admin/mappings` (`chaos.py` creates and deletes them by `id`).
 
 - **Intermittent failure**: stateful scenarios (`scenarioName`, `requiredScenarioState`, `newScenarioState`) alternating 500/200, or `"fault": "CONNECTION_RESET_BY_PEER" | "EMPTY_RESPONSE" | "MALFORMED_RESPONSE_CHUNK" | "RANDOM_DATA_THEN_CLOSE"`.
 - **Slow**: `"fixedDelayMilliseconds"` or `"delayDistribution": {"type": "lognormal", "median": 800, "sigma": 0.4}` (realistic long tail).
@@ -118,6 +118,7 @@ To prove what happens when step N of 10 fails, only that step may fail. Describe
 | `response-lost` on HTTP | toxic on the response: the partner applies it and the app never knows | essential |
 | `error-in-body` on HTTP | WireMock 200 with an error in the body (`error_body` of the store) | essential |
 | `rejected`, `rate-limited`, `empty-body` on HTTP | WireMock 422, 429, 200 with an empty body | full |
+| `refused` on a topic the flow publishes to (`kind: kafka`) | `max.message.bytes=1` on that topic only: the broker answers `RecordTooLargeException`, and the topic that starts the flow keeps working | essential |
 | `deadlock`, `duplicate-key`, `connection-killed` on Postgres | trigger with SQLSTATE 40P01 or 23505, or `pg_terminate_backend` | full |
 
 And for the flow as a whole: baseline, error only on the commit (deferred constraint trigger), crash between two steps, the same message twice and an outage longer than the retries; at the full level, also SIGTERM between steps, an invalid message, a new field and, with `timing.max_poll_interval_s`, a flow slower than the poll interval.
@@ -131,4 +132,5 @@ And for the flow as a whole: baseline, error only on the commit (deferred constr
 
 - **The trigger needs permission** to create triggers on the table, in a local database. On MySQL, Oracle and others there is no `table` support yet: put the store behind a proxy (`kind: proxy`), which takes down every step that uses that database, or write a scenario with `type: command`.
 - **Proof on a proxy is weaker:** `fault_check` sees that the effect did not happen during the failure, not that the app tried. Trust it only with the baseline green and `hold_s` longer than the baseline takes.
+- **A topic has no way to hold the flow:** the crash cannot fall right before a `kind: kafka` step; choose another `crash.after`.
 - **Not generated:** exhausted pool, two messages of the same key at once, out-of-order messages, DLT unavailable. Use the scenarios in `templates/scenarios/` or write one.

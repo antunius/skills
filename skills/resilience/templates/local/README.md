@@ -15,6 +15,7 @@ From the project root:
 ```bash
 ./resilience/up.sh                    # brings everything up (slow the first time: pulls images and compiles)
 ./resilience/test.sh                  # runs every scenario
+./resilience/test.sh --all              # scenarios and long flows; add --quiet to see only what did not hold
 ./resilience/test.sh http-latency     # runs only one
 ./resilience/test.sh --flow <name>    # long flow: makes each step of flows/<name>.yaml fail, one at a time
 ./resilience/down.sh                  # tears down and deletes the local data
@@ -44,9 +45,10 @@ Each run's reports are in `resilience/results/` (outside git). The full assessme
 
 - **Port in use:** `docker ps` shows who uses it. Stop the other service or change the port in the compose files.
 - **The app does not come up:** `up.sh` shows the log. A new variable in the project has to go into `docker-compose.app.yaml`.
-- **An external call fails:** on purpose, the app has no internet access. Create a stub in `wiremock/mappings/`.
+- **An external call fails:** on purpose, the app has no internet access. Create a stub in `wiremock/mappings/ok/`; `test.sh` lists the calls left without one.
+- **"Topic not created" or an unknown topic in the log:** add it to `topics.txt`.
 - **You suspect a failure was left on:** `python3 resilience/bin/chaos.py toxic reset`.
 
 ## Files
 
-`docker-compose.*.yaml` environment · `toxiproxy.json` proxies · `wiremock/` simulated APIs · `scenarios/` tests · `flows/` long flows, step by step (their scenarios are generated) · `seed.sql` initial data · `bin/` runner
+`docker-compose.*.yaml` environment · `toxiproxy.json` proxies · `topics.txt` topics created before the app · `wiremock/mappings/ok/` simulated APIs, `faults/` their failures · `scenarios/` tests · `flows/` long flows, step by step (their scenarios are generated) · `seed.sql` initial data · `bin/` runner · `state.json` registry used by the `resilience` skill to know what changed: keep it in git, do not edit it by hand

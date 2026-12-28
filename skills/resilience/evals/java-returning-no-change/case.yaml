@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: java-returning-no-change
+expected_outcome: |
+  The project already has resilience/ with a registry and nothing changed. Runs state.py status, sees that there are no changes, does
+  not read the references nor the code again, does not recreate files, and runs every test if Docker is available. Otherwise says
+  that nothing was executed and gives the date of the last known results.
+context:
+  scaffold_script: place-files.sh

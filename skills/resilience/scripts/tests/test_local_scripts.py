@@ -1,5 +1,6 @@
 """Tests of templates/local/*.sh with a fake `docker` on the PATH."""
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -11,7 +12,7 @@ echo "$*" >> "$FAKE_LOG"
 case "$1" in
   info) exit "${FAKE_INFO:-0}" ;;
   inspect) echo "${FAKE_HEALTH:-healthy}" ;;
-  exec) cat >/dev/null ;;
+  exec) cat >>"$FAKE_LOG"; exit "${FAKE_EXEC:-0}" ;;
 esac
 case "$*" in *" up "*) exit "${FAKE_UP:-0}" ;; esac
 exit 0
@@ -24,6 +25,9 @@ if sys.argv[1] == "flow":
     for line in open(sys.argv[3], encoding="utf-8").read().split():
         open(os.path.join(out, line + ".yaml"), "w").close()
     print("coverage", sys.argv[sys.argv.index("--level") + 1])
+    sys.exit(0)
+if sys.argv[1] == "unmatched":
+    print(os.environ.get("FAKE_UNMATCHED", ""))
     sys.exit(0)
 name = sys.argv[3]
 if sys.argv[2] == "validate":
@@ -173,6 +177,72 @@ class LocalScriptsTest(unittest.TestCase):
         self.assertNotIn("f-01-stock-ok", r.stdout)
         self.assertEqual(self.run_sh("test.sh", "--flow", "nope").returncode, 2)
         self.assertEqual(self.run_sh("test.sh", "--flow").returncode, 2)
+
+    def test_all_runs_scenarios_and_flows(self):
+        self.scenarios("a-ok")
+        self.flow("f-00-baseline", "f-01-refuted")
+        self.write(os.path.join(self.res, "flows", "g.yaml"), "g-00-baseline g-01-ok")
+        r = self.run_sh("test.sh", "--all")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        for name in ("a-ok", "f-00-baseline", "f-01-refuted", "g-00-baseline", "g-01-ok"):
+            self.assertIn("== " + name if "-0" not in name else "/" + name, r.stdout)
+        self.assertEqual(self.docker_log().count("down -v"), 2)       # each flow starts clean
+        with open(os.path.join(self.res, "results", "last.tsv"), encoding="utf-8") as fh:
+            rows = [ln.rstrip("\n").split("\t") for ln in fh]
+        self.assertEqual([r[:2] for r in rows], [["a-ok", "HELD"], ["f/f-00-baseline", "HELD"], ["f/f-01-refuted", "REFUTED"],
+                                                ["g/g-00-baseline", "HELD"], ["g/g-01-ok", "HELD"]])
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, rows[0][2])))
+        self.assertEqual(self.run_sh("test.sh", "--all", "a-ok").returncode, 2)
+
+    def test_all_goes_on_after_a_flow_that_does_not_work(self):
+        self.flow()
+        os.remove(os.path.join(self.res, "flows", "f.yaml"))
+        self.write(os.path.join(self.res, "flows", "a.yaml"), "refuted-00-baseline refuted-01-x")
+        self.write(os.path.join(self.res, "flows", "b.yaml"), "b-00-baseline b-01-ok")
+        r = self.run_sh("test.sh", "--all")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("refuted-01-x", r.stdout.split("Summary")[1])
+        self.assertIn("b-01-ok", r.stdout.split("Summary")[1])
+
+    def test_quiet_prints_only_the_summary(self):
+        self.scenarios("a-ok", "b-refuted", "c-nogo")
+        self.flow("f-00-baseline")
+        r = self.run_sh("test.sh", "--all", "--quiet")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("a-ok", r.stdout)
+        self.assertNotIn("== ", r.stdout)
+        self.assertNotIn("coverage", r.stdout)
+        self.assertRegex(r.stdout, r"REFUTED +b-refuted .*\n +- assertion violated: p99")
+        self.assertRegex(r.stdout, r"DID NOT RUN +c-nogo")
+        self.assertRegex(r.stdout, r"HELD +2 test")
+        log = [f for f in os.listdir(os.path.join(self.res, "results")) if re.fullmatch(r"[\d-]+\.log", f)]
+        with open(os.path.join(self.res, "results", log[0]), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("== a-ok", text)
+        self.assertIn("coverage", text)
+
+    def test_calls_without_a_stub_are_shown(self):
+        self.scenarios("a-ok", "b-ok")
+        r = self.run_sh("test.sh", FAKE_UNMATCHED="POST /invoices")
+        self.assertEqual(r.stdout.count("POST /invoices"), 1)
+        self.assertNotIn("without a stub", self.run_sh("test.sh").stdout)
+
+    def test_topics_are_created_before_the_app(self):
+        self.write(os.path.join(self.res, "topics.txt"), "# comment\norders 3   # note\n\norders.dlt\n")
+        r = self.run_sh("up.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.docker_log()
+        self.assertIn("orders 3\norders.dlt 1\n", log)
+        self.assertLess(log.index("up -d kafka"), log.index("orders 3"))
+        self.assertLess(log.index("orders 3"), log.index("--wait app"))
+        r = self.run_sh("up.sh", FAKE_EXEC="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Could not create the topics", r.stderr)
+
+    def test_empty_topics_file_does_not_start_kafka(self):
+        self.write(os.path.join(self.res, "topics.txt"), "# none\n")
+        self.assertEqual(self.run_sh("up.sh").returncode, 0)
+        self.assertNotIn("up -d kafka", self.docker_log())
 
     def test_empty_and_list(self):
         self.assertEqual(self.run_sh("test.sh").returncode, 2)

@@ -1,0 +1,19 @@
+name: payment-duplicate-message
+description: "The same payment event delivered twice"
+maturity: L2
+target: http://localhost:8080
+hypothesis: "The same payment event delivered twice: each effect is applied exactly 1 time within 15 s"
+abort: {max_error_rate: 0.5, max_p99_ms: 10000}
+faults:
+  - type: kafka-publish
+    topic: payments
+    broker: localhost:9092
+    via: docker:chaos-kafka
+    producer_cmd: /opt/kafka/bin/kafka-console-producer.sh
+    messages: [{key: k-1, value: '{"id":"p-1","amount":10}'}]
+    repeat: 2
+hold_s: 15
+invariants:
+  - name: applied once
+    command: "docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from payment\""
+    expect: 1

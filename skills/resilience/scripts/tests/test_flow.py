@@ -117,6 +117,39 @@ class FlowPlanTest(unittest.TestCase):
         self.assertEqual(scn["load"]["requests"], 2)
         self.assertEqual(chaos.validate(scn), [])
 
+    def test_publishing_step(self):
+        self.flow["stores"]["events"] = {"kind": "kafka", "container": "chaos-kafka"}
+        self.flow["steps"].append({"name": "publish", "store": "events"})
+        self.assertIn("without a valid 'topic'", self.problems())
+        self.flow["steps"][-1]["topic"] = "orders.completed"
+        self.assertEqual(flow_plan.validate_flow(self.flow), [])
+        scenarios = self.scenarios()
+        scn = scenarios["06-publish-refused"]
+        self.assertEqual(chaos.validate(scn), [])
+        fault = scn["faults"][0]
+        self.assertIn("--entity-name orders.completed --add-config max.message.bytes=1", fault["run"])
+        self.assertIn("--entity-name orders.completed --delete-config max.message.bytes", fault["undo"])
+        self.assertEqual(scn["fault_check"][0]["expect"], 0)
+        self.assertIn("grep -cF order-fulfillment-06-publish-refused", scn["effects"][-1]["command"])
+        self.assertIn("max.message.bytes", scenarios["93-long-outage"]["faults"][0]["run"])
+
+    def test_crash_needs_a_step_that_can_be_held(self):
+        self.flow["stores"]["events"] = {"kind": "kafka", "container": "chaos-kafka"}
+        self.flow["steps"].insert(2, {"name": "publish", "store": "events", "topic": "t"})      # right after 'charge'
+        self.assertIn("crash.after or use", self.problems())
+        del self.flow["crash"]["after"]
+        self.assertEqual(flow_plan.validate_flow(self.flow), [])
+        self.assertIn("91-crash", self.scenarios())
+
+    def test_unmatched_calls(self):
+        body = b'{"requests": [{"method": "POST", "url": "/invoices?id=1"}, {"method": "POST", "url": "/invoices?id=2"}]}'
+        out = io.StringIO()
+        with mock.patch.object(chaos, "http_ok", return_value=body), redirect_stdout(out):
+            self.assertEqual(chaos.main(["unmatched"]), 0)
+        self.assertEqual(out.getvalue(), "POST /invoices\n")
+        with mock.patch.object(chaos, "http_ok", side_effect=OSError("down")), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(chaos.main(["unmatched"]), 0)
+
     def test_yaml_round_trip_without_pyyaml(self):
         data = {"a": "it's \"quoted\": # não\\n", "b": [{"c": 1, "d": {"e": True}}, "x"], "f": 1.5, "g": "ação", "h": {}, "i": []}
         self.assertEqual(res_yaml._MiniParser(flow_plan.to_yaml(data)).parse(), data)

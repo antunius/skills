@@ -177,7 +177,7 @@ faults:
 **How to inject:** the partner returning an error (WireMock) and checking the final state, not the HTTP status.
 ```yaml
 faults:
-  - {type: wiremock, url: "http://localhost:8089", mapping_file: ../wiremock/mappings/saga-payment-declined.json}
+  - {type: wiremock, url: "http://localhost:8089", mapping_file: ../wiremock/mappings/faults/saga-payment-declined.json}
 ```
 
 **What breaks without protection:** `catch (Exception e) { log.error(...) }` (`RES-CONS-05`), and the same thing in `onErrorResume(e -> Mono.empty())`; a client that returns `false`/`null` when it fails and a caller that does not check it (`RES-CONS-07`); `@Async` or `CompletableFuture` with nobody reading the result, `kafkaTemplate.send()` included (`RES-CONS-08`); a circuit breaker fallback that returns a success object; parallel steps with `allOf` in which one fails and the others have already applied.

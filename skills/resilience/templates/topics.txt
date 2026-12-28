@@ -1,0 +1,6 @@
+# Topics created by up.sh before the app starts. One per line: name [partitions]. Lines starting with '#' are ignored.
+# List every topic the app consumes or publishes to, INCLUDING the dead letter ones (check the suffix of the project's
+# DeadLetterPublishingRecoverer: "-dlt", ".DLT", ".dlt"). Automatic creation is off: a topic left out shows up as an error.
+# Same number of partitions as in the real environment: ordering problems depend on it.
+orders.placed 3
+orders.placed.dlt 3

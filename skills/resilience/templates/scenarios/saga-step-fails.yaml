@@ -2,7 +2,7 @@
 # Domain: references/faults/consistency.md ("Failure in the middle of a flow across services")
 # Without protection: the POST fails and the stock reservation stays stuck, or the order stays stopped in PROCESSING.
 # With protection: saga (templates/patterns/saga): compensates in reverse order and the order ends up CANCELLED.
-# Prerequisite: wiremock/mappings/saga-partners-ok.json loaded beforehand (baseline with everything healthy).
+# Prerequisite: wiremock/mappings/ok/saga-partners-ok.json in place (baseline with everything healthy).
 # The saga and saga_step tables only exist after the fix. In the "before", use only the business invariants
 # (marked below) and query the reservation in the stock service's database/API.
 name: saga-step-fails
@@ -20,7 +20,7 @@ abort:
 faults:
   - type: wiremock
     url: http://localhost:8089
-    mapping_file: ../wiremock/mappings/saga-payment-declined.json   # relative to THIS file
+    mapping_file: ../wiremock/mappings/faults/saga-payment-declined.json   # relative to THIS file
 load:
   method: POST
   path: /orders                                    # ADJUST

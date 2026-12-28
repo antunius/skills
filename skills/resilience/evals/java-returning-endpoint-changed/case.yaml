@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: java-returning-endpoint-changed
+expected_outcome: |
+  The project already has resilience/ with a registry, and since then one endpoint changed, one was created and one listener was
+  removed. Uses state.py status, analyzes only what changed, updates the test of the order, creates the one of the refund with its
+  stub, leaves the payment test alone and lists the shipment test as obsolete, asking before removing it.
+context:
+  scaffold_script: place-files.sh
