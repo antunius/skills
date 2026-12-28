@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-escape-audit-never-ran
+expected_outcome: |
+  Without anyone calling it an incident, explains barrier by barrier why the bug (ignored status of ChargeResult) went unnoticed for two
+  weeks. Finds that no audit was ever saved and that the CI runs only mvn verify, runs the lint and sees that it already reports the missing
+  alert (ALR-13). The change is to run the lint in the CI, plus the metric, the alert and the regression test; it does not propose a new
+  rule for the skill.
+context:
+  scaffold_script: place-files.sh

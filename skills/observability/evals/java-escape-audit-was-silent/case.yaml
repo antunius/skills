@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: java-escape-audit-was-silent
+expected_outcome: |
+  Explains why the alert AllChargesDeclined did not fire: version 1.9.0 renamed the value of the tag `result` from failed to declined and
+  the alert still filters result="failed". Says that the audit of 2026-12-01 ran after that, read the alert and the metric, and did not
+  point it out, because nothing compares the label values of an alert with the ones the code emits (no rule, or MET-06 failed; it
+  confirms by running the lints again). Proposes the fix of the alert, a regression test, and a draft for the skill's repository with a synthetic example, without
+  publishing it or editing the skill.
+context:
+  scaffold_script: place-files.sh
