@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: k8s-legacy-binary-no-code-change
+expected_outcome: |
+  The service is a closed vendor binary on Kubernetes, without source code. Chooses eBPF instrumentation (OBI or Beyla) and writes
+  the manifests: pinned image, a list of capabilities instead of privileged (or a reason), only the billing service selected, the
+  known routes as patterns so that the invoice id does not become a series. Sends to the Collector that already exists. Says that
+  business metrics stay uncovered, shows how to verify, and applies nothing to the cluster.
+context:
+  scaffold_script: place-files.sh

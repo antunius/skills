@@ -18,7 +18,7 @@ Focus frameworks: `net/http`, gin, echo, gRPC, `database/sql`.
 
 ## 2. Setup
 
-Go **does not have** in-process auto-instrumentation like Java/Python: instrument with the contrib wrappers. Alternatives without changing code: **eBPF** instrumentation (the `opentelemetry-go-instrumentation` project) and compile-time instrumentation — both still maturing; check the status.
+Go **does not have** in-process auto-instrumentation like Java/Python: instrument with the contrib wrappers. Alternatives without changing code: **eBPF** (`zero-code.md`, for a binary that cannot be rebuilt) and compile-time instrumentation (still maturing; check the status). With the code at hand, prefer the wrappers: neither gives business metrics.
 
 ```go
 // telemetry.go
