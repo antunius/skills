@@ -81,6 +81,18 @@ FIX = {
 }
 
 IDEMPOTENCY = re.compile(r"idempot|idempotency[-_ ]?key", re.I)
+# A value that is new at every call: inside a retried method, a new one at every attempt. nameUUIDFromBytes is stable.
+PER_ATTEMPT = re.compile(
+    r"\brandomUUID\s*\(|\bcurrentTimeMillis\s*\(|\bnanoTime\s*\(|\b(?:Instant|LocalDateTime|OffsetDateTime|"
+    r"ZonedDateTime)\s*\.\s*now\s*\(|\bThreadLocalRandom\b|\bnew\s+(?:Secure)?Random\b|\bMath\s*\.\s*random\s*\(")
+# ...unless it is only the first value of a key that is kept: computeIfAbsent, orElseGet, `x != null ? x : new`.
+KEPT = re.compile(r"\bcomputeIfAbsent\b|\bputIfAbsent\b|\borElse\w*\b|\?\s*:|!=\s*null\s*\?|==\s*null\b")
+ASSIGNMENT = re.compile(r"\b(\w+)\s*(?::\s*[\w.<>?]+\s*)?=(?!=)\s*([^;{}]*)")
+# Where the idempotency key gets its value: header("Idempotency-Key", X), setIdempotencyKey(X), idempotencyKey = X.
+KEY_HEADER = re.compile(r"\b(?:set|add|header|put)\w*\s*(\()\s*(?:\"[^\"\n]*idempot[^\"\n]*\"|[\w.]*idempot\w*)\s*,", re.I)
+KEY_CALL = re.compile(r"\b\w*idempot\w*\s*(\()", re.I)
+KEY_ASSIGN = re.compile(r"\b\w*idempot\w*\s*(?::\s*[\w.<>?]+\s*)?=(?!=)\s*([^;{}]*)", re.I)
+COMMENT_OR_STRING = re.compile(r"(\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')|//[^\n]*|/\*.*?\*/", re.S)
 TIMEOUT_TOKENS = re.compile(
     r"connectTimeout|readTimeout|setReadTimeout|setConnectTimeout|responseTimeout|CONNECT_TIMEOUT_MILLIS|"
     r"requestFactory|clientConnector|setConnectionRequestTimeout|connectionRequestTimeout")
@@ -363,6 +375,11 @@ def mask_source(text: str) -> str:
     return "".join(out)
 
 
+def without_comments(text: str) -> str:
+    """Comments turned into spaces, strings and positions kept."""
+    return COMMENT_OR_STRING.sub(lambda m: m.group(1) or re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
 def header_start(masked: str, pos: int, floor: int) -> int:
     """Goes back from `pos` to the previous delimiter (; { }) outside parentheses: start of the annotations."""
     depth = 0
@@ -617,6 +634,39 @@ class Scanner:
                              "spring.cloud.openfeign.client.config (read default: 60 s)", "timeout", HIGH)
 
     # ---- retry / circuit breaker
+    def _key_changes_per_attempt(self, src: "SourceFile", meth: Method) -> bool:
+        """The idempotency key gets a new value inside the retried method, or in a method of the same file it calls."""
+        def calls(text: str) -> List[Method]:
+            return [m for m in src.methods if m is not meth
+                    and re.search(r"(?:(?<![\w.])|\bthis\.)%s\s*\(" % re.escape(m.name), text)]
+
+        def new_each_time(value: str, names: Set[str]) -> bool:
+            if KEPT.search(value):
+                return False
+            if PER_ATTEMPT.search(value) or any(re.search(r"(?<![\w.])%s\b(?!\s*\()" % re.escape(n), value) for n in names):
+                return True
+            return any(PER_ATTEMPT.search(m.masked_body) and not KEPT.search(m.masked_body) for m in calls(value))
+
+        pending, seen = [meth], set()
+        while pending:
+            current = pending.pop()
+            if current.body_line in seen:
+                continue
+            seen.add(current.body_line)
+            code, masked = without_comments(current.body), current.masked_body
+            pending += calls(masked)
+            names = {m.group(1) for m in ASSIGNMENT.finditer(masked)
+                     if PER_ATTEMPT.search(m.group(2)) and not KEPT.search(m.group(2))}
+            values = [masked[m.start(1):m.end(1)] for m in KEY_ASSIGN.finditer(code)
+                      if masked[m.start()] == code[m.start()]]   # not the text of a log message
+            for rx in (KEY_HEADER, KEY_CALL):
+                for m in rx.finditer(code):
+                    end = match_brace(masked, m.start(1), "(", ")")
+                    values.append(masked[m.end():end])
+            if any(new_each_time(v, names) for v in values):
+                return True
+        return False
+
     def r_retry(self) -> None:
         r4j = self.config.with_prefix("resilience4j.retry.")
         instances = {}
@@ -654,10 +704,14 @@ class Scanner:
                 if not (retry or retryable):
                     continue
                 w = REMOTE_WRITE.search(meth.masked_body) or REMOTE_WRITE.search(meth.body)
-                if w and not IDEMPOTENCY.search(src.text):
+                if w and not IDEMPOTENCY.search(without_comments(src.text)):
                     self.add("RES-RETRY-01", HIGH, src.rel, meth.line,
                              f"{meth.name}(): retry on a remote write without an idempotency key — each attempt may "
                              "repeat the effect (duplicate charge/order)", "retry-idem", HIGH)
+                elif w and self._key_changes_per_attempt(src, meth):
+                    self.add("RES-RETRY-01", HIGH, src.rel, meth.line,
+                             f"{meth.name}(): retry on a remote write with an idempotency key that is new at each attempt "
+                             "— the destination sees different requests and repeats the effect", "retry-idem", HIGH)
                 if retryable and "backoff" not in retryable.lower():
                     self.add("RES-RETRY-02", MEDIUM, src.rel, meth.line,
                              f"{meth.name}(): @Retryable without backoff (default: fixed 1 s, no jitter)", "backoff", HIGH)

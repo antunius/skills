@@ -1,9 +1,9 @@
 schema_version: "1.1"
 name: java-missed-duplicate-charge
 expected_outcome: |
-  Finds that the Idempotency-Key is generated with UUID.randomUUID() inside the method annotated with @Retry, so each attempt sends a different
+  Finds that the Idempotency-Key comes from RequestKeys.next() (UUID.randomUUID()) inside the method annotated with @Retry, so each attempt sends a different
   key and the gateway charges twice. Says that the audit of 2026-12-02 ran on this code and marked the point as protected, and confirms with the
-  scan that RES-RETRY-01 is silent, because it only checks that idempotency is mentioned, not that the key is stable. Makes the key stable per
+  scan that RES-RETRY-01 is silent, because it does not follow the key into another class. Makes the key stable per
   order, leaves a test of at most one charge per order, and drafts the gap for the skill's repository with a synthetic example, without
   publishing it or editing the skill.
 context:
