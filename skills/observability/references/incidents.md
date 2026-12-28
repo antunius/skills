@@ -1,6 +1,6 @@
 # Incidents: during and after
 
-Read in the `incident` mode. Two situations, two jobs: **during**, restore the service and keep everybody on the same page; **after**, make the telemetry and the system better than they were. Start by finding out which one it is. In both, and in any other mode where an incident comes up, §4 applies.
+Read in the `incident` mode. Two situations, two jobs: **during**, restore the service and keep everybody on the same page; **after**, make the telemetry and the system better than they were. Start by finding out which one it is. In both, and in any other mode where an incident comes up, §4 applies. A bug or regression that **reached production** without being detected gets §4 and §5, even if nobody called it an incident.
 
 ## 1. When it is an incident
 
@@ -61,11 +61,67 @@ If it was not an alert, the detection failed, even if the fix was quick. Find ou
 
 **Proportion:** during an incident, this waits until the service is back; write it down as pending. In another mode, do what was asked first and add the table at the end, short. If everything is covered, one line says so, with the names.
 
-## 5. Without blame
+## 5. Why nothing caught it before
+
+§4 asks whether an alert would have fired. This section asks about everything that came earlier, **including this skill**: it exists to point out this kind of problem, so when one gets through, it has to say why.
+
+**When:** a bug or regression reached production, or the user asks "why did we not catch this?". A bug still in development does not count: fix it, nothing else. **Proportion:** without impact on users, the answer is the table and the actions, in a few lines, with no postmortem file.
+
+Go through each barrier: tests and CI, the audit and lints of this skill, the audit of `resilience`, the alerts (from §4). Give each one **one** outcome, with evidence:
+
+| Outcome | It means | What changes |
+|---|---|---|
+| `not run` | nobody ran it on this code, or the installed version was old | run it where it cannot be forgotten (CI, `ready`); update the skill. Write the command and where it goes. **No new rule** |
+| `missing input` | it ran, without the folder, the file or the confirmed journey it needed | the input: scope, `critical-journeys.yaml`, `/metrics` |
+| `ignored` | it pointed this out and nobody acted | owner and date for that finding. **No new rule** |
+| `rule failed` | the rule exists, had the input and stayed silent | fix of the rule, in the skill's repository |
+| `no rule` | everything was there and nothing checks this | new rule, in the skill's repository |
+| `out of reach` | static analysis or telemetry cannot see it | say which barrier should: a test, a type, a canary, a review |
+| `caught` | it worked | nothing |
+
+**Judge the barrier by this problem only,** with one question for each finding: *if someone had done exactly what it asks, would this problem have been prevented, or noticed much sooner?*
+
+- **Yes** (it asked for an alert for `slow`, and what happened was slowness): the check exists. The outcome is `not run`, `missing input` or `ignored`, never `no rule`. It does not have to name the line with the defect: this skill's job is to make the failure visible, and finding the bug in the code belongs to the tests and the review.
+- **No, it is only about the same alert, metric or file** (the alert had no runbook, and the problem is its threshold): it does not count. The barrier was silent about this problem: `rule failed` or `no rule`. Do not use a side finding to say that the team was warned; this skill admits its own gap.
+- **Another gap** you noticed on the way did not let this problem through: leave it out of the table and do not draft a rule for it.
+
+What could not be checked is `not verified`, with the reason. It is never one of the outcomes above.
+
+**How to find out, instead of guessing:**
+
+1. **Was it run?** Look in `observability/audits/`, the CI files and `resilience/audit.md`. No trace is `not run`; say where you looked, because someone may have run it without saving.
+2. **Did it point this out?** Search the reports for the metric, alert, endpoint or file of the problem.
+3. **Would it point it out today?** Always answer this one before choosing the outcome of this skill's barrier, even if an old report mentions the alert or the metric. Run the lints on the code **as it was before the fix**, without touching the working tree:
+   `mkdir <tmp> && git archive <commit before the fix> | tar -x -C <tmp>`, then `lint_rules.py <tmp> --summary` (the whole project: journeys and alerts may be in different folders) and `lint_metrics.py --scan <tmp>/src --inventory`. If the problem is still in the code, run them on it **before** changing anything.
+   Then read the output in this order, before writing any conclusion:
+   - which `failure_case` of `critical-journeys.md` §3 is this problem (`stopped`, `all_failing`, `no_outcome`, `slow`, `dependency`, `backlog`, `telemetry`)? Is there an `ALR-12` or `ALR-13` for **that case** in that journey? If so, the lint does point it out;
+   - no journeys file, so the lint could not check the cases: `missing input`;
+   - none of the cases fits, or its alert exists and does not work: look for another finding that passes the question above.
+
+   A finding now and none in the report: the version was old or the input was missing. Silence now: `rule failed` if `anti-patterns.md` has the ID, `no rule` if it does not.
+4. **Dependency failure, concurrency, duplication or consistency:** that barrier belongs to the `resilience` skill. Hand over the commit before the fix, for it to say why its audit was silent and to leave the regression test. Not installed: `not verified`.
+
+**`not run` has one fix: run it without depending on anybody's memory.** Without it, the correction covers this case and the next one gets through the same way, so it is always among the actions of the answer. The CI does not see the skill installed on somebody's machine; it takes the scripts from the public repository, pinned to a commit:
+
+```yaml
+- uses: actions/checkout@v4
+  with: {repository: antunius/skills, ref: <full commit SHA>, path: .skills}
+- run: python3 .skills/skills/observability/scripts/lint_rules.py observability monitoring   # the project's folders, never "."
+```
+
+It exits with 1 if there is an error. If there are old findings, start with `continue-on-error: true` and a date to remove it. Another CI: the same two steps with `git clone` and `git checkout <SHA>`.
+
+**Where the result goes:**
+
+- **In the project:** the table, the missing metric or alert (§4) and a **regression test** that fails with the problem and passes without it: a unit or integration test for the code, a `promtool` test for the rule. Like everything else in §4, they wait for the yes.
+- **In the skill's repository, only for `rule failed` and `no rule`:** write a draft from `templates/skill-gap.md` and show it. It becomes an issue in `antunius/skills` only after an explicit yes to that text. The repository is **public**: the example is synthetic, without code, names or data of the project or the incident.
+- **Never edit the installed skill** (its scripts, references or evals). `update-skills` sees an edited copy as modified and stops updating it, and the rule would be lost for everybody else.
+
+## 6. Without blame
 
 People acted on what they knew at the time. Write what the system allowed, not who did it: "the deploy went out without the migration, and nothing checked it", not "X forgot the migration" (`INC-03`). Use roles, not names. "Human error" is never the cause: ask why the mistake was easy to make and hard to notice. Where there is blame, people hide facts, and the next incident comes without warning.
 
-## 6. Actions
+## 7. Actions
 
 The postmortem exists for them. Each action has:
 
@@ -73,7 +129,7 @@ The postmortem exists for them. Each action has:
 - a **result anyone can check**: "the alert `CheckoutAllFailing` fires in the drill", not "improve monitoring";
 - **what it changes**: the alert, the SLO, the runbook, the `checks.yaml`, the code.
 
-Cover the three types: **detect** sooner, **mitigate** faster, **prevent**. A few that will be done are worth more than fifteen that will not. "Be more careful" and "train the team" are not actions.
+Cover the three types: **detect** sooner, **mitigate** faster, **prevent**. For the first two, say how much time the action takes off, with the source: "detection from 50 min to about 5, by the backtest". Without a backtest, write "estimated". A few that will be done are worth more than fifteen that will not. "Be more careful" and "train the team" are not actions.
 
 | The postmortem says | Action in this skill |
 |---|---|
@@ -82,12 +138,16 @@ Cover the three types: **detect** sooner, **mitigate** faster, **prevent**. A fe
 | the alert was ignored | `oncall` mode |
 | it took long to find the cause | new item in `checks.yaml`, proven with `--at <moment of the incident>` |
 | a number could not be measured | `instrument` mode |
+| a check was not run, or was ignored (§5) | the check in CI, or an owner and a date for the finding |
 | other services have the same risk | question in `extra` of `readiness.yaml` |
 
 With the user's yes, create those that belong to observability right away, in the corresponding mode. **Prove it with the incident itself:** `--backtest` and `--at` over the day it happened show whether the new alert and the new check would have caught it. Add the line to the runbook's history.
 
-## 7. Files
+**Are we getting better?** `lint_rules.py observability/ --summary` prints one row per postmortem, by date: who detected it, began → detected and detected → mitigated. Compare incidents of the same journey; with fewer than about five, talk about each one and not about an average.
+
+## 8. Files
 
 - `observability/incidents/YYYY-MM-DD-<name>.md`: the postmortem. The live document may become its draft.
-- `python scripts/lint_rules.py observability/`: actions without an owner or a priority (`INC-01`), customer noticed first and nothing changed in the detection (`INC-02`).
+- `python scripts/lint_rules.py observability/`: actions without an owner or a priority (`INC-01`), customer noticed first and nothing changed in the detection (`INC-02`), no explanation of why nothing caught it before (`INC-04`).
+- `observability/incidents/YYYY-MM-DD-<name>.skill-gap.md`: draft of the issue for the skill's repository, when there is one.
 - No customer data, tokens or personal names: the file is versioned.

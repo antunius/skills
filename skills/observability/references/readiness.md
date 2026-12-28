@@ -35,6 +35,6 @@ Say it in the answer when it matters, in one line each:
 
 ## 4. The list learns
 
-A postmortem whose cause may exist in other services adds a question to `extra` (`incidents.md` §6), with the incident it came from. Only what caused, or almost caused, serious impact goes in: a long list is answered without reading. Remove a question when a lint or a pipeline starts to check it.
+A postmortem whose cause may exist in other services adds a question to `extra` (`incidents.md` §7), with the incident it came from. Only what caused, or almost caused, serious impact goes in: a long list is answered without reading. Remove a question when a lint or a pipeline starts to check it.
 
 Run it again every six months, or when `extra` changes.

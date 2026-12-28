@@ -1,0 +1,10 @@
+critical_journeys:
+  - name: place-order
+    confirmed: true
+    service: orders-service
+    operation: POST /orders
+    metric: http.server.requests
+    traffic: steady
+    if_it_stops: no sale is completed
+    not_applicable:
+      backlog: synchronous, there is no queue before the answer
