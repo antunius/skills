@@ -1,5 +1,5 @@
 # LOCAL environment to inject failures (L2). Not production.
-# Copy to resilience/docker-compose.chaos.yaml together with toxiproxy.json and wiremock/mappings/.
+# Copy to resilience/docker-compose.chaos.yaml together with toxiproxy.json, topics.txt and wiremock/mappings/.
 #
 #   docker compose -f resilience/docker-compose.chaos.yaml up -d
 #   python scripts/chaos.py scenario run resilience/scenarios/http-latency.yaml
@@ -54,13 +54,13 @@ services:
     image: wiremock/wiremock:${WIREMOCK_VERSION:-3.9.1}
     container_name: chaos-wiremock
     command: ["--disable-banner"]
-    # Only the "ok" stub is loaded on startup. The failure stubs (503, slow, 429, truncated, contract) have
-    # higher priority and are created/deleted by chaos.py (faults[].mapping_file) during the experiment.
-    # If you mount the whole directory, the failure stubs beat the "ok" one all the time.
+    # mappings/ok/: one healthy stub per operation the app calls, loaded on startup.
+    # mappings/faults/: failure stubs (503, slow, 429, truncated, contract). They have higher priority and are
+    # created/deleted by chaos.py (faults[].mapping_file) during the experiment: never mount them here, or they would
+    # beat the healthy ones all the time.
+    # A call without a stub gets a 404 and shows up at the end of test.sh as "calls without a stub".
     volumes:
-      - ./wiremock/mappings/shipping-ok.json:/home/wiremock/mappings/shipping-ok.json:ro
-      # saga-* scenarios: uncomment
-      # - ./wiremock/mappings/saga-partners-ok.json:/home/wiremock/mappings/saga-partners-ok.json:ro
+      - ./wiremock/mappings/ok:/home/wiremock/mappings:ro
     ports:
       - "127.0.0.1:8089:8080"
     networks: [chaos]
@@ -117,7 +117,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"   # handy locally; in real environments, create the topics (incl. *-dlt)
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"  # up.sh creates the ones in topics.txt; a forgotten one becomes an error
     ports:
       - "127.0.0.1:9092:9092"
     networks: [chaos]

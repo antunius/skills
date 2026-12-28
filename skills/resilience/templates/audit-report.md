@@ -18,6 +18,8 @@
 2. <…>
 3. <…>
 
+**Contracts not confirmed with the partner:** <stubs deduced from the code: payment `POST /charges`, …>
+
 **Not verified:** <e.g. API gateway timeouts — outside the repo; the shipping provider's real behavior under 429>
 
 ## Failure point inventory
@@ -36,7 +38,7 @@ Every point where the service leaves the process or depends on something that ca
 
 ## What happens if each call fails
 
-One table per endpoint, listener or job, from `scan_risks.py --failure-points`, confirmed in the code. **Every external call has a line**, reads included. Severity by the rule in `SKILL.md` (`audit`). For a flow with several writes, the table in "Flows with several steps" adds the type of each step and who completes it.
+One table per endpoint, listener or job, from `scan_risks.py --failure-points`, confirmed in the code. **Every external call has a line**, reads included. Severity by the rule in `references/modes/audit.md`. For a flow with several writes, the table in "Flows with several steps" adds the type of each step and who completes it.
 
 **`<CheckoutController.create>`** (`<file:line>`)
 
@@ -142,7 +144,7 @@ Every critical and high risk; one scenario may prove several. Estimated duration
 
 ### Failure → test
 
-One line per failure proven above. `known`: the test exists and is marked `@KnownFailure`. `fixed`: mark removed, test green and scenario repeated in Docker.
+One line per failure proven above; the tests are in `src/test/java/<package>/resilience/` and in the registry `state.json`. `known`: the test exists and is marked `@KnownFailure`. `fixed`: mark removed, test green and scenario repeated in Docker.
 
 | Failure | Scenario in Docker | Test | State |
 |---|---|---|---|

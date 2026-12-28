@@ -33,6 +33,9 @@ stores:
   points:
     kind: proxy                    # anything behind Toxiproxy: Redis, Mongo, S3, SMTP, Elasticsearch
     proxy: redis
+  # events:                      # topics the flow PUBLISHES to. The step gives the topic; no effect needed: the messages
+  #   kind: kafka                # that mention {key} are counted. The failure refuses only that topic, so the consumer that
+  #   container: chaos-kafka     # starts the flow keeps working.
   payment:
     kind: http
     proxy: payment
@@ -66,6 +69,9 @@ steps:
     table: orders
     trigger_when: "new.status = 'COMPLETED'"     # tells apart two steps on the same table
     effect: "select count(*) from orders where id = '{key}' and status = 'COMPLETED'"
+  # - name: publish
+  #   store: events
+  #   topic: orders.completed      # also goes in topics.txt
   # - name: email
   #   store: smtp
   #   accessory: true              # may be missing, but must not stop the other steps

@@ -28,13 +28,17 @@ docker ps --format '{{.Names}}\t{{.Ports}}'   # ports 5432, 6379, 8080, 8089, 84
 
 ## 3. Assemble
 
-1. Copy to `resilience/`: `docker-compose.chaos.yaml`, `docker-compose.app.yaml`, `toxiproxy.json`, `wiremock/mappings/` and, if needed, `Dockerfile.chaos` with its `.dockerignore`.
+1. Copy to `resilience/`: `docker-compose.chaos.yaml`, `docker-compose.app.yaml`, `toxiproxy.json`, `topics.txt`, `wiremock/mappings/` and, if needed, `Dockerfile.chaos` with its `.dockerignore`.
 2. **Remove the dependencies the project does not use** from both compose files, including in `depends_on`. Replace Postgres with the project's real database (image, upstream port in `toxiproxy.json`, JDBC URL): H2 in place of the real database invalidates lock and pool tests.
-3. **Inventory every way out of the app**: URLs in `application*.{yml,yaml,properties}`, `@Value`, `@ConfigurationProperties`, `@FeignClient(url=…)` and hosts fixed in the code. Each one gets a variable in the overlay, a proxy in `toxiproxy.json` and a success stub in WireMock with the contract the client expects.
-4. Variable name: uppercase, `.` becomes `_`, `-` disappears (`shipping.base-url` → `SHIPPING_BASEURL`). If the yaml already uses `${SHIPPING_URL}`, set `SHIPPING_URL`.
-5. A required property without a value gets a **fake** local value. Never copy credentials from `.env`, the shell or another environment.
-6. A private Maven repository needs the user's `settings.xml`: ask for permission and pass it as the `maven_settings` secret, without copying the file. Gradle with a private repository: build the jar on the host.
-7. **Leave the scripts in the project**, so the team can repeat it without the skill:
+3. **Inventory every way out of the app**: URLs in `application*.{yml,yaml,properties}`, `@Value`, `@ConfigurationProperties`, `@FeignClient(url=…)` and hosts fixed in the code. Each one gets a variable in the overlay, a proxy in `toxiproxy.json` and stubs in WireMock:
+   - `wiremock/mappings/ok/`: **one healthy stub per operation the app calls** (method + path), loaded on startup. Delete the example ones;
+   - `wiremock/mappings/faults/`: failure stubs used by `mapping_file`. A long flow does not need them: `chaos.py flow` creates its own;
+   - contract: from the project's OpenAPI, if there is one; otherwise from the client's request and response classes and from existing tests. What was deduced from the code goes to the report as "contract not confirmed with the partner". Never real data or credentials.
+4. **Topics:** write in `topics.txt` every topic the app consumes or publishes to, dead letter ones included, with the real number of partitions. `up.sh` creates them before the app starts; automatic creation is off, so a forgotten one shows up as an error.
+5. Variable name: uppercase, `.` becomes `_`, `-` disappears (`shipping.base-url` → `SHIPPING_BASEURL`). If the yaml already uses `${SHIPPING_URL}`, set `SHIPPING_URL`.
+6. A required property without a value gets a **fake** local value. Never copy credentials from `.env`, the shell or another environment.
+7. A private Maven repository needs the user's `settings.xml`: ask for permission and pass it as the `maven_settings` secret, without copying the file. Gradle with a private repository: build the jar on the host.
+8. **Leave the scripts in the project**, so the team can repeat it without the skill:
 
 ```bash
 cp <skill>/templates/local/{up.sh,test.sh,down.sh,README.md} resilience/
@@ -44,6 +48,19 @@ chmod +x resilience/*.sh
 ```
 
    Adjust the seed's user/database in `up.sh` (or the client, if it is not Postgres) and fill in `README.md` with the real scenarios. Only leave in `scenarios/` scenarios already adjusted to the project: `test.sh` runs all of them. If `resilience/` already has these files, use them and update only what changed; do not overwrite the team's adjustments.
+
+**Real or simulated?** The service under test always runs for real, endpoints and consumers included.
+
+| Piece | In the tests |
+|---|---|
+| the service's endpoints and consumers | real; the test sends the request or publishes the message that starts them |
+| partner APIs | WireMock stub |
+| topics | real, in a local Kafka |
+| whoever publishes to a topic the service consumes | simulated: `trigger` of the flow or `messages` of the scenario, in the event's real format |
+| whoever consumes what the service publishes | not simulated: a step with a `kind: kafka` store reads the topic and counts the messages |
+| database, Redis | real, in containers, behind Toxiproxy |
+
+Avro/Protobuf with a Schema Registry, gRPC, RabbitMQ and SQS are not automatic: keep the step with `skip: <reason>`, or adapt it with a `command` fault and effect.
 
 **Keep the isolation.** The app stays only on the `internal` network; do not put it on the `chaos` network nor publish a port directly on it to "make it work". A call that fails for lack of a route is a URL forgotten in step 3. Host fixed in the code: use a network alias on Toxiproxy or record it as not tested.
 
@@ -69,7 +86,7 @@ It failed: read the log and fix the **environment configuration** (variable, Jav
 
 ## 6. Run and interpret
 
-`./resilience/test.sh <scenario>` runs one; without arguments it runs all of them and recreates the data between them. The raw report goes to `resilience/results/`; the analyzed one, to `experiments/`. Calibrate `steady_state` with the **measured** baseline, not with the template's value; `assertions` comes from what the business needs and does not change after seeing the result.
+`./resilience/test.sh <scenario>` runs one; without arguments it runs all scenarios and recreates the data between them; `--all` includes the flows and `--quiet` prints only what did not hold. `results/last.tsv` keeps the last run for `state.py`. The raw report goes to `resilience/results/`; the analyzed one, to `experiments/`. Calibrate `steady_state` with the **measured** baseline, not with the template's value; `assertions` comes from what the business needs and does not change after seeing the result.
 
 | `chaos.py` exit | `test.sh` summary | Means in the audit |
 |---|---|---|
@@ -80,7 +97,7 @@ It failed: read the log and fix the **environment configuration** (variable, Jav
 | 2 | `DID NOT RUN` | it did not run (no-go, invalid scenario) or did not undo the failure: does not count as a result |
 | 2 with "fault not confirmed" | `INCONCLUSIVE` | the failure did not hit the step: fix the injection |
 
-**Long flow:** `./resilience/test.sh --flow <name>` generates the scenarios of `flows/<name>.yaml` and runs the baseline first; if it fails, nothing else runs. Each scenario uses its own message, so the environment is recreated only when the previous one may have left the message in process. Create the topics on startup: a consumer subscribed to a topic that does not exist yet may take minutes to notice it. Add one proxy per store in `toxiproxy.json`, and one database per `DataSource` with a script in `/docker-entrypoint-initdb.d/`.
+**Long flow:** `./resilience/test.sh --flow <name>` generates the scenarios of `flows/<name>.yaml` and runs the baseline first; if it fails, nothing else runs. Each scenario uses its own message, so the environment is recreated only when the previous one may have left the message in process. Add one proxy per store in `toxiproxy.json`, and one database per `DataSource` with a script in `/docker-entrypoint-initdb.d/`.
 
 Between scenarios that write data, go back to the initial state (`up.sh --fresh`). Check that `python3 resilience/bin/chaos.py toxic list` is clean.
 

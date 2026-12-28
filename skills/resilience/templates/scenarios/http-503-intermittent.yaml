@@ -17,7 +17,7 @@ faults:
   - type: wiremock
     url: http://localhost:8089
     # File with two stubs (failure and success) in a stateful scenario; path relative to THIS file.
-    mapping_file: ../wiremock/mappings/shipping-503-intermittent.json
+    mapping_file: ../wiremock/mappings/faults/shipping-503-intermittent.json
 load:
   method: POST
   path: /checkout                                  # ADJUST
