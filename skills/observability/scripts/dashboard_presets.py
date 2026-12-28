@@ -38,10 +38,10 @@ def lag_panel(convention: str, sel: str, lag: Dict[str, Any], prefix: str = "") 
     """Consumer delay. The age of the oldest message is better than the count (async-and-batch.md): declare it in 'lag'."""
     if lag:
         return {"title": f"{prefix}Lag", "unit": lag["unit"], "expr": lag["expr"], "legend": lag.get("legend") or "lag",
-                "description": lag.get("description") or "Rising without falling = consumers are not keeping up."}
+                "description": lag.get("description") or "Are consumers keeping up? Rising without falling = no."}
     return {
         "title": f"{prefix}Lag in messages", "unit": "short",
-        "description": "Rising without falling = consumers are not keeping up. The number of messages does not say how "
+        "description": "Are consumers keeping up? Rising without falling = no. The number of messages does not say how "
                        "late they are: prefer the age of the oldest message when the service emits it.",
         "expr": f"max by (client_id, topic) ({_LAG[convention]}{{{sel}}})", "legend": "{{client_id}} {{topic}}",
         "no_data": "No lag: Kafka client metrics are off, or this is another broker",
@@ -108,10 +108,10 @@ def saturation_panels(cfg: Dict[str, Any], sel: str) -> List[Dict[str, Any]]:
                                                 f"/ sum by (instance) ({limit}{{{sel},{heap}}} > 0))")]
     found = [
         ("CPU, throttling and garbage collection", "percentunit", cpu,
-         f"{WORST} Throttling high with low CPU = bursts hitting the limit, seen as p99. GC above 10% = latency on every "
+         f"Is the service short of CPU? {WORST} Throttling high with low CPU = bursts hitting the limit, seen as p99. GC above 10% = latency on every "
          "endpoint at once.", "No CPU metric: check 'kubernetes' and 'runtime' in the YAML"),
         ("Memory: container and heap", "percentunit", memory,
-         f"{WORST} Low points of the heap rising between collections = leak. Container at 100% = killed (OOM); container "
+         f"Is the service short of memory? {WORST} Low points of the heap rising between collections = leak. Container at 100% = killed (OOM); container "
          "high with a low heap = memory outside the heap.", "No memory metric: check 'kubernetes' and 'runtime' in the YAML"),
     ]
     found = [x for x in found if x[2]]
@@ -177,7 +177,7 @@ def block_panels(cfg: Dict[str, Any], sel: str) -> List[Dict[str, Any]]:
     every = {
         "disk": {
             "title": "Volumes", "key": "persistentvolumeclaim", "label": "Volume", "sort": "Used",
-            "description": "Free in 3 days below zero = at the pace of the last 6 h it fills up before that. Inodes run out "
+            "description": "Is a volume about to fill up? Free in 3 days below zero = at the pace of the last 6 h it fills up before that. Inodes run out "
                            "with many small files, even with free space.",
             "no_data": "No volume metric: the service has no PVC, or the kubelet is not scraped",
             "columns": [
@@ -188,7 +188,7 @@ def block_panels(cfg: Dict[str, Any], sel: str) -> List[Dict[str, Any]]:
                  [(None, "red"), (0, "green")])]},
         "network": {
             "title": "Network", "key": "pod", "label": "Pod", "sort": "Dropped",
-            "description": "Of the whole pod, sidecars included. Dropped packets or errors = node or network, seen as "
+            "description": "Is the network losing packets? Of the whole pod, sidecars included. Dropped packets or errors = node or network, seen as "
                            "timeouts in the outbound row.",
             "no_data": "No container_network_* or kube_pod_container_info for this service: check cAdvisor and 'kubernetes'",
             "columns": [
@@ -198,7 +198,7 @@ def block_panels(cfg: Dict[str, Any], sel: str) -> List[Dict[str, Any]]:
             "trends": ("Received", "Sent")},
         "circuit_breaker": {
             "title": "Circuit breakers and retries", "key": "name", "label": "Name", "sort": "Instances open",
-            "description": "Open = calls are refused without reaching the dependency. Many successes after a retry = the "
+            "description": "Is a dependency being cut off, or saved by retries? Open = calls are refused without reaching the dependency. Many successes after a retry = the "
                            "dependency is degraded and the error rate does not show it.",
             "no_data": "No resilience4j_* metric: add resilience4j-micrometer, or the service has no circuit breaker",
             "columns": [

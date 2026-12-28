@@ -104,7 +104,7 @@
         }
       ],
       "title": "Now",
-      "description": "How many services need attention; the table says which.",
+      "description": "How many services need attention? The table says which.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -362,7 +362,7 @@
         }
       ],
       "title": "Services",
-      "description": "Worst error rate first, of HTTP or messages. Click the service to see which endpoint or dependency it is. A service missing here emits no HTTP or consumer metric.",
+      "description": "Which service is unhealthy? Worst error rate first, of HTTP or messages. Click the service to see which endpoint or dependency it is. A service missing here emits no HTTP or consumer metric.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -715,6 +715,10 @@
                 }
               },
               {
+                "id": "min",
+                "value": 0
+              },
+              {
                 "id": "mappings",
                 "value": [
                   {
@@ -836,17 +840,393 @@
       }
     },
     {
-      "type": "timeseries",
+      "type": "table",
       "id": 3,
       "targets": [
         {
-          "expr": "topk(10, sum by (job) (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__rate_interval])) or sum by (job) (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__rate_interval])))",
-          "legendFormat": "{{job}}",
+          "expr": "label_join(topk(20, (sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (increase(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\",error_type!=\"\"}[$__range] @ end())), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (increase(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\",error_type!=\"\"}[$__range] @ end())), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\"))) > 0), \"id\", \" \", \"job\", \"endpoint\")",
+          "format": "table",
+          "instant": true,
+          "range": false,
           "refId": "A"
+        },
+        {
+          "expr": "sum by (id) (label_join((topk(20, (sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (increase(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\",error_type!=\"\"}[$__range] @ end())), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (increase(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\",error_type!=\"\"}[$__range] @ end())), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\"))) > 0) / (sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (increase(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__range] @ end())), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (increase(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__range] @ end())), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\")))), \"id\", \" \", \"job\", \"endpoint\"))",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (id) (label_join((((sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\",error_type!=\"\"}[$__rate_interval])), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\",error_type!=\"\"}[$__rate_interval])), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\"))) or (sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__rate_interval])), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__rate_interval])), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\"))) * 0) / (sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__rate_interval])), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__rate_interval])), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\"))) and topk(20, (sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (increase(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\",error_type!=\"\"}[$__range] @ end())), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (increase(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\",error_type!=\"\"}[$__range] @ end())), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\"))) > 0)), \"id\", \" \", \"job\", \"endpoint\"))",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (id) (label_join(((sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (increase(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__range] @ end())), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (increase(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__range] @ end())), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\"))) and topk(20, (sum by (job, endpoint) (label_join(sum by (job, http_request_method, http_route) (increase(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\",error_type!=\"\"}[$__range] @ end())), \"endpoint\", \" \", \"http_request_method\", \"http_route\")) or sum by (job, endpoint) (label_join(sum by (job, messaging_consumer_group_name, messaging_destination_name) (increase(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\",error_type!=\"\"}[$__range] @ end())), \"endpoint\", \" \", \"messaging_consumer_group_name\", \"messaging_destination_name\"))) > 0)), \"id\", \" \", \"job\", \"endpoint\"))",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "D"
         }
       ],
-      "title": "Rate per service",
-      "description": "10 highest. Every service dropping together = problem before them (gateway, DNS).",
+      "title": "Endpoints with the most errors",
+      "description": "Which endpoints fail most? The 20 endpoints and queues with the most failures in the selected period, of every service. Many failures with a low rate = a busy endpoint; few with a high rate = a broken one. Click the service for the detail. Trend back at zero = it already stopped.",
+      "transparent": false,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "repeatDirection": "h",
+      "transformations": [
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "exclude": {
+              "names": [
+                "Time"
+              ]
+            }
+          },
+          "filter": {
+            "id": "byRefId",
+            "options": "/^(?:A|B|D)$/"
+          }
+        },
+        {
+          "id": "timeSeriesTable",
+          "options": {
+            "C": {
+              "stat": "lastNotNull"
+            }
+          }
+        },
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "id",
+            "mode": "outer"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Time 1": true,
+              "Time 2": true,
+              "Time 3": true,
+              "Time 4": true,
+              "id": true
+            },
+            "indexByName": {
+              "job": 0,
+              "endpoint": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Trend #C": 4,
+              "Value #D": 5
+            },
+            "renameByName": {
+              "job": "Service",
+              "endpoint": "Endpoint",
+              "Value #A": "Failures",
+              "Value #B": "Error rate",
+              "Trend #C": "Error trend",
+              "Value #D": "Requests"
+            }
+          }
+        }
+      ],
+      "options": {
+        "frameIndex": 0,
+        "showHeader": true,
+        "showTypeIcons": false,
+        "sortBy": [
+          {
+            "displayName": "Failures",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false,
+          "reducer": [],
+          "countRows": false
+        },
+        "cellHeight": "sm"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No endpoint failed in this period",
+          "custom": {
+            "align": "auto",
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failures"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Error rate"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.width",
+                "value": 112
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "basic"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    },
+                    {
+                      "value": 0.01,
+                      "color": "orange"
+                    },
+                    {
+                      "value": 0.05,
+                      "color": "red"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Error trend"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.minWidth",
+                "value": 110
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "sparkline",
+                  "drawStyle": "line",
+                  "lineInterpolation": "smooth",
+                  "lineWidth": 1,
+                  "fillOpacity": 18,
+                  "gradientMode": "opacity",
+                  "showPoints": "never",
+                  "hideValue": true
+                }
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Requests"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Service"
+            },
+            "properties": [
+              {
+                "id": "custom.minWidth",
+                "value": 190
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open the service",
+                    "targetBlank": false,
+                    "url": "/d/microservice-otel?var-service=${__value.raw}&var-env=$env&var-datasource=${datasource}&${__url_time_range}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 4,
+      "targets": [
+        {
+          "expr": "sum (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__rate_interval])) or sum (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__rate_interval]))",
+          "legendFormat": "now",
+          "refId": "A"
+        },
+        {
+          "expr": "sum (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__rate_interval] offset 1w)) or sum (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__rate_interval] offset 1w))",
+          "legendFormat": "last week",
+          "refId": "B"
+        }
+      ],
+      "title": "Traffic of all services, now and last week",
+      "description": "Is the problem before the services? All the traffic dropping against last week = gateway, DNS or client. HTTP requests; messages only where there is no HTTP.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -856,7 +1236,7 @@
         "h": 9,
         "w": 8,
         "x": 0,
-        "y": 16
+        "y": 26
       },
       "repeatDirection": "h",
       "options": {
@@ -886,12 +1266,61 @@
             "axisGridShow": true
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "last week"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    6
+                  ]
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "now"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          }
+        ]
       }
     },
     {
       "type": "timeseries",
-      "id": 4,
+      "id": 5,
       "targets": [
         {
           "expr": "topk(10, max by (job) (label_replace(((sum by (job) (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\",error_type!=\"\"}[$__rate_interval])) or sum by (job) (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__rate_interval])) * 0) / sum by (job) (rate(http_server_request_duration_seconds_count{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\"}[$__rate_interval]))), \"from\", \"0\", \"\", \"\") or label_replace(((sum by (job) (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\",error_type!=\"\"}[$__rate_interval])) or sum by (job) (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__rate_interval])) * 0) / sum by (job) (rate(messaging_process_duration_seconds_count{deployment_environment_name=\"$env\"}[$__rate_interval]))), \"from\", \"1\", \"\", \"\")))",
@@ -900,7 +1329,7 @@
         }
       ],
       "title": "Error rate per service",
-      "description": "10 highest. The first to rise is usually the cause; the others call it.",
+      "description": "Which service failed first? It is usually the cause; the others call it. Which endpoint: the table above. 10 highest.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -910,7 +1339,7 @@
         "h": 9,
         "w": 8,
         "x": 8,
-        "y": 16
+        "y": 26
       },
       "repeatDirection": "h",
       "options": {
@@ -946,7 +1375,7 @@
     },
     {
       "type": "timeseries",
-      "id": 5,
+      "id": 6,
       "targets": [
         {
           "expr": "topk(10, histogram_quantile(0.99, sum by (le, job) (rate(http_server_request_duration_seconds_bucket{deployment_environment_name=\"$env\",http_route!~\"/(actuator|health|metrics|ready|live).*\",error_type=\"\"}[$__rate_interval]))) or histogram_quantile(0.99, sum by (le, job) (rate(messaging_process_duration_seconds_bucket{deployment_environment_name=\"$env\"}[$__rate_interval]))))",
@@ -955,7 +1384,7 @@
         }
       ],
       "title": "Latency p99 per service",
-      "description": "10 highest. The first to rise is usually the cause; the others wait for it.",
+      "description": "Which service got slow first? It is usually the cause; the others wait for it. 10 highest.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -965,7 +1394,7 @@
         "h": 9,
         "w": 8,
         "x": 16,
-        "y": 16
+        "y": 26
       },
       "repeatDirection": "h",
       "options": {

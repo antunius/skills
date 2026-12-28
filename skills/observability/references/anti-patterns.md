@@ -382,6 +382,11 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 - **Why:** it is the minimum to answer "which endpoint broke, and because of which call?".
 - **Fix:** rate, error rate and p95/p99 per endpoint, inbound and for each client; if the metric is missing, instrument it. Source: `dashboards.md` §2.
 
+**DSH-09 · Panel that answers no question · medium**
+- **Detect:** a description that does not start with a question (`gen_dashboard.py` warns in the panels of the YAML); a total that says something is wrong but not where or why, e.g. "errors by status" of the whole service (`500: 1.2 req/s`); a chart after which nobody does anything.
+- **Why:** on-call reads it, learns nothing and goes to the next one; each one like this hides those that matter.
+- **Fix:** write the question and the action. Break it down by what identifies the culprit (endpoint, cause, pod), merge it into the table that already answers it, or remove it. Source: `dashboards.md` §3.
+
 ## COL — Collector
 
 **COL-01 · No `memory_limiter` or out of order · critical**
