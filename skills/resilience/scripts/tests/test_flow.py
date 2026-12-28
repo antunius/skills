@@ -173,6 +173,19 @@ class FlowPlanTest(unittest.TestCase):
         self.assertIn("order-fulfillment-00-baseline.yaml", files)
 
 
+class FlowFormatDocTest(unittest.TestCase):
+    """references/flow-format.md is read instead of the source: it has to name what the planner accepts."""
+
+    def test_names_every_kind_failure_and_timing(self):
+        with open(os.path.join(HERE, "..", "..", "references", "flow-format.md"), encoding="utf-8") as fh:
+            doc = fh.read()
+        words = set(flow_plan.KINDS) | set(flow_plan.timing({}))
+        for table in (flow_plan.POSTGRES, flow_plan.HTTP, flow_plan.PROXY, flow_plan.KAFKA):
+            words |= set(table["essential"] + table["full"])
+        for word in sorted(words):
+            self.assertRegex(doc, rf"(?<![\w-]){word}(?![\w-])")
+
+
 class WireMockEffectsTest(unittest.TestCase):
     SPEC = {"url": "http://localhost:8089", "path": "/charges", "contains": "k1"}
 

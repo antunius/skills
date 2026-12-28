@@ -2,7 +2,7 @@
 
 The setup is reused. Read only what changed, run **every** test, update what is linked to the change.
 
-**What costs tokens here is reading what did not change.** Do not print whole folders (`cat src/*`, `cat resilience/*`), and do not open `state.json`, `up.sh`, `test.sh`, `down.sh` or the source of `chaos.py`, `flow_plan.py` and `state.py`: the fields are in `references/scenario-format.md`, and `--help` and `chaos.py scenario validate` answer the rest. For a new test, one template of the same failure in `templates/scenarios/` or `templates/flows/` is enough.
+**What costs tokens here is reading what did not change.** Do not print whole folders (`cat src/*`, `cat resilience/*`), and do not open `state.json`, `up.sh`, `test.sh`, `down.sh` or the source of `chaos.py`, `flow_plan.py` and `state.py`: the fields are in `references/scenario-format.md` and `references/flow-format.md`, and `--help` and `chaos.py scenario validate` answer the rest. For a new test, one template of the same failure in `templates/scenarios/` or `templates/flows/` is enough.
 
 ## 1. See what changed
 
@@ -30,7 +30,7 @@ In `audit.md`, edit only the affected lines. Do not rewrite the report.
 
 `read only:` lists every project class that entry point reaches. Another one is needed only for a precise question, such as the timeout of the HTTP client in its configuration: search for it (`grep`) instead of opening the other services and listeners. A test that is not linked to the change is run, not read.
 
-**Several effects:** an entry point marked `needs a flow` gets `resilience/flows/<name>.yaml` from `templates/flows/`, with every step in order: each one refused, timing out, answering an error inside a 200 (HTTP) and crashing right after, plus the duplicate. `chaos.py flow expand` generates the scenarios. A few separate scenarios do not replace it; reading less never means testing less. It also applies when the environment cannot be brought up: the flow is written, validated and reported as not run.
+**Several effects:** an entry point marked `needs a flow` gets `resilience/flows/<name>.yaml` (`references/flow-format.md`), with every step in order: each one refused, timing out, answering an error inside a 200 (HTTP) and crashing right after, plus the duplicate. `chaos.py flow expand` generates the scenarios. A few separate scenarios do not replace it; reading less never means testing less. It also applies when the environment cannot be brought up: the flow is written, validated and reported as not run.
 
 ## 2. Run everything
 

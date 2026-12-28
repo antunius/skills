@@ -101,6 +101,7 @@ Read the file of the mode before starting: the steps, the deliverable and the ch
 | The project already has `resilience/` | `references/returning.md` |
 | Where to save, templates, script options | `references/files.md` |
 | Writing a scenario: every field | `references/scenario-format.md` |
+| Writing a flow: every field | `references/flow-format.md` |
 | Experiment method, go/no-go, maturity, anti-patterns | `references/experiments.md` |
 | Choosing and using the injector | `references/injectors.md` |
 | Bringing the app up in Docker (with or without a Dockerfile), isolation, smoke test, shutdown | `references/environment.md` |
