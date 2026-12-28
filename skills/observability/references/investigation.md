@@ -36,4 +36,4 @@ Without a past incident or a drill, say that the checks were only validated in f
 
 ## 4. Keep it alive
 
-After each incident: did the checks find the cause? If not, a new check is one of the corrective actions (`incidents.md` §6). A check that never matched in several incidents goes away.
+After each incident: did the checks find the cause? If not, a new check is one of the corrective actions (`incidents.md` §7). A check that never matched in several incidents goes away.

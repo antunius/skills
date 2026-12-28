@@ -1,6 +1,6 @@
 ---
 name: observability
-description: Answers questions about, designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Always use it, before answering, when the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, noisy alerts, runbooks, incidents, postmortems, production readiness, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch — even in a quick or conceptual question ("what is burn rate?") — or asks to instrument code, why something does not show up in Grafana or whether a service is healthy. Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
+description: Answers questions about, designs, instruments, audits and operates observability in any language and backend with OpenTelemetry — metrics, logs, traces, SLOs, alerts, dashboards and the OTel Collector. Always use it, before answering, when the user mentions observability, monitoring, metrics, telemetry, tracing, spans, structured logs, SLI/SLO/error budget, burn rate, alerts, on-call, noisy alerts, runbooks, incidents, postmortems, why a bug or regression reached production undetected, production readiness, dashboards, cardinality, p99 latency, health checks, APM, RUM, Prometheus, Grafana, Datadog, New Relic, Honeycomb, Jaeger, Tempo, Loki or CloudWatch — even in a quick or conceptual question ("what is burn rate?") — or asks to instrument code, why something does not show up in Grafana or whether a service is healthy. Do not use for debugging a bug unrelated to telemetry, Vercel metrics with @vercel/functions, or business report charts.
 argument-hint: "[audit|slo|alerts|runbook|dashboard|plan|instrument|debug|oncall|incident|ready] [service, folder or journey]"
 ---
 
@@ -21,7 +21,7 @@ Act as a senior SRE: understand the system and the questions operations needs an
 | `dashboard` | one dashboard for every microservice, with a service selector; detail per service with SLOs; business one per flow (`dashboard business [flow]`: agrees on the flow, creates the missing metrics, generates) | `observability/dashboards/`; with your yes, the metrics in the code |
 | `plan` · `instrument` · `debug` | plan the instrumentation · write it · find out why a signal does not show up | plan · code · — |
 | `oncall` | measures the load of the on-call and says which alerts are worth it; handoff; backtest of a new page | — |
-| `incident` | helps during one; afterwards, postmortem, coverage of the affected flow, and the metrics and alerts it lacked | `observability/incidents/`; with your yes, metrics and alerts |
+| `incident` | helps during one; afterwards, postmortem, coverage of the affected flow, the metrics and alerts it lacked, and why nothing caught it before, this skill included | `observability/incidents/`; with your yes, metrics and alerts |
 | `ready` | says whether a service can go on call and what is missing | `readiness.yaml` |
 
 Arguments received: `$ARGUMENTS`
@@ -57,6 +57,7 @@ Before running a mode, the user **selects** the few things only they can decide;
 |---|---|
 | too many alerts, or alerts nobody acts on | `oncall` → `alerts` |
 | we had an incident, or the same one keeps coming back | `incident` → `alerts` |
+| a bug reached production and nothing caught it | `incident` |
 | the service is about to go on call, or to production | `ready` |
 | customers notice the problem before we do | `slo` → `alerts` |
 | it takes too long to find the cause | `plan` → `instrument` → `dashboard` |
@@ -83,6 +84,7 @@ Every rule has a reason; understand the reason so you can apply it well in cases
    **SLIs and alerts use the metric the service itself emits.** HAProxy, ingress, gateway or mesh metrics cover the whole application and only enter as an identified complement (`references/alerting.md` §5.1). If the service's metric is missing, say so and propose the instrumentation; do not replace it with the proxy's.
 6. **Every alert that wakes someone up has an owner, a runbook and a clear action.** Alerts without an action train the team to ignore alerts.
    **Whenever an incident is mentioned, in any mode**, check whether the flow it hit has the metrics that would show it and the alerts that would announce it, and propose creating what is missing (`references/incidents.md` §4). A flow that already failed and is still blind will fail unnoticed again.
+   **If a bug or regression reached production undetected**, incident or not, also say why each barrier let it through, this skill's audit and lints included (`references/incidents.md` §5). A bug still in development does not trigger this.
 7. **Redact PII and secrets at the source**, with the Collector as a second barrier. Telemetry is copied to many places; what leaked does not come back.
 8. **Estimate the cost before adding a signal** (new series, GB/day). The bill and the cardinality explosion show up weeks later, when going back is expensive.
 9. **Confirm that the signal really comes out.** Instrumentation nobody has seen working does not exist. Run it locally and show the metric, span or log arriving.
@@ -199,12 +201,12 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 - **Checklist:** [ ] period and share with data stated · [ ] incidents counted, not notifications · [ ] accuracy and action only from the log, otherwise said to be unknown · [ ] no critical journey or SLO alert deleted or downgraded · [ ] no names of people.
 
 ### `incident`
-- **Typical requests:** "checkout is down", "we had an incident yesterday", "write the postmortem", "customers complained before the alert".
+- **Typical requests:** "checkout is down", "we had an incident yesterday", "write the postmortem", "customers complained before the alert", "how did this bug reach production?", "why did the audit not catch it?".
 - **During:** impact in one sentence → severity (`incident-policy.yaml`) → roles → live document → `investigate.py` → mitigate first, cause later. Short answers, next step first.
-- **After:** facts from the telemetry → select who noticed first and how long it took, if neither the notes nor the telemetry say it; the rest nobody recorded stays "not known" → **coverage of the affected flow**: metric, SLO and alert per step, and what to create (`incidents.md` §4) → causes without blame → actions with owner, priority and checkable result.
+- **After:** facts from the telemetry → select who noticed first and how long it took, if neither the notes nor the telemetry say it; the rest nobody recorded stays "not known" → **coverage of the affected flow**: metric, SLO and alert per step, and what to create (`incidents.md` §4) → **why nothing caught it before**: one outcome with evidence per barrier, rerunning the lints on the code before the fix (`incidents.md` §5) → causes without blame → actions with owner, priority and checkable result.
 - **Read:** `incidents.md`; `investigation.md` during; `critical-journeys.md` §3 and `metrics.md` for what is missing.
-- **Deliverable:** `observability/incidents/YYYY-MM-DD-<name>.md` + coverage table + metrics and alerts proposed; created after one yes.
-- **Checklist:** [ ] nothing invented: unknown facts asked or marked as not known · [ ] who noticed first and how long it took · [ ] every step of the flow in the coverage table · [ ] each missing metric and alert proposed with name, labels and expression · [ ] actions with owner and priority, or listed as pending · [ ] no blame, no names · [ ] system not changed and nobody messaged without a yes · [ ] `lint_rules.py` without `INC-*` errors, or the pending ones listed.
+- **Deliverable:** `observability/incidents/YYYY-MM-DD-<name>.md` + coverage table + table of barriers + metrics, alerts and regression test proposed; created after one yes. Without impact on users, only the tables, in the answer. If the gap is in the skill, a draft from `templates/skill-gap.md`, published only after a yes.
+- **Checklist:** [ ] nothing invented: unknown facts asked or marked as not known · [ ] who noticed first and how long it took · [ ] every step of the flow in the coverage table · [ ] each missing metric and alert proposed with name, labels and expression · [ ] each barrier with an outcome and evidence, or `not verified` · [ ] new rule proposed only for `rule failed` or `no rule`, and the installed skill not edited · [ ] actions with owner and priority, or listed as pending · [ ] no blame, no names · [ ] system not changed and nobody messaged without a yes · [ ] `lint_rules.py` without `INC-*` errors, or the pending ones listed.
 
 ### `ready`
 - **Typical requests:** "can this go to production?", "is this service ready for on-call?", "we are taking over this service".
@@ -231,7 +233,7 @@ An explicit mode in the arguments wins (see "How to call"). Otherwise, recognize
 | Alerts and runbooks | `references/alerting.md` |
 | Noise, on-call load, handoff, backtest of a new page | `references/oncall.md` |
 | First checks of an alert as queries | `references/investigation.md` |
-| Incident mentioned, postmortem, coverage of the affected flow | `references/incidents.md` |
+| Incident mentioned, postmortem, coverage of the affected flow, bug that reached production undetected | `references/incidents.md` |
 | Going to production or on call | `references/readiness.md` |
 | Severity, routing, escalation | `references/alerting.md` §2, §7 and §9 |
 | Dashboards | `references/dashboards.md` |
@@ -290,6 +292,7 @@ The files in `templates/` are models: copy them into the project and fill them i
 | `runbook.md`, `runbook.checks.yaml` | `observability/runbooks/<alert>.md` and, for each page, `<alert>.checks.yaml` | `runbook`, `alerts` |
 | `oncall-log.yaml`, `oncall-handoff.md` | `observability/oncall-log.yaml`; the handoff goes to whoever takes the next shift | `oncall` |
 | `incident-policy.yaml`, `incident.md`, `postmortem.md` | `observability/incident-policy.yaml`, `observability/incidents/` | `incident` |
+| `skill-gap.md` | `observability/incidents/YYYY-MM-DD-<name>.skill-gap.md` | `incident`, when a rule of the skill failed or does not exist |
 | `readiness.yaml` | `observability/readiness.yaml` | `ready` |
 | `otel-collector.yaml`, `otel-collector-gateway.yaml`, `docker-compose.observability.yaml` | `observability/collector/` | Collector and local verification |
 | `audit-report.md` | `observability/audits/YYYY-MM-DD.md` | `audit` |
@@ -297,7 +300,7 @@ The files in `templates/` are models: copy them into the project and fill them i
 Scripts (Python 3.9+ standard library only; they use PyYAML if installed):
 
 - `python scripts/lint_metrics.py observability/metrics.yaml` — names, units, buckets, attributes (catalog) and series budget. `--scan src/ --inventory` sweeps the code and prints one row per metric with every tag and its verdict; `UNRESOLVED` means the scan could not read a name or tag, so check it by hand. `--exposition <file or URL of /metrics>` validates what the application really exports, including library metrics (Spring, Feign, JDBC) and the **required tags that are missing** (`ATR-05`); pass `--scrape-labels job,env` with the labels the scrape adds. Exits with 1 if there is an error.
-- `python scripts/lint_rules.py observability/ --summary` — SLOs, alerts and dashboards (Grafana JSON): SLO for the whole service, SLI or alert based on the proxy, SLO without a burn rate, alert without runbook/owner, critical entry point without an SLO, critical journey without a metric, a zero alert or an alert for an extreme failure, panel on the proxy (DSH-07), RED per endpoint missing (DSH-08), page without checks (ALR-17), postmortem without owned actions (INC-01, INC-02). Accepts any folder (`monitoring/`, `k8s/`…). Exits with 1 if there is an error.
+- `python scripts/lint_rules.py observability/ --summary` — SLOs, alerts and dashboards (Grafana JSON): SLO for the whole service, SLI or alert based on the proxy, SLO without a burn rate, alert without runbook/owner, critical entry point without an SLO, critical journey without a metric, a zero alert or an alert for an extreme failure, panel on the proxy (DSH-07), RED per endpoint missing (DSH-08), page without checks (ALR-17), postmortem without owned actions (INC-01, INC-02) or without why nothing caught it before (INC-04). The summary also lists the detection and mitigation times of each postmortem. Accepts any folder (`monitoring/`, `k8s/`…). Exits with 1 if there is an error.
 - `python scripts/alert_drill.py --alert <name> --inject <cmd> --restore <cmd>` — causes a real failure in a local or test environment and checks that the alert fires, reaches Alertmanager and turns off. **Dry-run by default**; `--apply` only after showing the commands and receiving confirmation, never in production. Always restores.
 - `python scripts/alert_review.py --prometheus <url> --rules observability/ --log observability/oncall-log.yaml` — reads the alert history: incidents per shift, verdict per alert. `--handoff 12h` prepares the handoff; `--backtest observability/alerts` counts how often the rules would have fired; `--from <file>` reads a saved answer of the API. Read-only; exits with 1 if a shift is above the limit, 2 if nothing could be measured.
 - `python scripts/investigate.py --alert <name> --prometheus <url> [--at <moment>]` — runs the first checks of the alert and shows which hypotheses match. Read-only: the action of each check is text. `--validate <folder>` checks only the files.
@@ -314,6 +317,7 @@ Scripts (Python 3.9+ standard library only; they use PyYAML if installed):
 - Pending decisions for the user.
 - In `audit`: the report summary (count by severity + top 3).
 - If an incident was mentioned: whether the affected flow is covered, and the metrics and alerts to create.
+- If a problem reached production undetected: why each barrier let it through, this skill's audit and lints included, and what changes in each one (`not run`: the lint in the CI, with the step of `incidents.md` §5).
 
 Artifacts (alerts, runbooks) follow the project's language; when in doubt, English. The conversation follows the user's language.
 

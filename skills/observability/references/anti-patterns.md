@@ -504,7 +504,7 @@ Only if the project keeps postmortems.
 **INC-01 · Postmortem without actions, or action without an owner or a priority · high**
 - **Detect:** the Actions table of `observability/incidents/*.md`; `lint_rules.py`.
 - **Why:** what belongs to nobody is not done, and the same incident comes back.
-- **Fix:** owner who accepted it, priority and a result anyone can check. Source: `incidents.md` §6.
+- **Fix:** owner who accepted it, priority and a result anyone can check. Source: `incidents.md` §7.
 
 **INC-02 · A customer noticed first and the detection did not change · high**
 - **Detect:** "Detected by: customer" and no action that changes an alert or an SLO; `lint_rules.py`. An incident known to the team whose flow still has no metric or alert for that failure is the same finding.
@@ -514,4 +514,9 @@ Only if the project keeps postmortems.
 **INC-03 · Postmortem that blames a person · medium**
 - **Detect:** names of people in the causes; "human error", "forgot", "did not pay attention" as a cause.
 - **Why:** people hide facts when they fear the consequence, and the condition that allowed the mistake stays there.
-- **Fix:** roles instead of names; what the system allowed and what would have caught it. Source: `incidents.md` §5.
+- **Fix:** roles instead of names; what the system allowed and what would have caught it. Source: `incidents.md` §6.
+
+**INC-04 · Postmortem that does not say why nothing caught it before · medium**
+- **Detect:** no "Why nothing caught it before" table, an outcome that is not one of the list, or an outcome without evidence; `lint_rules.py`.
+- **Why:** the problem is fixed, but the test, audit or alert that let it through stays the same and lets the next one through.
+- **Fix:** one outcome per barrier, with the file or command that proves it, or `not verified`. Source: `incidents.md` §5.

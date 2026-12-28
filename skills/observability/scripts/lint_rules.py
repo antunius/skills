@@ -25,6 +25,7 @@ recording rules down to the source metric. Files in other formats are ignored. C
   ALR-17  page without first checks that run (*.checks.yaml)
   INC-01  postmortem (incidents/*.md) without actions, or action without an owner or a priority
   INC-02  a customer noticed first and no action changes an alert or an SLO
+  INC-04  postmortem that does not say, with evidence, why nothing caught the problem before
 
 IDs are from references/anti-patterns.md. Exit code 1 if there is an error, 0 otherwise (warnings do not fail).
 """
@@ -70,6 +71,8 @@ FAILURE_CASES = {
     "dependency": "a critical dependency fails on every call", "backlog": "work waits and nobody processes it",
     "telemetry": "the service stops reporting",
 }
+# why a barrier let a problem reach production (references/incidents.md §5)
+OUTCOMES = {"not run", "missing input", "ignored", "rule failed", "no rule", "out of reach", "caught", "not verified"}
 SKIP_DIRS = {".git", "node_modules", "vendor", "target", "build", ".venv"}
 
 
@@ -119,6 +122,7 @@ class Postmortem:
     location: str
     header: Dict[str, str] = field(default_factory=dict)            # first table: field → value
     actions: List[Dict[str, str]] = field(default_factory=list)     # one per row of the table with an Owner column
+    barriers: List[Dict[str, str]] = field(default_factory=list)    # one per row of "Why nothing caught it before"
 
 
 @dataclass
@@ -230,10 +234,10 @@ def _read_postmortem(text: str, path: str, project: Project) -> None:
             continue
         cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
         names = [c.lower().strip("*") for c in cells]
-        if "owner" in names and "action" in names:
+        if ("owner" in names and "action" in names) or ("barrier" in names and "outcome" in names):
             columns = names
         elif columns and len(cells) == len(columns) and not set("".join(cells)) <= set("-: "):
-            pm.actions.append(dict(zip(columns, cells)))
+            (pm.actions if "action" in columns else pm.barriers).append(dict(zip(columns, cells)))
         elif not columns and len(cells) == 2 and names[0]:
             pm.header.setdefault(names[0], cells[1])
     project.postmortems.append(pm)
@@ -566,6 +570,16 @@ def lint_postmortem(pm: Postmortem) -> List[Finding]:
     if by.startswith("customer") and not any(re.search(r"alert|slo", a.get("changes", ""), re.I) for a in pm.actions):
         out.append(Finding(ERROR, "INC-02", pm.name, "a customer noticed first and no action changes an alert or an SLO; fill in "
                            "the Changes column", pm.location))
+    if not pm.barriers:
+        out.append(Finding(WARNING, "INC-04", pm.name, "does not say why nothing caught it before: add the table of barriers", pm.location))
+    for b in pm.barriers:
+        outcome = b["outcome"].strip("`* ").lower()
+        if outcome not in OUTCOMES:
+            out.append(Finding(WARNING, "INC-04", pm.name, f"barrier '{b['barrier']}' without a known outcome; use one of: "
+                               + ", ".join(sorted(OUTCOMES)), pm.location))
+        elif outcome != "not verified" and is_blank(b.get("evidence", "")):
+            out.append(Finding(WARNING, "INC-04", pm.name, f"barrier '{b['barrier']}' is '{outcome}' without evidence; without it, "
+                               "the outcome is 'not verified'", pm.location))
     return out
 
 
@@ -583,6 +597,16 @@ def journeys_table(project: Project) -> str:
         cells = [", ".join(a.name for a in case_alerts(j.name, j.service, c, project)) or
                  ("n/a" if c != "stopped" and j.not_applicable.get(c) else "❌") for c in FAILURE_CASES]
         rows.append(f"| {j.name} | {'yes' if j.confirmed else 'no'} | " + " | ".join(cells) + " |")
+    return "\n".join(rows)
+
+
+def postmortems_table(project: Project) -> str:
+    """Detection and mitigation times side by side, oldest first: are the actions making a difference?"""
+    rows = ["| Postmortem | Date | Journey | Detected by | Began → detected | Detected → mitigated |", "|---|---|---|---|---|---|"]
+    keys = ("date", "journey", "detected by", "began → detected", "detected → mitigated")
+    for pm in sorted(project.postmortems, key=lambda p: (p.header.get("date", ""), p.location)):
+        cells = [pm.header.get(k, "") for k in keys]
+        rows.append(f"| {pm.name} | " + " | ".join("not known" if is_blank(c) else c for c in cells) + " |")
     return "\n".join(rows)
 
 
@@ -620,7 +644,8 @@ def summary_table(project: Project) -> str:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="SLO and alert linter (observability skill).")
     ap.add_argument("paths", nargs="+", help="files or folders with SLOs, alert rules and coverage.md")
-    ap.add_argument("--summary", action="store_true", help="one row per SLO, and one per critical journey with the alert of each failure case")
+    ap.add_argument("--summary", action="store_true", help="one row per SLO, and one per critical journey with the alert of each failure case, "
+                    "and one per postmortem with its times")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     args = ap.parse_args(argv)
     for p in args.paths:
@@ -641,6 +666,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(summary_table(project) + "\n")
             if project.journeys:
                 print(journeys_table(project) + "\n")
+            if project.postmortems:
+                print(postmortems_table(project) + "\n")
         for f in findings:
             print(f.text())
         print(f"\n{counts['journeys']} critical journey(s), {counts['slos']} SLO(s), {counts['alerts']} alert(s) and {counts['dashboards']} dashboard(s) read" +

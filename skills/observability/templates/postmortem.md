@@ -46,6 +46,17 @@
 |---|---|---|---|---|
 | <endpoint, call, queue or outcome> | <metric \| none> | <slo \| —> | <alert \| none> | <yes, in N min \| no \| not verified> |
 
+## Why nothing caught it before
+
+<!-- One row per barrier; the outcomes are in incidents.md §5. Delete the resilience row if the cause is not a dependency failure, concurrency, duplication or consistency. -->
+
+| Barrier | Outcome | Evidence | What changes |
+|---|---|---|---|
+| Tests and CI | <not run \| missing input \| ignored \| rule failed \| no rule \| out of reach \| caught \| not verified> | <file, command and its output> | <action below, or "nothing", with the reason> |
+| `observability` audit and lints | <…> | <…> | <…> |
+| `resilience` audit | <…> | <…> | <…> |
+| Alerts | <…> | <coverage table above> | <…> |
+
 ## Lessons
 
 - **Went well:** <…>

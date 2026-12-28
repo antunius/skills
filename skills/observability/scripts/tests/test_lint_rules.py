@@ -84,11 +84,14 @@ class TestLintRules(unittest.TestCase):
         write(path, rules(BURN))
         return path
 
-    def postmortem(self, by, *actions):
+    BARRIERS = "| Tests and CI | no rule | no test sends status FAILED | test |"
+
+    def postmortem(self, by, *actions, barriers=BARRIERS):
         folder = os.path.join(self.tmp, "incidents")
         os.makedirs(folder, exist_ok=True)
         write(os.path.join(folder, "2026-01-14-x.md"), f"# Postmortem: X\n\n| | |\n|---|---|\n| **Detected by** | {by} |\n\n## Actions\n\n"
-              "| Action | Type | Owner | Priority | Done when | Changes | Status |\n|---|---|---|---|---|---|---|\n" + "\n".join(actions))
+              "| Action | Type | Owner | Priority | Done when | Changes | Status |\n|---|---|---|---|---|---|---|\n" + "\n".join(actions) +
+              (f"\n\n| Barrier | Outcome | Evidence | What changes |\n|---|---|---|---|\n{barriers}\n" if barriers else ""))
         return self.lint()
 
     def test_postmortem(self):
@@ -99,10 +102,35 @@ class TestLintRules(unittest.TestCase):
         self.assertEqual({("X", "INC-02")}, self.postmortem("customer", "| Fix | prevent | a | P1 | x \\| y | code | open |"))
         self.assertEqual(set(), self.postmortem("alert", "| Fix | prevent | a | P1 | x \\| y | code | open |"))
 
+    def test_postmortem_says_why_nothing_caught_it(self):
+        good = "| Alert on zero | detect | payments | P1 | fires in the drill | observability/alerts/x.yaml | open |"
+        gap = {("X", "INC-04")}
+        self.assertEqual(gap, self.postmortem("alert", good, barriers=""))
+        self.assertEqual(gap, self.postmortem("alert", good, barriers="| Audit | bad luck | audits/x.md | none |"))
+        self.assertEqual(gap, self.postmortem("alert", good, barriers="| Audit | not run |  | lint in CI |"))
+        self.assertEqual(gap, self.postmortem("alert", good, barriers=self.BARRIERS + "\n| Audit | <…> | <…> | <…> |"))
+        self.assertEqual(set(), self.postmortem("alert", good, barriers="| Audit | not verified |  | — |"))
+        self.assertEqual(set(), self.postmortem("alert", good, barriers="| Audit | `Not run` | no audits/ folder | lint in CI |"))
+        # a gap of the analysis does not break the build of a project with older postmortems
+        self.postmortem("alert", good, barriers="")
+        self.assertEqual(0, run(lint_rules.main, [self.tmp])[0])
+
+    def test_summary_compares_the_times_of_the_postmortems(self):
+        folder = os.path.join(self.tmp, "incidents")
+        os.makedirs(folder)
+        for name, date, detected in (("a", "2026-03-02", "5 min"), ("b", "2026-01-14", "<duration>")):
+            write(os.path.join(folder, name + ".md"), f"# Postmortem: {name}\n\n| | |\n|---|---|\n| **Date** | {date} |\n"
+                  f"| **Began → detected** | {detected} |\n| **Detected → mitigated** | 20 min |\n")
+        out = run(lint_rules.main, [self.tmp, "--summary"])[1]
+        self.assertIn("| a | 2026-03-02 | not known | not known | 5 min | 20 min |", out)
+        self.assertIn("| b | 2026-01-14 | not known | not known | not known | 20 min |", out)
+        self.assertLess(out.index("| b |"), out.index("| a |"))
+
     def test_the_postmortem_template_is_read(self):
         project = lint_rules.load_project([os.path.join(TEMPLATES, "postmortem.md")])[0]
-        self.assertEqual({"INC-01"}, {f.code for f in lint_rules.lint(project)})     # placeholders do not count as filled
+        self.assertEqual({"INC-01", "INC-04"}, {f.code for f in lint_rules.lint(project)})     # placeholders do not count as filled
         self.assertEqual(1, len(project.postmortems[0].actions))
+        self.assertEqual(4, len(project.postmortems[0].barriers))
 
     def test_templates_are_clean(self):
         paths = [os.path.join(TEMPLATES, f) for f in (
