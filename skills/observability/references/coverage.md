@@ -180,6 +180,8 @@ Auto-instrumentation covers HTTP/gRPC servers of popular frameworks, standard HT
 - **cron and jobs** — there is no "request" to instrument;
 - **business operations** — auto-instrumentation does not know what "authorize payment" is.
 
+**The code cannot be changed, or there are many services on Kubernetes:** `zero-code.md` (Operator, eBPF). It covers less than an agent plus manual instrumentation; its §5 says which rows stay ❌.
+
 For each ⚠️/❌ row in the matrix, decide: enable the library's instrumentation, wrap the client, or instrument by hand.
 
 ## 8. Critical vs non-critical dependencies
