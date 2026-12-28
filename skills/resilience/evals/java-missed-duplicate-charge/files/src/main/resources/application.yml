@@ -1,0 +1,24 @@
+spring:
+  application:
+    name: payments-service
+  datasource:
+    url: jdbc:postgresql://localhost:5432/payments
+    username: payments
+    password: payments
+  jpa:
+    hibernate:
+      ddl-auto: update
+
+gateway:
+  base-url: https://api.paygateway.example.com
+  api-key: ${GATEWAY_API_KEY}
+
+resilience4j:
+  retry:
+    instances:
+      gateway:
+        max-attempts: 3
+        wait-duration: 500ms
+        retry-exceptions:
+          - org.springframework.web.client.ResourceAccessException
+          - org.springframework.web.client.HttpServerErrorException

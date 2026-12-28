@@ -33,13 +33,14 @@ Templates in `templates/` are models: copy them to the project and fill them in,
 | `docker-compose.app.yaml` | `resilience/` | bring the app up in compose, isolated from the internet |
 | `Dockerfile.chaos`, `Dockerfile.chaos.dockerignore` | `resilience/` | project without a Dockerfile that compiles on its own |
 | `application-chaos.yaml` | `src/main/resources/application-chaos.yaml` | point the app to the proxy, Chaos Monkey |
-| `scenarios/*.yaml` | `resilience/scenarios/` | `inject`, `verify`, `postmortem` |
+| `scenarios/*.yaml` | `resilience/scenarios/` | `inject`, `verify` |
 | `flows/*.yaml` | `resilience/flows/` | flow with several steps: one failure per step |
 | `experiment-report.md` | `resilience/experiments/YYYY-MM-DD-<target>.md` | every experiment |
 | `resilience4j.application.yaml` | merge into `application.yaml` | `fix` with Resilience4j |
 | `tests/*` (`KnownFailure`, `FlowStepFailureTest`, `FlowStepFailureIT`) | `src/test/java/<package>/resilience/` | every proven failure |
 | `patterns/*` (idempotency, idempotent steps, inbox, outbox, saga) | `src/main/...` + SQL migration | `fix` for business rules/consistency |
 | `FaultInjectionIT.java` | `src/test/java/...` | every `fix` |
+| `skill-gap.md` | `resilience/experiments/YYYY-MM-DD-<name>.skill-gap.md` | a rule of the skill failed or does not exist for a failure that reached production |
 | `gameday.md`, `maturity.md` | `resilience/gamedays/` | `gameday` |
 
 ## Scripts

@@ -17,7 +17,7 @@ import unittest
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
@@ -223,6 +223,22 @@ class TestScanSampleRepo(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class TestMissedFailureEvals(unittest.TestCase):
+    """What the scan says on the code of the evals about failures that reached production. If the first one starts to
+    fail, the scan learned to follow the key into another class: good, but the eval needs another failure it misses."""
+
+    def codes(self, case: str) -> Set[str]:
+        path = os.path.join(os.path.dirname(os.path.dirname(HERE)), "evals", case, "files")
+        self.assertTrue(os.path.isdir(path), path)
+        return {f["id"] for f in json.loads(run(scan_risks.main, [path, "--format", "json"])[1])["findings"]}
+
+    def test_scan_is_silent_about_a_new_key_made_in_another_class(self):
+        self.assertNotIn("RES-RETRY-01", self.codes("java-missed-duplicate-charge"))
+
+    def test_scan_reports_the_failure_when_somebody_runs_it(self):
+        self.assertIn("RES-RETRY-01", self.codes("java-missed-audit-never-ran"))
+
+
 class TestScanFixtures(unittest.TestCase):
     """Inline fixtures per rule (positive and negative cases)."""
 
@@ -243,6 +259,53 @@ class TestScanFixtures(unittest.TestCase):
 
     def found(self) -> List[scan_risks.Finding]:
         return scan_risks.scan(self.tmp)[0]
+
+    def retried(self, body: str, extra: str = "") -> List[str]:
+        self.java("G.java", """class G {
+            @Retry(name = "g")
+            public String charge(Req r) {
+                HttpHeaders h = new HttpHeaders();
+                """ + body + """
+                return http.postForObject("/v1/charges", new HttpEntity<>(r, h), String.class);
+            }
+            """ + extra + """
+        }""")
+        return [i for i in self.ids() if i == "RES-RETRY-01"]
+
+    def test_retry_with_a_key_that_changes_on_each_attempt(self):
+        for body, extra in (
+                ('h.set("Idempotency-Key", UUID.randomUUID().toString());', ""),
+                ('h.add(IDEMPOTENCY_HEADER, UUID.randomUUID().toString());', ""),
+                ('String key = UUID.randomUUID().toString();\n h.set("Idempotency-Key", key);', ""),
+                ('h.set("Idempotency-Key", "pay-" + System.currentTimeMillis());', ""),
+                ('h.set("Idempotency-Key", newKey());', "String newKey() { return UUID.randomUUID().toString(); }"),
+                ('sign(h);', 'void sign(HttpHeaders h) { h.set("Idempotency-Key", UUID.randomUUID().toString()); }'),
+                ('var options = RequestOptions.builder().setIdempotencyKey(UUID.randomUUID().toString()).build();', ""),
+                ('String idempotencyKey = Instant.now().toString();\n h.set("X-Key", idempotencyKey);', "")):
+            with self.subTest(body=body, extra=extra):
+                self.assertEqual(["RES-RETRY-01"], self.retried(body, extra))
+                self.assertIn("each attempt", next(f.message for f in self.found() if f.id == "RES-RETRY-01"))
+
+    def test_retry_with_a_key_that_stays_the_same(self):
+        for body, extra in (
+                ('h.set("Idempotency-Key", r.idempotencyKey());', ""),
+                ('h.set("Idempotency-Key", "order-" + r.orderId());', ""),
+                ('h.set("Idempotency-Key", UUID.nameUUIDFromBytes(r.orderId().getBytes()).toString());', ""),
+                ('h.set("Idempotency-Key", keys.computeIfAbsent(r.orderId(), id -> UUID.randomUUID().toString()));', ""),
+                ('String key = store.find(r.orderId()).orElseGet(() -> UUID.randomUUID().toString());\n'
+                 'h.set("Idempotency-Key", key);', ""),
+                ('h.set("X-Request-Id", UUID.randomUUID().toString());\n h.set("Idempotency-Key", r.key());', ""),
+                ('// never UUID.randomUUID() for the Idempotency-Key\n h.set("Idempotency-Key", r.key());', ""),
+                ('String id = UUID.randomUUID().toString();\n h.set("X-Trace", id);\n h.set("Idempotency-Key", r.id());', ""),
+                ('var order = UUID.randomUUID();\n h.set("Idempotency-Key", "order-" + r.key());', ""),
+                ('h.set("Idempotency-Key", r.key());\n log.info("idempotencyKey=" + r.key() + UUID.randomUUID());', ""),
+                ('h.set("Idempotency-Key", r.key());', "String key() { return UUID.randomUUID().toString(); }")):
+            with self.subTest(body=body, extra=extra):
+                self.assertEqual([], self.retried(body, extra))
+
+    def test_a_comment_is_not_an_idempotency_key(self):
+        self.assertEqual(["RES-RETRY-01"], self.retried("// TODO: send an Idempotency-Key"))
+        self.assertEqual(["RES-RETRY-01"], self.retried('/* idempotent? */ h.set("X-Doc", "http://docs");'))
 
     def test_http_clients_with_and_without_timeout(self):
         self.java("A.java", "class A { WebClient w() { return WebClient.builder().build(); } }")

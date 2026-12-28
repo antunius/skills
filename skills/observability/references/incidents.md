@@ -99,7 +99,7 @@ What could not be checked is `not verified`, with the reason. It is never one of
    - none of the cases fits, or its alert exists and does not work: look for another finding that passes the question above.
 
    A finding now and none in the report: the version was old or the input was missing. Silence now: `rule failed` if `anti-patterns.md` has the ID, `no rule` if it does not.
-4. **Dependency failure, concurrency, duplication or consistency:** that barrier belongs to the `resilience` skill. Hand over the commit before the fix, for it to say why its audit was silent and to leave the regression test. Not installed: `not verified`.
+4. **Dependency failure, concurrency, duplication or consistency:** that barrier belongs to the `resilience` skill. Hand over the commit before the fix, for it to say why its audit was silent (its `references/missed-failures.md`) and to leave the regression test. Not installed: `not verified`.
 
 **`not run` has one fix: run it without depending on anybody's memory.** Without it, the correction covers this case and the next one gets through the same way, so it is always among the actions of the answer. The CI does not see the skill installed on somebody's machine; it takes the scripts from the public repository, pinned to a commit:
 

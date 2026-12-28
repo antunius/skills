@@ -1,6 +1,6 @@
 ---
 name: resilience
-description: Injects real failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with the right microservice pattern — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — proving it with a before/after experiment. Use whenever the user asks "what if this API/database/Kafka/Redis goes down or gets slow?" or "what if one step of the endpoint/consumer fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, liveness/readiness, or wants to reproduce an incident. Do not use for logic bugs without failure/concurrency, telemetry (use observability) or pure load testing.
+description: Injects real failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with the right microservice pattern — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — proving it with a before/after experiment. Use whenever the user asks "what if this API/database/Kafka/Redis goes down or gets slow?" or "what if one step of the endpoint/consumer fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, liveness/readiness, wants to reproduce an incident, or asks why its audit missed one. Not for logic bugs without failure/concurrency, telemetry or postmortems (use observability), or load testing.
 ---
 
 # Resilience
@@ -88,17 +88,19 @@ Read the file of the mode before starting: the steps, the deliverable and the ch
 | Mode | Typical requests | File |
 |---|---|---|
 | `audit` | "is our service resilient?", "what happens if X goes down?", "what if step 7 of 10 fails?" | `references/modes/audit.md` |
-| `inject` | "simulate the database going down", "test a duplicate message" | `references/modes/inject.md` |
+| `inject` | "simulate the database going down", "test a duplicate message", "reproduce the incident" | `references/modes/inject.md` |
 | `fix` | "how do I fix this?", "apply a circuit breaker", "avoid duplicate charges" | `references/modes/fix.md` |
 | `verify` | same scenario after the fix, before/after table | `references/modes/verify.md` |
 | `gameday` | "I want to run a gameday", "train the team for incidents" | `references/modes/gameday.md` |
-| `postmortem` | "we had an incident when X went down", "reproduce the incident" | `references/modes/postmortem.md` |
+
+**"Why did the audit not catch this?"**, or a failure of this kind that **reached production** (duplicate charge, lost event, oversell): follow `references/missed-failures.md` first. It says why the audit was silent, before any code changes, and then goes to `inject`, `fix` and `verify` for the regression test.
 
 ## Reference map
 
 | Situation | Read |
 |---|---|
 | The project already has `resilience/` | `references/returning.md` |
+| Failure that reached production without the audit pointing it out | `references/missed-failures.md` |
 | Where to save, templates, script options | `references/files.md` |
 | Writing a scenario: every field | `references/scenario-format.md` |
 | Writing a flow: every field | `references/flow-format.md` |
@@ -123,6 +125,7 @@ Read the file of the mode before starting: the steps, the deliverable and the ch
 - Pattern applied and why that one and not another (including what was discarded).
 - Files created or changed (paths), including `resilience/state.json`; if it was not saved, say why.
 - Before/after table and invariants; say what was **actually executed** and what was only prepared.
+- If the failure had reached production: why the audit did not point it out (one outcome of `references/missed-failures.md`, with evidence) and what changes (`not run`: the scan in the CI).
 - Open items: suggested tickets, business decisions (e.g. which fallback is acceptable), alerts to create with the `observability` skill.
 
 Artifacts follow the project's language; the conversation follows the user's language.
@@ -131,5 +134,6 @@ Artifacts follow the project's language; the conversation follows the user's lan
 
 - Logic bug unrelated to failure, concurrency or duplication → `debugging-wizard`.
 - Instrumenting metrics, logs, traces, SLOs, alerts → `observability`.
+- Postmortem, timeline, detection and mitigation times, incident analysis → `observability` (`incident` mode). It asks this skill only why its audit missed the failure.
 - Load testing to size capacity (without an injected failure) → a load tool (k6, Gatling) directly.
 - CI/CD pipelines and infrastructure in general → `devops-engineer`.
