@@ -12,7 +12,7 @@
 | **Variables** | `env` (default `production`), `route` (top-k), `version` |
 | **Annotations** | deploys (tags `deploy`, `<service>`), feature flags, incidents |
 
-Each panel: **question** · **signal/metric** · **aggregation** · **attributes** · **visualization** · **unit** · **thresholds** · **what to look for** · **links**.
+Each panel starts its description with the **question** it answers (`DSH-09`) · **signal/metric** · **aggregation** · **attributes** · **visualization** · **unit** · **thresholds** · **what to look for** · **links**.
 
 ---
 
@@ -32,12 +32,11 @@ Each panel: **question** · **signal/metric** · **aggregation** · **attributes
 | # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|---|
 | 4 | Traffic, now and last week | rate of `http.server.request.duration` (count) and the same `offset 1w` (dashed) | — | timeseries | req/s | drop against last week = problem before the service (LB, DNS) |
-| 5 | Errors by type, and 4xx | rate with `error.type`; 4xx apart, not as an error | `error.type`; `http.response.status_code` | stacked bars; lines | req/s | a new type after a deploy; a jump in 401/403 = broken authentication |
-| 6 | Latency p50 / p95 / p99 | histogram percentiles without the failures; p99 of the failures in a dashed line | — | timeseries | s | only p99 rising = few slow requests; all = the whole service |
-| 7 | Endpoints | rate, error rate, 4xx, p95, p99, with trends | method + `http.route` | table, worst error rate first | req/s, %, s | one endpoint alone = localized regression |
-| 8 | Error rate per endpoint | with `error.type` ÷ total | method + `http.route` (top 10) | timeseries | % | when it started; does it match a deploy? |
-| 9 | Latency p99 per endpoint | histogram percentiles | method + `http.route` (top 10) | timeseries | s | p99 above the SLO threshold (line) |
-| 10 | Latency distribution | histogram buckets | — | heatmap | s | bimodal = two paths (cached/uncached) |
+| 5 | Error rate per endpoint | with `error.type` ÷ total | method + `http.route` (top 10) | timeseries | % | when it started; does it match a deploy? |
+| 6 | Latency p99 per endpoint | histogram percentiles, without the failures | method + `http.route` (top 10) | timeseries | s | p99 above the SLO threshold (line) |
+| 7 | Endpoints | rate, error rate, 4xx, p50, p95, p99, with trends | method + `http.route` | table, worst error rate first | req/s, %, s | one endpoint alone = localized regression; only p99 high = a few slow requests, p50 too = all |
+| 8 | Failure causes | failures in the period, share of all failures, trend, p99 of the failures | method + `http.route` + `error.type` (or status and exception) | table, most failures first | count, %, req/s, s | same cause in several endpoints = dependency; p99 near a round number = timeout |
+| 9 | Refused requests (4xx) | requests in the period, trend; not an error | method + `http.route` + `http.response.status_code` | table | count, req/s | 401/403 = broken authentication; 400/404 = a client or contract that changed |
 
 ### Consumers: two panels per queue or topic consumed
 
@@ -52,7 +51,7 @@ List **every** client and every method before drawing (`@FeignClient`, `RestClie
 
 | # | Panel | Metric / aggregation | Attributes | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|---|
-| 11 | <client> | rate, error rate (`error.type` ÷ total), p95 and p99 of `http.client.request.duration` | method + `url.template` | table | req/s, %, s | errors or latency together with inbound = probable cause; rate rising = retries, falling = open circuit breaker |
+| 10 | <client> | rate, error rate (`error.type` ÷ total), p95 and p99 of `http.client.request.duration` | method + `url.template` | table | req/s, %, s | errors or latency together with inbound = probable cause; rate rising = retries, falling = open circuit breaker |
 
 Database: `db.client.operation.duration` by `db.operation.name` + `db.collection.name`. Queue: `messaging.client.operation.duration` by operation + `messaging.destination.name`. An endpoint without a metric is a **gap to report**, with the instrumentation; never a panel from another source in its place.
 
@@ -60,10 +59,10 @@ Database: `db.client.operation.duration` by `db.operation.name` + `db.collection
 
 | # | Panel | Metric (worst instance) | Visualization | Unit | What to look for |
 |---|---|---|---|---|---|
-| 12 | CPU, throttling and garbage collection | CPU of the limit, throttled periods, share of time in GC | timeseries | % | throttling with low CPU = limit too tight; GC above 10% = latency on every endpoint |
-| 13 | Memory: container and heap | working set of the limit, heap of the maximum | timeseries | % | low points of the heap rising = leak; container high with a low heap = memory outside the heap |
-| 14 | Threads, connections and files per instance | server threads, connections and open files of the maximum; waiting, timeouts, blocked threads | table, one row per instance | %, count | at the maximum with low CPU = waiting for something slow; timeouts = requests that gave up |
-| 15 | Pods | CPU, throttling and memory of the limit, restarts, last exit by OOM | table, one row per pod | %, count | one pod alone = that instance; all = load or leak |
+| 11 | CPU, throttling and garbage collection | CPU of the limit, throttled periods, share of time in GC | timeseries | % | throttling with low CPU = limit too tight; GC above 10% = latency on every endpoint |
+| 12 | Memory: container and heap | working set of the limit, heap of the maximum | timeseries | % | low points of the heap rising = leak; container high with a low heap = memory outside the heap |
+| 13 | Threads, connections and files per instance | server threads, connections and open files of the maximum; waiting, timeouts, blocked threads | table, one row per instance | %, count | at the maximum with low CPU = waiting for something slow; timeouts = requests that gave up |
+| 14 | Pods | CPU, throttling and memory of the limit, restarts, last exit by OOM | table, one row per pod | %, count | one pod alone = that instance; all = load or leak |
 
 ### Optional: only for services that have them
 
@@ -77,7 +76,7 @@ Database: `db.client.operation.duration` by `db.operation.name` + `db.collection
 
 | # | Panel | Content |
 |---|---|---|
-| 16 | Links | service traces (error filter), service logs, runbooks, `coverage.md`, the journey's business dashboard |
+| 15 | Links | service traces (error filter), service logs, runbooks, `coverage.md`, the journey's business dashboard |
 
 ---
 

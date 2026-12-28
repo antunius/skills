@@ -34,7 +34,7 @@ Hierarchy: **overview → component → debug**, with links between the levels. 
 **Mandatory and identical for every service**, generated from `coverage.md`. Whoever is on call opens any service and knows where to look. Specific dashboards are a complement, not a replacement. **Technical signals only**: business metrics go to the journey's business dashboard (section 7), and only a link to it leaves from here. From top to bottom:
 
 1. **Health** — one strip with rate, error rate (the worst of HTTP and messages), 4xx, p99, instances, replicas missing and restarts; one table of versions, to compare a canary; one table with every SLO (target, SLI, remaining budget, burn rate) and the burn rate over time.
-2. **Inbound RED** — traffic against last week, errors by type with 4xx apart, and p50/p95/p99 of the service, with the failures in a line of their own; then **per endpoint** (method + route): one table with rate, error rate and p95/p99, and when errors and p99 started; latency heatmap.
+2. **Inbound RED** — traffic against last week; **per endpoint** (method + route), when errors and p99 started, and one table with rate, error rate, 4xx and p50/p95/p99; then **why**: one table with the failures per endpoint and cause (status, exception or `error.type`, with the p99 of the failures), and one with the 4xx per endpoint and status. No total of errors or latency of the whole service: it does not say where to look.
    **Consumers** — one table per queue or topic consumed with the same signals, next to its lag (age of the oldest message; messages only when there is no age). For a worker without HTTP, this **is** the inbound.
 3. **Outbound RED per endpoint** — one table per client in `coverage.md` (each Feign client, HTTP client, database, queue) with rate, error rate and p95/p99 **for each endpoint or operation**. Critical ones first. If it does not fit in 20 panels, the row starts collapsed.
 4. **Saturation** — CPU with throttling and GC; container memory with heap; one table of instances (server threads, connections, who is waiting, timeouts); one table of pods (CPU, throttling, memory, restarts, OOM); and what is specific to the service.
@@ -78,7 +78,7 @@ With several services, a dashboard that has to be created for each one does not 
 
 | Level | Dashboard | Question | Per service? |
 |---|---|---|---|
-| 1 | `microservices-overview-<convention>` | which service is unhealthy? | no: one table row per service |
+| 1 | `microservices-overview-<convention>` | which service is unhealthy, and which endpoints fail most? | no: one table row per service, and the 20 endpoints with the most errors |
 | 2 | `microservice-<convention>` | where in this service? | no: the service is the `$service` variable |
 | 3 | `<service>-overview` (section 2) | SLOs, critical dependencies by name, specific panels | yes, `dashboard.yaml` |
 
@@ -97,10 +97,11 @@ Then regenerate: `python scripts/gen_dashboard.py observability/dashboards/share
 
 ## 3. Visualization rules
 
-- **Percentiles, never averages** for latency. For the full distribution, a **heatmap** of the buckets.
+- **Every panel answers a question** that leads to an action (`DSH-09`). Short title; the description starts with the question and then says how to read the answer: "Why are requests failing? One cause in several endpoints = a dependency". If the answer changes nothing for whoever is reading, remove the panel.
+- **Percentiles, never averages** for latency. A **heatmap** of the buckets only for one endpoint under investigation: in the whole service the bands are just different endpoints.
 - **Errors as a rate** (proportion), not an absolute count.
 - **Group what is read together**, not what has the same name: signals whose combination is the answer go in one panel (CPU + throttling + GC, container memory + heap). Same unit only; two units ask for a table, never a second axis.
-- **Many items × several signals = one table**: a row per endpoint, pod, SLO or service, the worst first, colour on the cell and a sparkline for the trend. A chart per signal answers "when did it start?", so keep it only where that matters.
+- **Many items × several signals = one table**: a row per endpoint, pod, SLO or service, the worst first, colour on the cell and a sparkline for the trend, from zero for errors (with an automatic scale a constant 100% looks like zero). A chart per signal answers "when did it start?", so keep it only where that matters.
 - **Unit on every panel** (s, ms, req/s, %, By).
 - Same time range and **synchronized cursor** across panels.
 - **SLO target line** on the SLI charts.
@@ -174,7 +175,7 @@ Metric panel → **exemplar** (point with `trace_id`) → **trace** → **logs**
 - `templates/dashboard-spec.md` describes the panels in a **neutral** way (question, signal, metric, aggregation, attributes, visualization, unit, thresholds, "what to look for").
 - From the spec, generate the format of the backend in use and version it in `observability/dashboards/`.
 - **Grafana:** follow the format the project already uses (JSON, Grafonnet/Jsonnet, Terraform, Foundation SDK); in a new project, **plain JSON loaded through provisioning**.
-- **Grafana + Prometheus/Mimir, generated** (service; for business, section 7)**:** fill in `templates/dashboard.yaml` (service, selector, `$env`, inbound histogram, dependencies from `coverage.md`, saturation, links) and run `scripts/gen_dashboard.py`. `consumers`, `runtime: jvm`, `kubernetes` and `blocks` (disk, network, circuit breaker) are ready-made; without them the YAML asks for the PromQL. It uses the **Grafana Foundation SDK** (current schema: timeseries, stat, heatmap, table — no legacy Angular panels), reads the OpenSLO SLOs for the SLO row and writes `dashboards/grafana/<uid>.json`. The YAML is the source of truth; the generated JSON is versioned too, and `--check` in CI ensures the two do not diverge. Requires Python ≥ 3.11 and `grafana-foundation-sdk~=0.0.22` (pinned version — see SKILL.md). For other backends or without the SDK, generate the format from the spec.
+- **Grafana + Prometheus/Mimir, generated** (service; for business, section 7)**:** fill in `templates/dashboard.yaml` (service, selector, `$env`, inbound histogram, dependencies from `coverage.md`, saturation, links) and run `scripts/gen_dashboard.py`. `consumers`, `runtime: jvm`, `kubernetes` and `blocks` (disk, network, circuit breaker) are ready-made; without them the YAML asks for the PromQL. It uses the **Grafana Foundation SDK** (current schema: timeseries, stat, table — no legacy Angular panels), reads the OpenSLO SLOs for the SLO row and writes `dashboards/grafana/<uid>.json`. The YAML is the source of truth; the generated JSON is versioned too, and `--check` in CI ensures the two do not diverge. Requires Python ≥ 3.11 and `grafana-foundation-sdk~=0.0.22` (pinned version — see SKILL.md). For other backends or without the SDK, generate the format from the spec.
 - Avoid generators tied to the old Grafana model (e.g. `grafana-dash-gen`: `graph`/`singlestat` panels, Graphite targets, legacy panel alerts) — Grafana 11/12 removed Angular and those alerts.
 - No editing only in the UI without exporting: the next apply overwrites it or diverges.
 
@@ -191,10 +192,10 @@ The same two ways as in `alerting.md`: as code through the project's pipeline (d
 ## 11. Hygiene
 
 - Every dashboard has an **owner** and a **description** (question and audience).
-- Each panel says **what to look for** ("if it rises above the red line, see the dependencies panel").
+- Each panel says **which question it answers and what to look for** ("if it rises above the red line, see the dependencies panel").
 - At most **~15–20 panels** per dashboard; the rest goes to linked component/debug dashboards.
 - Delete unused dashboards (backend access statistics) and those created for a specific incident.
 
 ## 12. Anti-patterns
 
-Details in `anti-patterns.md`: `DSH-01` (more than 20 panels), `DSH-02` (mixed environments), `DSH-03` (panel without a unit), `DSH-04` (count without a rate), `DSH-05` (edited only in the UI), `DSH-06` (business and service in the same dashboard), `DSH-07` (panel that is not about the service), `DSH-08` (RED per endpoint missing), `MET-03` (average latency).
+Details in `anti-patterns.md`: `DSH-01` (more than 20 panels), `DSH-02` (mixed environments), `DSH-03` (panel without a unit), `DSH-04` (count without a rate), `DSH-05` (edited only in the UI), `DSH-06` (business and service in the same dashboard), `DSH-07` (panel that is not about the service), `DSH-08` (RED per endpoint missing), `DSH-09` (panel that answers no question), `MET-03` (average latency).

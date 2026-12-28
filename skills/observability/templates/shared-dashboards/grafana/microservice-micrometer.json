@@ -176,7 +176,7 @@
         }
       ],
       "title": "Now",
-      "description": "Rate and latency are of HTTP or, in a worker without HTTP, of the messages. Error rate: the worst of HTTP and messages. 4xx is not an error of this service, but a jump is worth a look. Restarts: in the period of the dashboard.",
+      "description": "Is the service healthy right now? Rate and latency are of HTTP or, in a worker without HTTP, of the messages. Error rate: the worst of HTTP and messages. 4xx is not an error of this service, but a jump is worth a look. Restarts: in the period of the dashboard.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -561,14 +561,14 @@
         }
       ],
       "title": "Traffic, now and last week",
-      "description": "Drop against last week on every endpoint = problem before the service (LB, DNS, client).",
+      "description": "Is this a normal amount of traffic? A drop against last week on every endpoint = problem before the service (LB, DNS, client).",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
-        "h": 10,
+        "h": 9,
         "w": 8,
         "x": 0,
         "y": 6
@@ -659,25 +659,20 @@
       "id": 5,
       "targets": [
         {
-          "expr": "sum by (status, exception) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__rate_interval]))",
-          "legendFormat": "{{status}} {{exception}}",
+          "expr": "topk(10, (sum by (method, uri) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__rate_interval])) or sum by (method, uri) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\"}[$__rate_interval])) * 0) / sum by (method, uri) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\"}[$__rate_interval])))",
+          "legendFormat": "{{method}} {{uri}}",
           "refId": "A"
-        },
-        {
-          "expr": "sum by (status) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"4..\"}[$__rate_interval]))",
-          "legendFormat": "{{status}}",
-          "refId": "B"
         }
       ],
-      "title": "Errors by type, and 4xx",
-      "description": "Red bars: failures of the service; a new type right after a deploy (blue annotation) = regression. Orange lines: 4xx, refused requests; a jump in 401/403 = broken authentication, in 400/404 = a client or a contract that changed.",
+      "title": "Error rate per endpoint",
+      "description": "When did the errors start, and where? Right after a deploy (blue annotation) = roll back. The cause is in the table of failures.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
-        "h": 10,
+        "h": 9,
         "w": 8,
         "x": 8,
         "y": 6
@@ -700,59 +695,19 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps",
-          "color": {
-            "mode": "shades",
-            "fixedColor": "red"
-          },
+          "unit": "percentunit",
           "noValue": "No HTTP inbound. A worker? See the Consumer row",
           "custom": {
-            "drawStyle": "bars",
-            "lineWidth": 0,
-            "fillOpacity": 70,
+            "gradientMode": "opacity",
+            "lineWidth": 2,
+            "fillOpacity": 8,
             "showPoints": "never",
             "axisSoftMin": 0,
-            "axisGridShow": true,
-            "stacking": {
-              "mode": "normal"
-            }
+            "axisSoftMax": 0.01,
+            "axisGridShow": true
           }
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byFrameRefID",
-              "options": "B"
-            },
-            "properties": [
-              {
-                "id": "custom.drawStyle",
-                "value": "line"
-              },
-              {
-                "id": "custom.stacking",
-                "value": {
-                  "mode": "none"
-                }
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 2
-              },
-              {
-                "id": "color",
-                "value": {
-                  "mode": "shades",
-                  "fixedColor": "orange"
-                }
-              }
-            ]
-          }
-        ]
+        "overrides": []
       }
     },
     {
@@ -760,37 +715,21 @@
       "id": 6,
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "topk(10, histogram_quantile(0.99, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval]))))",
+          "exemplar": true,
+          "legendFormat": "{{method}} {{uri}}",
           "refId": "A"
-        },
-        {
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval])))",
-          "legendFormat": "p95",
-          "refId": "B"
-        },
-        {
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval])))",
-          "exemplar": true,
-          "legendFormat": "p99",
-          "refId": "C"
-        },
-        {
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__rate_interval])))",
-          "exemplar": true,
-          "legendFormat": "p99 of failures",
-          "refId": "D"
         }
       ],
-      "title": "Latency p50 / p95 / p99",
-      "description": "Only p99 rising = few slow requests (lock, GC, one dependency); all three = the whole service. Click an exemplar to open the trace. Without the failures: they have their own line, because fast ones would lower the p99. Failures near a round number = a timeout.",
+      "title": "Latency p99 per endpoint",
+      "description": "When did it get slow, and where? Above the line = latency SLO at risk. Click an exemplar to open the trace.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
-        "h": 10,
+        "h": 9,
         "w": 8,
         "x": 16,
         "y": 6
@@ -840,82 +779,7 @@
             "axisGridShow": true
           }
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "p50"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "light-blue"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "p95"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "blue"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "p99"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "purple"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "p99 of failures"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
-                }
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    6,
-                    6
-                  ]
-                }
-              }
-            ]
-          }
-        ]
+        "overrides": []
       }
     },
     {
@@ -945,14 +809,14 @@
           "refId": "D"
         },
         {
-          "expr": "sum by (endpoint) (label_join(histogram_quantile(0.95, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval]))), \"endpoint\", \" \", \"method\", \"uri\"))",
+          "expr": "sum by (endpoint) (label_join(histogram_quantile(0.50, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval]))), \"endpoint\", \" \", \"method\", \"uri\"))",
           "format": "table",
           "instant": true,
           "range": false,
           "refId": "E"
         },
         {
-          "expr": "sum by (endpoint) (label_join(histogram_quantile(0.99, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval]))), \"endpoint\", \" \", \"method\", \"uri\"))",
+          "expr": "sum by (endpoint) (label_join(histogram_quantile(0.95, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval]))), \"endpoint\", \" \", \"method\", \"uri\"))",
           "format": "table",
           "instant": true,
           "range": false,
@@ -960,11 +824,18 @@
         },
         {
           "expr": "sum by (endpoint) (label_join(histogram_quantile(0.99, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval]))), \"endpoint\", \" \", \"method\", \"uri\"))",
+          "format": "table",
+          "instant": true,
+          "range": false,
           "refId": "G"
+        },
+        {
+          "expr": "sum by (endpoint) (label_join(histogram_quantile(0.99, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval]))), \"endpoint\", \" \", \"method\", \"uri\"))",
+          "refId": "H"
         }
       ],
       "title": "Endpoints",
-      "description": "One row per endpoint, worst error rate first. One alone = localized regression; all of them = dependency or resource.",
+      "description": "Which endpoint is unhealthy? Worst error rate first. One alone = localized regression; all of them = dependency or resource. Only p99 high = a few slow requests (lock, GC, one dependency); p50 too = all of them.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -974,7 +845,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 16
+        "y": 15
       },
       "repeatDirection": "h",
       "transformations": [
@@ -989,7 +860,7 @@
           },
           "filter": {
             "id": "byRefId",
-            "options": "/^(?:B|D|E|F)$/"
+            "options": "/^(?:B|D|E|F|G)$/"
           }
         },
         {
@@ -1001,7 +872,7 @@
             "C": {
               "stat": "lastNotNull"
             },
-            "G": {
+            "H": {
               "stat": "lastNotNull"
             }
           }
@@ -1024,7 +895,8 @@
               "Time 4": true,
               "Time 5": true,
               "Time 6": true,
-              "Time 7": true
+              "Time 7": true,
+              "Time 8": true
             },
             "indexByName": {
               "endpoint": 0,
@@ -1034,7 +906,8 @@
               "Value #D": 4,
               "Value #E": 5,
               "Value #F": 6,
-              "Trend #G": 7
+              "Value #G": 7,
+              "Trend #H": 8
             },
             "renameByName": {
               "endpoint": "Endpoint",
@@ -1042,9 +915,10 @@
               "Value #B": "Error rate",
               "Trend #C": "Error trend",
               "Value #D": "4xx",
-              "Value #E": "p95",
-              "Value #F": "p99",
-              "Trend #G": "p99 trend"
+              "Value #E": "p50",
+              "Value #F": "p95",
+              "Value #G": "p99",
+              "Trend #H": "p99 trend"
             }
           }
         }
@@ -1219,6 +1093,10 @@
                 }
               },
               {
+                "id": "min",
+                "value": 0
+              },
+              {
                 "id": "mappings",
                 "value": [
                   {
@@ -1251,6 +1129,50 @@
               {
                 "id": "unit",
                 "value": "percentunit"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p50"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
               },
               {
                 "id": "custom.width",
@@ -1457,209 +1379,589 @@
       }
     },
     {
-      "type": "timeseries",
+      "type": "table",
       "id": 8,
       "targets": [
         {
-          "expr": "topk(10, (sum by (method, uri) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__rate_interval])) or sum by (method, uri) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\"}[$__rate_interval])) * 0) / sum by (method, uri) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\"}[$__rate_interval])))",
-          "legendFormat": "{{method}} {{uri}}",
+          "expr": "label_join(topk(10, sum by (endpoint, cause) (label_join(label_join(sum by (method, uri, status, exception) (increase(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__range] @ end())), \"endpoint\", \" \", \"method\", \"uri\"), \"cause\", \" \", \"status\", \"exception\")) > 0), \"id\", \" \", \"endpoint\", \"cause\")",
+          "format": "table",
+          "instant": true,
+          "range": false,
           "refId": "A"
+        },
+        {
+          "expr": "sum by (id) (label_join((topk(10, sum by (endpoint, cause) (label_join(label_join(sum by (method, uri, status, exception) (increase(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__range] @ end())), \"endpoint\", \" \", \"method\", \"uri\"), \"cause\", \" \", \"status\", \"exception\")) > 0) / on() group_left() sum(increase(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__range] @ end()))), \"id\", \" \", \"endpoint\", \"cause\"))",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (id) (label_join((sum by (endpoint, cause) (label_join(label_join(sum by (method, uri, status, exception) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__rate_interval])), \"endpoint\", \" \", \"method\", \"uri\"), \"cause\", \" \", \"status\", \"exception\")) and topk(10, sum by (endpoint, cause) (label_join(label_join(sum by (method, uri, status, exception) (increase(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__range] @ end())), \"endpoint\", \" \", \"method\", \"uri\"), \"cause\", \" \", \"status\", \"exception\")) > 0)), \"id\", \" \", \"endpoint\", \"cause\"))",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (id) (label_join((histogram_quantile(0.99, sum by (le, endpoint, cause) (label_join(label_join(sum by (le, method, uri, status, exception) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__range] @ end())), \"endpoint\", \" \", \"method\", \"uri\"), \"cause\", \" \", \"status\", \"exception\"))) and topk(10, sum by (endpoint, cause) (label_join(label_join(sum by (method, uri, status, exception) (increase(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"5..\"}[$__range] @ end())), \"endpoint\", \" \", \"method\", \"uri\"), \"cause\", \" \", \"status\", \"exception\")) > 0)), \"id\", \" \", \"endpoint\", \"cause\"))",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "D"
         }
       ],
-      "title": "Error rate per endpoint",
-      "description": "When did it start, and does it match a deploy?",
+      "title": "Failure causes",
+      "description": "Why are requests failing? Most failures in the period first. One cause in several endpoints = a dependency or a resource; a new one after a deploy = regression. Here p99 is of the failures: near a round number = a timeout, a few ms = refused at once. Trend at zero = it already stopped.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
-        "h": 9,
-        "w": 8,
+        "h": 8,
+        "w": 24,
         "x": 0,
-        "y": 24
+        "y": 23
       },
       "repeatDirection": "h",
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true,
-          "calcs": [
-            "lastNotNull",
-            "max"
-          ]
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percentunit",
-          "noValue": "No HTTP inbound. A worker? See the Consumer row",
-          "custom": {
-            "gradientMode": "opacity",
-            "lineWidth": 2,
-            "fillOpacity": 8,
-            "showPoints": "never",
-            "axisSoftMin": 0,
-            "axisSoftMax": 0.01,
-            "axisGridShow": true
+      "transformations": [
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "exclude": {
+              "names": [
+                "Time"
+              ]
+            }
+          },
+          "filter": {
+            "id": "byRefId",
+            "options": "/^(?:A|B|D)$/"
           }
         },
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 9,
-      "targets": [
         {
-          "expr": "topk(10, histogram_quantile(0.99, sum by (le, method, uri) (rate(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status!~\"5..\"}[$__rate_interval]))))",
-          "exemplar": true,
-          "legendFormat": "{{method}} {{uri}}",
-          "refId": "A"
+          "id": "timeSeriesTable",
+          "options": {
+            "C": {
+              "stat": "lastNotNull"
+            }
+          }
+        },
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "id",
+            "mode": "outer"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Time 1": true,
+              "Time 2": true,
+              "Time 3": true,
+              "Time 4": true,
+              "id": true
+            },
+            "indexByName": {
+              "endpoint": 0,
+              "cause": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Trend #C": 4,
+              "Value #D": 5
+            },
+            "renameByName": {
+              "endpoint": "Endpoint",
+              "cause": "Cause",
+              "Value #A": "Failures",
+              "Value #B": "Share",
+              "Trend #C": "Trend",
+              "Value #D": "p99"
+            }
+          }
         }
       ],
-      "title": "Latency p99 per endpoint",
-      "description": "p99 above the line = latency SLO at risk.",
-      "transparent": false,
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 9,
-        "w": 8,
-        "x": 8,
-        "y": 24
-      },
-      "repeatDirection": "h",
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true,
-          "calcs": [
-            "lastNotNull",
-            "max"
-          ]
+        "frameIndex": 0,
+        "showHeader": true,
+        "showTypeIcons": false,
+        "sortBy": [
+          {
+            "displayName": "Failures",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false,
+          "reducer": [],
+          "countRows": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "cellHeight": "sm"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
+          "unit": "short",
+          "noValue": "No HTTP request failed in this period. Messages: see the Consumers row",
+          "custom": {
+            "align": "auto",
+            "inspect": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Failures"
+            },
+            "properties": [
               {
-                "value": null,
-                "color": "green"
+                "id": "unit",
+                "value": "short"
               },
               {
-                "value": 1.0,
-                "color": "red"
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
               }
             ]
           },
-          "noValue": "No HTTP inbound. A worker? See the Consumer row",
-          "custom": {
-            "gradientMode": "opacity",
-            "thresholdsStyle": {
-              "mode": "line"
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Share"
             },
-            "lineWidth": 2,
-            "fillOpacity": 8,
-            "showPoints": "never",
-            "axisSoftMin": 0,
-            "axisGridShow": true
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Trend"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "reqps"
+              },
+              {
+                "id": "custom.minWidth",
+                "value": 110
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "sparkline",
+                  "drawStyle": "line",
+                  "lineInterpolation": "smooth",
+                  "lineWidth": 1,
+                  "fillOpacity": 18,
+                  "gradientMode": "opacity",
+                  "showPoints": "never",
+                  "hideValue": false
+                }
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p99"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Endpoint"
+            },
+            "properties": [
+              {
+                "id": "custom.minWidth",
+                "value": 190
+              }
+            ]
           }
-        },
-        "overrides": []
+        ]
       }
     },
     {
-      "type": "heatmap",
-      "id": 10,
+      "type": "table",
+      "id": 9,
       "targets": [
         {
-          "expr": "sum by (le) (increase(http_server_requests_seconds_bucket{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\"}[$__rate_interval]))",
-          "format": "heatmap",
-          "legendFormat": "{{le}}",
+          "expr": "label_join(topk(10, sum by (endpoint, status) (label_join(label_join(sum by (method, uri, status) (increase(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"4..\"}[$__range] @ end())), \"endpoint\", \" \", \"method\", \"uri\"), \"status\", \" \", \"status\")) > 0), \"id\", \" \", \"endpoint\", \"status\")",
+          "format": "table",
+          "instant": true,
+          "range": false,
           "refId": "A"
+        },
+        {
+          "expr": "sum by (id) (label_join((sum by (endpoint, status) (label_join(label_join(sum by (method, uri, status) (rate(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"4..\"}[$__rate_interval])), \"endpoint\", \" \", \"method\", \"uri\"), \"status\", \" \", \"status\")) and topk(10, sum by (endpoint, status) (label_join(label_join(sum by (method, uri, status) (increase(http_server_requests_seconds_count{application=\"$service\",env=\"$env\",uri!~\"/actuator.*\",uri=~\"$route\",status=~\"4..\"}[$__range] @ end())), \"endpoint\", \" \", \"method\", \"uri\"), \"status\", \" \", \"status\")) > 0)), \"id\", \" \", \"endpoint\", \"status\"))",
+          "refId": "B"
         }
       ],
-      "title": "Latency distribution",
-      "description": "Two bands (bimodal) = two paths, e.g. cached and uncached.",
+      "title": "Refused requests (4xx)",
+      "description": "Who is being refused, and where? Not a failure of the service, but a jump in 401/403 = broken authentication; in 400/404 = a client or a contract that changed.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
       "gridPos": {
-        "h": 9,
-        "w": 8,
-        "x": 16,
-        "y": 24
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 31
       },
       "repeatDirection": "h",
+      "transformations": [
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "exclude": {
+              "names": [
+                "Time"
+              ]
+            }
+          },
+          "filter": {
+            "id": "byRefId",
+            "options": "/^(?:A)$/"
+          }
+        },
+        {
+          "id": "timeSeriesTable",
+          "options": {
+            "B": {
+              "stat": "lastNotNull"
+            }
+          }
+        },
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "id",
+            "mode": "outer"
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Time 1": true,
+              "Time 2": true,
+              "id": true
+            },
+            "indexByName": {
+              "endpoint": 0,
+              "status": 1,
+              "Value #A": 2,
+              "Value": 3,
+              "Trend #B": 4
+            },
+            "renameByName": {
+              "endpoint": "Endpoint",
+              "status": "Status",
+              "Value #A": "Requests",
+              "Value": "Requests",
+              "Trend #B": "Trend"
+            }
+          }
+        }
+      ],
       "options": {
-        "color": {
-          "scheme": "Oranges",
-          "fill": "dark-orange",
-          "exponent": 0.5,
-          "steps": 64,
-          "reverse": false
+        "frameIndex": 0,
+        "showHeader": true,
+        "showTypeIcons": false,
+        "sortBy": [
+          {
+            "displayName": "Requests",
+            "desc": true
+          }
+        ],
+        "footer": {
+          "show": false,
+          "reducer": [],
+          "countRows": false
         },
-        "showValue": "auto",
-        "yAxis": {},
-        "legend": {
-          "show": true
-        },
-        "tooltip": {
-          "mode": "single"
-        },
-        "exemplars": {
-          "color": "rgba(255,0,255,0.7)"
-        },
-        "calculate": false,
-        "filterValues": {
-          "le": 1e-09
-        },
-        "cellGap": 1,
-        "selectionMode": "x"
+        "cellHeight": "sm"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "noValue": "No HTTP inbound. A worker? See the Consumer row",
-          "custom": {}
+          "unit": "short",
+          "noValue": "No HTTP request was refused in this period",
+          "custom": {
+            "align": "auto",
+            "inspect": false
+          }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Requests"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "auto"
+                }
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Trend"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "reqps"
+              },
+              {
+                "id": "custom.minWidth",
+                "value": 110
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "sparkline",
+                  "drawStyle": "line",
+                  "lineInterpolation": "smooth",
+                  "lineWidth": 1,
+                  "fillOpacity": 18,
+                  "gradientMode": "opacity",
+                  "showPoints": "never",
+                  "hideValue": false
+                }
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": {
+                      "match": "null+nan",
+                      "result": {
+                        "text": "–",
+                        "color": "transparent"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "semi-dark-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Endpoint"
+            },
+            "properties": [
+              {
+                "id": "custom.minWidth",
+                "value": 190
+              }
+            ]
+          }
+        ]
       }
     },
     {
       "type": "row",
       "collapsed": false,
-      "id": 13,
+      "id": 12,
       "panels": [],
       "title": "Consumers",
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 33
+        "y": 37
       }
     },
     {
       "type": "table",
-      "id": 11,
+      "id": 10,
       "targets": [
         {
           "expr": "sum by (destination) (label_join(sum by (name, spring_kafka_listener_id, messaging_source_name) (rate(spring_kafka_listener_seconds_count{application=\"$service\",env=\"$env\"}[$__rate_interval])), \"destination\", \" \", \"name\", \"spring_kafka_listener_id\", \"messaging_source_name\"))",
@@ -1696,7 +1998,7 @@
         }
       ],
       "title": "queues",
-      "description": "Rate at zero with lag = stuck consumer; zero without lag = nobody is publishing. Errors together with an outbound row = that dependency.",
+      "description": "Are messages being processed? Rate at zero with lag = stuck consumer; zero without lag = nobody is publishing. Errors together with an outbound row = that dependency.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -1706,7 +2008,7 @@
         "h": 7,
         "w": 16,
         "x": 0,
-        "y": 34
+        "y": 38
       },
       "repeatDirection": "h",
       "transformations": [
@@ -1948,6 +2250,10 @@
                 }
               },
               {
+                "id": "min",
+                "value": 0
+              },
+              {
                 "id": "mappings",
                 "value": [
                   {
@@ -2127,7 +2433,7 @@
     },
     {
       "type": "timeseries",
-      "id": 12,
+      "id": 11,
       "targets": [
         {
           "expr": "max by (client_id, topic) (kafka_consumer_fetch_manager_records_lag_max{application=\"$service\",env=\"$env\"})",
@@ -2136,7 +2442,7 @@
         }
       ],
       "title": "queues — Lag in messages",
-      "description": "Rising without falling = consumers are not keeping up. The number of messages does not say how late they are: prefer the age of the oldest message when the service emits it.",
+      "description": "Are consumers keeping up? Rising without falling = no. The number of messages does not say how late they are: prefer the age of the oldest message when the service emits it.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -2146,7 +2452,7 @@
         "h": 7,
         "w": 8,
         "x": 16,
-        "y": 34
+        "y": 38
       },
       "repeatDirection": "h",
       "options": {
@@ -2183,19 +2489,19 @@
     {
       "type": "row",
       "collapsed": false,
-      "id": 17,
+      "id": 16,
       "panels": [],
       "title": "Outbound (RED per dependency)",
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 41
+        "y": 45
       }
     },
     {
       "type": "table",
-      "id": 14,
+      "id": 13,
       "targets": [
         {
           "expr": "sum by (endpoint) (label_join(sum by (client_name, method, uri, clientName, http_method, http_url) (rate(http_client_requests_seconds_count{application=\"$service\",env=\"$env\"}[$__rate_interval])), \"endpoint\", \" \", \"client_name\", \"method\", \"uri\", \"clientName\", \"http_method\", \"http_url\"))",
@@ -2232,7 +2538,7 @@
         }
       ],
       "title": "HTTP",
-      "description": "Errors or latency here together with inbound = probable cause. Rate falling with stable inbound = open circuit breaker or cache; rising = retries.",
+      "description": "Is a dependency the cause? Errors or latency here together with inbound = probable cause. Rate falling with stable inbound = open circuit breaker or cache; rising = retries.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -2242,7 +2548,7 @@
         "h": 6,
         "w": 24,
         "x": 0,
-        "y": 42
+        "y": 46
       },
       "repeatDirection": "h",
       "transformations": [
@@ -2484,6 +2790,10 @@
                 }
               },
               {
+                "id": "min",
+                "value": 0
+              },
+              {
                 "id": "mappings",
                 "value": [
                   {
@@ -2663,7 +2973,7 @@
     },
     {
       "type": "table",
-      "id": 15,
+      "id": 14,
       "targets": [
         {
           "expr": "sum by (endpoint) (label_join(sum by (repository, method) (rate(spring_data_repository_invocations_seconds_count{application=\"$service\",env=\"$env\"}[$__rate_interval])), \"endpoint\", \" \", \"repository\", \"method\"))",
@@ -2692,7 +3002,7 @@
         }
       ],
       "title": "database",
-      "description": "Errors or latency here together with inbound = probable cause. Rate falling with stable inbound = open circuit breaker or cache; rising = retries.",
+      "description": "Is a dependency the cause? Errors or latency here together with inbound = probable cause. Rate falling with stable inbound = open circuit breaker or cache; rising = retries.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -2702,7 +3012,7 @@
         "h": 6,
         "w": 12,
         "x": 0,
-        "y": 48
+        "y": 52
       },
       "repeatDirection": "h",
       "transformations": [
@@ -3009,7 +3319,7 @@
     },
     {
       "type": "table",
-      "id": 16,
+      "id": 15,
       "targets": [
         {
           "expr": "sum by (endpoint) (label_join(sum by (name, spring_kafka_template_name, messaging_destination_name) (rate(spring_kafka_template_seconds_count{application=\"$service\",env=\"$env\"}[$__rate_interval])), \"endpoint\", \" \", \"name\", \"spring_kafka_template_name\", \"messaging_destination_name\"))",
@@ -3038,7 +3348,7 @@
         }
       ],
       "title": "producers",
-      "description": "Errors or latency here together with inbound = probable cause. Rate falling with stable inbound = open circuit breaker or cache; rising = retries.",
+      "description": "Is a dependency the cause? Errors or latency here together with inbound = probable cause. Rate falling with stable inbound = open circuit breaker or cache; rising = retries.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -3048,7 +3358,7 @@
         "h": 6,
         "w": 12,
         "x": 12,
-        "y": 48
+        "y": 52
       },
       "repeatDirection": "h",
       "transformations": [
@@ -3356,19 +3666,19 @@
     {
       "type": "row",
       "collapsed": false,
-      "id": 22,
+      "id": 21,
       "panels": [],
       "title": "Saturation",
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 54
+        "y": 58
       }
     },
     {
       "type": "timeseries",
-      "id": 18,
+      "id": 17,
       "targets": [
         {
           "expr": "max(sum by (pod) (rate(container_cpu_usage_seconds_total{container=\"$service\",namespace=\"$env\"}[$__rate_interval])) / sum by (pod) (kube_pod_container_resource_limits{container=\"$service\",namespace=\"$env\",resource=\"cpu\"}))",
@@ -3387,7 +3697,7 @@
         }
       ],
       "title": "CPU, throttling and garbage collection",
-      "description": "Worst pod or instance of each signal; the table below says which one. Throttling high with low CPU = bursts hitting the limit, seen as p99. GC above 10% = latency on every endpoint at once.",
+      "description": "Is the service short of CPU? Worst pod or instance of each signal; the table below says which one. Throttling high with low CPU = bursts hitting the limit, seen as p99. GC above 10% = latency on every endpoint at once.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -3397,7 +3707,7 @@
         "h": 9,
         "w": 12,
         "x": 0,
-        "y": 55
+        "y": 59
       },
       "repeatDirection": "h",
       "options": {
@@ -3434,7 +3744,7 @@
     },
     {
       "type": "timeseries",
-      "id": 19,
+      "id": 18,
       "targets": [
         {
           "expr": "max(sum by (pod) (container_memory_working_set_bytes{container=\"$service\",namespace=\"$env\"}) / sum by (pod) (kube_pod_container_resource_limits{container=\"$service\",namespace=\"$env\",resource=\"memory\"}))",
@@ -3448,7 +3758,7 @@
         }
       ],
       "title": "Memory: container and heap",
-      "description": "Worst pod or instance of each signal; the table below says which one. Low points of the heap rising between collections = leak. Container at 100% = killed (OOM); container high with a low heap = memory outside the heap.",
+      "description": "Is the service short of memory? Worst pod or instance of each signal; the table below says which one. Low points of the heap rising between collections = leak. Container at 100% = killed (OOM); container high with a low heap = memory outside the heap.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -3458,7 +3768,7 @@
         "h": 9,
         "w": 12,
         "x": 12,
-        "y": 55
+        "y": 59
       },
       "repeatDirection": "h",
       "options": {
@@ -3495,7 +3805,7 @@
     },
     {
       "type": "table",
-      "id": 20,
+      "id": 19,
       "targets": [
         {
           "expr": "max by (instance) (sum by (instance, name) (tomcat_threads_busy_threads{application=\"$service\",env=\"$env\"}) / sum by (instance, name) (tomcat_threads_config_max_threads{application=\"$service\",env=\"$env\"} > 0))",
@@ -3549,7 +3859,7 @@
         }
       ],
       "title": "Threads, connections and files per instance",
-      "description": "Threads or connections at the maximum with a low CPU = waiting for something slow: see the outbound row. Timeouts (in the period) = requests that gave up waiting for a connection. A missing column = metric turned off (Tomcat threads: languages/java-kotlin.md).",
+      "description": "Are requests waiting for a thread or a connection? Threads or connections at the maximum with a low CPU = waiting for something slow: see the outbound row. Timeouts (in the period) = requests that gave up waiting for a connection. A missing column = metric turned off (Tomcat threads: languages/java-kotlin.md).",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -3559,7 +3869,7 @@
         "h": 6,
         "w": 24,
         "x": 0,
-        "y": 64
+        "y": 68
       },
       "repeatDirection": "h",
       "transformations": [
@@ -4148,7 +4458,7 @@
     },
     {
       "type": "table",
-      "id": 21,
+      "id": 20,
       "targets": [
         {
           "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{container=\"$service\",namespace=\"$env\"}[$__rate_interval])) / sum by (pod) (kube_pod_container_resource_limits{container=\"$service\",namespace=\"$env\",resource=\"cpu\"})",
@@ -4187,7 +4497,7 @@
         }
       ],
       "title": "Pods",
-      "description": "One pod bad = that instance (node, hot partition); all of them = load or a leak. A restart outside a deploy deserves a look.",
+      "description": "Is it one pod or all of them? One pod bad = that instance (node, hot partition); all of them = load or a leak. A restart outside a deploy deserves a look.",
       "transparent": false,
       "datasource": {
         "type": "prometheus",
@@ -4197,7 +4507,7 @@
         "h": 6,
         "w": 24,
         "x": 0,
-        "y": 70
+        "y": 74
       },
       "repeatDirection": "h",
       "transformations": [

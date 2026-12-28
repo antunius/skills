@@ -279,7 +279,7 @@ class TestBuild(unittest.TestCase):
         self.assertEqual(rows, ["Health", "Inbound (RED per endpoint)", "Consumers", "Outbound (RED per dependency)",
                                 "Saturation"])
         types = {p["type"] for p in self.dash["panels"]}
-        self.assertTrue({"stat", "timeseries", "heatmap", "table"} <= types, types)
+        self.assertTrue({"stat", "timeseries", "table"} <= types, types)
         # no legacy panels (Angular)
         self.assertFalse(types & {"graph", "singlestat"})
 
@@ -291,6 +291,24 @@ class TestBuild(unittest.TestCase):
                 continue
             self.assertTrue(p["fieldConfig"]["defaults"].get("unit"), p["title"])
             self.assertTrue(p.get("description"), p["title"])
+
+    def test_every_panel_answers_a_question(self):
+        """DSH-09, in every ready-made panel: one service, shared and overview, with all the optional blocks."""
+        everything = {"blocks": ["disk", "network", "circuit_breaker"]}
+        dashes = [gen_dashboard.build(dict(template_config(), **everything), template_slos()).dashboard]
+        for convention in ("otel", "micrometer"):
+            cfg = dict(gen_dashboard.load_config(os.path.join(SHARED, f"{convention}.dashboard.yaml")), **everything)
+            dashes += [gen_dashboard.build(cfg, []).dashboard, gen_dashboard.build_overview(cfg).dashboard]
+        for dash in dashes:
+            for p in gen_dashboard.all_panels(dash):
+                if p["type"] != "row":
+                    self.assertTrue(gen_dashboard.asks(p["description"]), (dash["uid"], p["title"], p["description"]))
+
+    def test_a_free_panel_without_a_question_is_a_warning(self):
+        panel = {"title": "Cache", "unit": "short", "description": "Cache size.", "expr": "sum(cache_size{ {{selector}} })"}
+        found = lambda p: [w for w in gen_dashboard.build(dict(template_config(), panels=[p]), template_slos()).warnings if "DSH-09" in w]
+        self.assertEqual(1, len(found(panel)))
+        self.assertEqual([], found(dict(panel, description="Is the cache full? At the limit = evictions.")))
 
     def test_queries_follow_rules(self):
         for title, expr in all_exprs(self.dash):
@@ -320,11 +338,38 @@ class TestBuild(unittest.TestCase):
         self.assertTrue(self.dash["links"])
         self.assertTrue(all("placement" not in link for link in self.dash["links"]))
 
-    def test_heatmap_and_burn_rate(self):
+    def test_failures_say_where_and_why(self):
+        for cfg, cause in ((template_config(), "error_type"), (FEIGN_CONFIG, "exception")):
+            panels = {p["title"]: p for p in gen_dashboard.all_panels(gen_dashboard.build(cfg, []).dashboard)}
+            sig = gen_dashboard.signal(cfg)
+            for title, match, label, column in (("Failure causes", sig.error_match, cause, "Cause"),
+                                                ("Refused requests (4xx)", sig.client_match, sig.client_by[0], "Status")):
+                p = panels[title]
+                renames = p["transformations"][-1]["options"]["renameByName"]
+                self.assertEqual(("Endpoint", column), (renames["endpoint"], renames[column.lower()]))
+                for t in p["targets"]:
+                    self.assertIn(match, t["expr"])
+                    for x in (label, *sig.endpoint_labels):
+                        self.assertIn(x, t["expr"], title)
+                    self.assertEqual(t["expr"].count("[$__range]"), t["expr"].count("[$__range] @ end()"))
+            order = panels["Refused requests (4xx)"]["transformations"][-1]["options"]["indexByName"]
+            self.assertLess(order["Value"], order["Trend #B"])          # with one instant query Grafana does not number it
+            p99 = panels["Failure causes"]["targets"][3]["expr"]        # a timeout shows in the latency of the failures
+            self.assertIn("histogram_quantile(0.99", p99)
+            self.assertNotIn(sig.ok_match, p99)
+
+    def test_trends_of_errors_start_at_zero(self):
+        # with the automatic scale of the sparkline a constant 100% is drawn at the bottom, like a zero
+        for dash in (self.dash, gen_dashboard.build_overview(
+                gen_dashboard.load_config(os.path.join(SHARED, "otel.dashboard.yaml"))).dashboard):
+            found = [(p["title"], o) for p in gen_dashboard.all_panels(dash) for o in p.get("fieldConfig", {}).get("overrides", [])
+                     if o["matcher"]["options"] == "Error trend"]
+            self.assertTrue(found)
+            for title, o in found:
+                self.assertIn({"id": "min", "value": 0}, o["properties"], title)
+
+    def test_slos_and_burn_rate(self):
         by_title = {p["title"]: p for p in self.dash["panels"]}
-        hm = by_title["Latency distribution"]
-        self.assertFalse(hm["options"]["calculate"])
-        self.assertEqual(hm["targets"][0]["format"], "heatmap")
         slo_table = by_title["SLOs"]                                       # one row per SLO, one column per question
         self.assertEqual(5, len(slo_table["targets"]))
         for slo in template_slos():
@@ -480,16 +525,14 @@ class TestMethods(unittest.TestCase):
         for convention, match in (("otel", 'http_response_status_code=~"4.."'), ("micrometer", 'status=~"4.."')):
             cfg = dict(template_config(), convention=convention)
             queries = gen_dashboard.red_queries(cfg)
-            self.assertIn(match, queries["refused_types"])
             self.assertIn(match, queries["all_refused"])
-            self.assertNotIn("4..", queries["all_errors"] + queries["error_types"])
+            self.assertNotIn("4..", queries["all_errors"])
             self.assertIn(match, gen_dashboard.headline_queries(cfg, "x")["refused"])
 
     def test_failures_do_not_lower_the_latency(self):
         queries = gen_dashboard.red_queries(template_config())
-        for name in ("service_p99", "all_p99", "all_p95"):
+        for name in ("all_p99", "all_p95", "all_p50"):
             self.assertIn('error_type=""', queries[name], name)
-        self.assertIn('error_type!=""', queries["failed_p99"])
         # a failed call to a dependency is usually a timeout: it stays in the latency of the client
         cfg = template_config()
         self.assertNotIn('error_type=""', gen_dashboard.dependency_queries(cfg, cfg["dependencies"][0])["all_p99"])
@@ -498,8 +541,8 @@ class TestMethods(unittest.TestCase):
         cfg = dict(template_config(), inbound={"metric": "rpc_server_duration_seconds", "endpoint_labels": ["rpc_method"],
                                                "error_match": 'rpc_grpc_status_code!="0"'})
         queries = gen_dashboard.red_queries(cfg)
-        self.assertFalse({"failed_p99", "refused_types", "all_refused"} & set(queries))
-        self.assertNotIn("error_type", queries["service_p99"])
+        self.assertNotIn("all_refused", queries)
+        self.assertNotIn("error_type", queries["all_p99"])
 
     def test_a_failing_queue_is_not_hidden_by_healthy_http(self):
         cfg = template_config()
@@ -610,6 +653,29 @@ class TestSharedDashboards(unittest.TestCase):
         cfg = dict(self.cfgs["otel"], kubernetes={"namespace": "{service}"})
         self.assertEqual(5, len(gen_dashboard.build_overview(cfg).dashboard["panels"][1]["targets"]))
 
+    def test_overview_says_which_endpoints_fail(self):
+        for label, route, cfg in (("job", "http_route", self.cfgs["otel"]), ("application", "uri", self.cfgs["micrometer"])):
+            table = {p["title"]: p for p in gen_dashboard.build_overview(cfg).dashboard["panels"]}["Endpoints with the most errors"]
+            failures, errors, trend, requests = (t["expr"] for t in table["targets"])
+            self.assertEqual([True, True, False, True], [bool(t.get("instant")) for t in table["targets"]])
+            self.assertEqual(trend.count("[$__range]"), trend.count("[$__range] @ end()"))      # one choice for the whole period
+            self.assertIn("[$__rate_interval]", trend)
+            for expr in (failures, errors, trend, requests):
+                self.assertEqual(expr.count("("), expr.count(")"))
+                self.assertIn("topk(20, ", expr)                # the same rows in every column
+                self.assertIn(route, expr)
+                self.assertIn(gen_dashboard.signal(cfg, cfg["consumers"][0], "consumer").metric, expr)
+            self.assertTrue(failures.startswith("label_join("))     # keeps the labels that become columns
+            organize = table["transformations"][-1]["options"]
+            self.assertTrue(organize["excludeByName"]["id"])
+            self.assertEqual({label: "Service", "endpoint": "Endpoint"},
+                             {k: organize["renameByName"][k] for k in (label, "endpoint")})
+            self.assertEqual([label, "endpoint"], list(organize["indexByName"])[:2])
+            service = next(o for o in table["fieldConfig"]["overrides"] if o["matcher"]["options"] == "Service")
+            self.assertIn("var-service=${__value.raw}", json.dumps(service))
+            scale = next(o for o in table["fieldConfig"]["overrides"] if o["matcher"]["options"] == "Error trend")
+            self.assertIn({"id": "min", "value": 0}, scale["properties"])      # 100% all the time must not look like zero
+
     def test_example_jsons_are_up_to_date_and_pass_the_lint(self):
         for convention in self.cfgs:
             code, out, err = run(gen_dashboard.main, [os.path.join(SHARED, f"{convention}.dashboard.yaml"), "--check"])
@@ -631,11 +697,11 @@ class TestSharedDashboards(unittest.TestCase):
         self.assertNotIn("Versions", [p["title"] for p in gen_dashboard.build(self.cfgs["micrometer"], []).dashboard["panels"]])
 
     def test_blocks_start_collapsed_when_they_do_not_fit(self):
-        cfg = dict(self.cfgs["otel"], blocks=["disk", "network", "circuit_breaker"])
+        cfg = dict(self.cfgs["otel"], blocks=["disk", "network", "circuit_breaker"],
+                   panels=[{"title": "Cache", "unit": "short", "description": "Is it full?", "expr": 'sum(x{job="$service"})'}])
         result = gen_dashboard.build(cfg, [])
         self.assertEqual([], result.warnings)
-        row = result.dashboard["panels"][-1]
-        self.assertTrue(row["collapsed"])
+        row, = [p for p in result.dashboard["panels"] if p.get("collapsed")]
         self.assertEqual(3, len(row["panels"]))
 
     def test_worker_dashboard(self):
