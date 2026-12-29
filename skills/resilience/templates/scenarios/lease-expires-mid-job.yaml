@@ -1,0 +1,51 @@
+# The owner of a lock freezes with the work in progress, the lock expires and another instance takes over. Then the first
+# one wakes up: does it still write? Domain: references/faults/coordination.md
+# Without protection: the late owner overwrites what the new one wrote.
+# With protection: the token changed, so the late write is refused (levels 1 and 3).
+#
+# ONLY for a job that already has a lock or a lease. Without one there is no owner to freeze: the proof is
+# scheduled-job-two-instances.yaml. Run it before the fix: it has to be REFUTED.
+#
+# Prerequisites: the job running every few seconds (see scheduled-job-two-instances.yaml); the timeout of the partner's
+# client above the 5 s of latency; and the lease (or lockAtMostFor) SHORT for the test, e.g. 10 s: above the latency and
+# well below hold_s.
+name: lease-expires-mid-job
+description: "Freezes the instance that owns the job for longer than its lease, and wakes it up after another one took over"
+maturity: L2
+instances: 2
+target: http://localhost:8080
+hypothesis: "With the owner frozen past its 10 s lease, 0 results are written by two owners and 0 stay pending"
+abort: {max_error_rate: 1.0}                       # there is no load: the job starts itself
+faults:
+  - type: toxic
+    proxy: shipping                                # ADJUST: proxy of the partner that the job calls
+    toxic: latency
+    attributes: {latency: 5000}                    # the freeze has to land in the middle of the call
+  - type: command                                  # only the calls of this run count
+    run: "curl -sf -X DELETE http://localhost:8089/__admin/requests"
+  - type: command                                  # ADJUST: gives the job something to do
+    run: "docker exec chaos-postgres psql -U app -d app -v ON_ERROR_STOP=1 -c 'delete from daily_closing'"
+  # Freezes whoever owns the work now. The owner is the host name, which in Docker is the container's id. ADJUST the query:
+  #   level 1:  select owner from invoice where status = 'DUE' and lease_until > now() limit 1
+  #   ShedLock: select locked_by from shedlock where lock_until > timezone('utc', now()) limit 1
+  #   level 3:  select owner from job_lease where lease_until > now() limit 1
+  # No owner within 20 s: the command fails and the result is INCONCLUSIVE, never HELD.
+  - type: command
+    when: during
+    delay_s: 0
+    run: "for i in $(seq 40); do o=$(docker exec chaos-postgres psql -U app -d app -tAc \"select owner from job_lease where lease_until > now() limit 1\"); if [ -n \"$o\" ]; then sleep 1; docker pause \"$o\"; exit; fi; sleep 0.5; done; echo 'nobody owns the job' >&2; exit 1"
+    undo: "docker unpause chaos-app 2>/dev/null; docker unpause chaos-app-2 2>/dev/null; true"
+hold_s: 50                                         # ADJUST: > lease + the new owner's run
+invariants:
+  # Checked after the late owner woke up; the sleep gives it time to finish what it was doing.
+  - name: results written by more than one owner
+    command: "sleep 15; docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from (select 1 from job_write_log group by key having count(distinct owner) > 1) t\""   # ADJUST: where the project shows who wrote; a trigger on the table, only in this database, if nothing does
+    expect: 0
+  - name: work still pending
+    command: "docker exec chaos-postgres psql -U app -d app -tAc \"select 1 - count(*) from daily_closing where day = current_date - 1\""   # ADJUST
+    expect: 0
+  # When the job charges or sends something (level 1): one effect per key. Here repeated keys count once, because the new
+  # owner may legitimately repeat the call.
+  # - name: charges applied
+  #   wiremock: {url: http://localhost:8089, method: POST, path: /charges}
+  #   expect: 1                                    # ADJUST: number of rows
