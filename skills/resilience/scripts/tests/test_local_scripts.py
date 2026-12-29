@@ -123,7 +123,15 @@ class LocalScriptsTest(unittest.TestCase):
                 self.assertEqual("down -v" in self.docker_log(), "--fresh" in args)
         self.write(self.log, "")
         self.run_sh("up.sh")
-        self.assertNotIn("app-2", self.docker_log())
+        self.assertNotIn("--wait app app-2", self.docker_log())
+
+    def test_plain_up_removes_the_second_instance(self):
+        self.two_instances()
+        self.assertEqual(self.run_sh("up.sh", FAKE_HEALTH_2="healthy").returncode, 0)
+        self.assertIn("rm -sf app-2", self.docker_log())
+        self.write(self.log, "")
+        self.run_sh("up.sh")
+        self.assertNotIn("app-2", self.docker_log().replace("inspect chaos-app-2", ""))
 
     def test_up_two_with_old_compose(self):
         self.write(os.path.join(self.res, "docker-compose.app.yaml"), "services:\n  app:\n")

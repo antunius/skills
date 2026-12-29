@@ -3,6 +3,7 @@ package com.example.app.job; // ADJUST
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,21 +52,21 @@ public class LeasedJobExample {
         this.duration = duration;
     }
 
-    @Scheduled(cron = "${closing.cron:0 0 3 * * *}")
-    public void closeYesterday() {
-        LocalDate day = jdbc.queryForObject("select current_date - 1", LocalDate.class);
+    /** Every few minutes, not once a night: if the owner dies or the partner fails, the next run closes what is missing. */
+    @Scheduled(cron = "${closing.cron:0 */10 3-23 * * *}")
+    public void closeOpenDays() {
         Optional<Lease> acquired = acquire(JOB);
         if (acquired.isEmpty()) {
             return;                                               // another instance is on it
         }
         Lease lease = acquired.get();
         try {
-            if (closed(day)) {
-                return;                                           // the other instance finished before we acquired it
-            }
-            BigDecimal total = acquirer.settledTotal(day);        // slow, outside a transaction
-            if (!writeIfOwner(lease, () -> save(day, total, lease))) {
-                log.warn("closing of {}: lease {} lost, result discarded", day, lease.token());
+            for (LocalDate day : openDays()) {                    // read after acquiring: the other one may have finished
+                BigDecimal total = acquirer.settledTotal(day);    // slow, outside a transaction
+                if (!writeIfOwner(lease, () -> save(day, total, lease))) {
+                    log.warn("closing of {}: lease {} lost, result discarded", day, lease.token());
+                    return;
+                }
             }
         } finally {
             release(lease);
@@ -104,9 +105,13 @@ public class LeasedJobExample {
         jdbc.update("update job_lease set lease_until = now() where name = ? and token = ?", lease.name(), lease.token());
     }
 
-    private boolean closed(LocalDate day) {
-        return Boolean.TRUE.equals(
-                jdbc.queryForObject("select exists (select 1 from daily_closing where day = ?)", Boolean.class, day));
+    /** ADJUST: how far back. Alert when the oldest open day is more than one day old. */
+    private List<LocalDate> openDays() {
+        return jdbc.queryForList("""
+                select d::date from generate_series(current_date - 7, current_date - 1, interval '1 day') d
+                 where not exists (select 1 from daily_closing c where c.day = d::date)
+                 order by d
+                """, LocalDate.class);
     }
 
     private void save(LocalDate day, BigDecimal total, Lease lease) {

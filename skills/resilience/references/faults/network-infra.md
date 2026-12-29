@@ -10,12 +10,13 @@ Failures that do not belong to a specific dependency, but to the ground the serv
 ```yaml
 instances: 2
 faults:
+  - {type: toxic, proxy: shipping, toxic: latency, attributes: {latency: 300}}      # the cut lands with work in progress
   - type: command                                  # ADJUST: 50 rows due, as in scheduled-job-two-instances.yaml
     run: "docker exec chaos-postgres psql -U app -d app -c \"insert into invoice (id, amount) select 2000 + n, 10 from generate_series(1, 50) n\""
-  - type: command
+  - type: command                                  # cuts only once chaos-app-2 owns rows; if it never does, INCONCLUSIVE
     when: during
-    delay_s: 2
-    run: "docker network disconnect resilience-isolated chaos-app-2"
+    delay_s: 0
+    run: "o=$(docker inspect -f '{{.Config.Hostname}}' chaos-app-2); for i in $(seq 60); do n=$(docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from invoice where owner = '$o' and status = 'DUE' and lease_until > now()\"); if [ \"$n\" -gt 0 ]; then docker network disconnect resilience-isolated chaos-app-2; exit; fi; sleep 0.3; done; exit 1"
     undo: "docker network connect resilience-isolated chaos-app-2"
 hold_s: 90                                         # > lease of the rows the isolated instance had claimed
 invariants:

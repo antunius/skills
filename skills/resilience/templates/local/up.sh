@@ -31,6 +31,12 @@ fi
 compose config --quiet
 if [ "$fresh" -eq 1 ]; then ./down.sh; fi
 
+# Without --two, a second instance left from before would go on running the OLD code next to the new one.
+if [ "${#apps[@]}" -eq 1 ] && docker inspect chaos-app-2 >/dev/null 2>&1; then
+  echo "removing chaos-app-2 (use --two to keep two instances)"
+  compose --profile two rm -sf app-2
+fi
+
 # Topics exist before the app starts: a consumer subscribed to a missing topic may take minutes to notice it.
 if [ -f topics.txt ]; then
   topics="$(sed 's/#.*//' topics.txt | awk 'NF {print $1, ($2 ? $2 : 1)}')"

@@ -7,6 +7,8 @@ import net.javacrumbs.shedlock.core.LockProvider;
 import net.javacrumbs.shedlock.provider.jdbctemplate.JdbcTemplateLockProvider;
 import net.javacrumbs.shedlock.spring.annotation.EnableSchedulerLock;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -29,6 +31,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 @Component
 public class ShedLockJobExample {
+
+    private static final Logger log = LoggerFactory.getLogger(ShedLockJobExample.class);
 
     @Configuration
     @EnableSchedulerLock(defaultLockAtMostFor = "10m")
@@ -63,7 +67,15 @@ public class ShedLockJobExample {
         List<Due> due = jdbc.query("select id, amount from invoice where status = 'DUE' order by id",
                 (rs, n) -> new Due(rs.getLong("id"), rs.getBigDecimal("amount")));
         for (Due d : due) {
-            String chargeId = gateway.charge("invoice-" + d.id(), d.amount());        // stable Idempotency-Key
+            String chargeId;
+            try {
+                chargeId = gateway.charge("invoice-" + d.id(), d.amount());           // stable Idempotency-Key
+            } catch (RuntimeException e) {
+                // one bad invoice does not stop the others; it stays DUE for the next run, with the same key.
+                // Alert on invoices DUE for more than one run: here nothing gives up by itself
+                log.error("invoice {}: charge failed", d.id(), e);
+                continue;
+            }
             tx.executeWithoutResult(s -> {
                 if (jdbc.update("update invoice set status = 'PAID' where id = ? and status = 'DUE'", d.id()) == 1) {
                     jdbc.update("insert into ledger_entry (invoice_id, amount, charge_id) values (?, ?, ?)",

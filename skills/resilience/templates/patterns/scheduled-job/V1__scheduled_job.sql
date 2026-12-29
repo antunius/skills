@@ -22,7 +22,7 @@ alter table invoice
     add column owner           varchar(100),                    -- host name of who claimed it, to investigate
     add column claim_token     uuid,                            -- new on every claim; every write checks it
     add column lease_until     timestamptz,                     -- past it, another instance may claim the row
-    add column attempts        integer     not null default 0,  -- counted on the claim: a crash also counts
+    add column attempts        integer     not null default 0,  -- counted right before each charge: a crash also counts
     add column next_attempt_at timestamptz not null default now(),
     add column last_error      text;
 
