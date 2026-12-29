@@ -75,8 +75,8 @@ Commented base configuration in `templates/resilience4j.application.yaml`. Usage
 class ShippingService {
     private final RestClient shipping;
 
-    @Retry(name = "shipping")
-    @CircuitBreaker(name = "shipping", fallbackMethod = "estimatedShipping")
+    @Retry(name = "shipping", fallbackMethod = "estimatedShipping")   // outermost layer: only after the attempts
+    @CircuitBreaker(name = "shipping")
     @Bulkhead(name = "shipping")
     public Quote quote(Order p) {
         return shipping.post().uri("/quotes").body(p).retrieve().body(Quote.class);
@@ -89,6 +89,7 @@ class ShippingService {
 ```
 
 Pitfalls:
+- **Fallback on the inner layer:** with `@Retry` on the method, `fallbackMethod` goes on the `@Retry`. On the `@CircuitBreaker`, the fallback answers first, the retry sees a success and **never tries again**. The exception is a fallback there that takes only `CallNotPermittedException`: other failures still reach the retry. Without `@Retry`, it goes on the `@CircuitBreaker`.
 - **Self-invocation:** calling `this.quote()` from another method of the same class bypasses the proxy — no pattern is applied. Call it from another bean.
 - **Exceptions:** explicit `retry-exceptions` and `record-exceptions` (I/O, 5xx). `ignore-exceptions` for business errors and 4xx (`HttpClientErrorException`), and `CallNotPermittedException` in the retry.
 - **4xx/5xx in RestClient:** `retrieve()` throws `HttpClientErrorException` (4xx) and `HttpServerErrorException` (5xx) — they can be separated by type in the configuration.

@@ -95,5 +95,5 @@ Choose the pattern by the **symptom observed in the experiment**, not from the l
 
 Order of the Resilience4j aspects in Spring Boot (from outside in): **Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( call ) ) ) ) )**. Consequences:
 - Each retry attempt goes through the CB: with the CB open, the retry receives `CallNotPermittedException` — include it in the retry's `ignoreExceptions` so as not to try again against the open circuit.
-- The method's fallback is applied at the outermost layer that declares it.
+- A `fallbackMethod` acts at the layer that declares it, and the layers outside it see a success. With a retry, declare it on the `@Retry`: on the `@CircuitBreaker` it answers the first failure and the retry never happens (unless it takes only `CallNotPermittedException`).
 - Time budget: `maxAttempts × timeout + sum of the backoffs < caller's timeout`.

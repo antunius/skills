@@ -366,6 +366,21 @@ class TestScanFixtures(unittest.TestCase):
         self.java("G.java", 'class G { @CircuitBreaker(name = "x", fallbackMethod = "fb") Quote c() { return null; } }')
         self.assertEqual(self.ids(), [])
 
+    def test_fallback_on_the_retry_covers_the_circuit_breaker(self):
+        """The retry is the outer layer: its fallback also answers for the open circuit."""
+        self.java("G.java", """class G {
+            @Retry(name = "x", fallbackMethod = "fb") @CircuitBreaker(name = "x") Quote c() { return null; } }""")
+        self.assertNotIn("RES-CB-01", self.ids())
+
+    def test_missing_fallback_is_asked_for_on_the_retry(self):
+        """A fallback on the @CircuitBreaker answers before the @Retry sees the failure: the scan must not ask for it."""
+        self.java("G.java", 'class G { @Retry(name = "x") @CircuitBreaker(name = "x") Quote c() { return null; } }')
+        found = [f for f in self.found() if f.id == "RES-CB-01"]
+        self.assertEqual(len(found), 1)
+        self.assertIn("declare it on the @Retry", found[0].message)
+        self.java("G.java", 'class G { @CircuitBreaker(name = "x") Quote c() { return null; } }')
+        self.assertNotIn("@Retry", next(f for f in self.found() if f.id == "RES-CB-01").message)
+
     def test_dual_write_variants(self):
         self.java("S.java", """class S { void f(P p) { jdbcTemplate.update("insert", p.id());
             streamBridge.send("out", p); } }""")

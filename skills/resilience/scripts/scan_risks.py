@@ -727,10 +727,13 @@ class Scanner:
         for src in self.sources:
             for meth in src.methods:
                 cb = meth.annotation("CircuitBreaker")
-                if cb and "fallbackMethod" not in cb:
+                retry = meth.annotation("Retry")
+                if cb and "fallbackMethod" not in cb and "fallbackMethod" not in (retry or ""):
+                    where = ("; declare it on the @Retry, because on the @CircuitBreaker it would answer before the "
+                             "retry sees the failure" if retry else "")
                     self.add("RES-CB-01", LOW, src.rel, meth.line,
                              f"{meth.name}(): @CircuitBreaker without fallbackMethod — decide explicitly what "
-                             "happens with the circuit open (CallNotPermittedException)", "fallback", HIGH)
+                             f"happens with the circuit open (CallNotPermittedException){where}", "fallback", HIGH)
 
     # ---- consistency and messaging
     def r_dual_write(self) -> None:
