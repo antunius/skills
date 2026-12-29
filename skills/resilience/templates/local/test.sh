@@ -90,6 +90,20 @@ if [ "$health" != "healthy" ]; then
   exit 2
 fi
 
+# A scenario with "instances: 2" needs chaos-app-2; in the others it would do work that nobody expects.
+second() { docker inspect -f '{{.State.Health.Status}}' chaos-app-2 2>/dev/null || true; }
+wants_two() { grep -Eq '^instances: *2' "scenarios/$1.yaml"; }
+wrong_instances() { if wants_two "$1"; then [ "$(second)" != "healthy" ]; else [ -n "$(second)" ]; fi; }
+if [ "$reset" -eq 0 ]; then
+  for n in "${names[@]}"; do
+    if wrong_instances "$n"; then
+      state="$(second)"
+      echo "$n needs $(if wants_two "$n"; then echo two instances; else echo one instance; fi) and chaos-app-2 is ${state:-not running}. Run without --no-reset" >&2
+      exit 2
+    fi
+  done
+fi
+
 mkdir -p results
 if [ "$quiet" -eq 1 ]; then printf '%s' "$notes" >"$log"; fi
 say() { if [ "$quiet" -eq 1 ]; then echo "$@" >>"$log"; else echo "$@"; fi; }
@@ -108,9 +122,12 @@ for n in "${names[@]}"; do
   case "$n" in */*) group="${n%%/*}" ;; *) group="" ;; esac
   if [ -n "$group" ] && [ "$group" = "$broken" ]; then continue; fi
   if [ "$group" != "$current" ]; then dirty=1; current="$group"; fi     # the first plain scenario uses what is up
+  if wrong_instances "$n"; then dirty=1; fi
   if [ "$dirty" -eq 1 ] && [ "$reset" -eq 1 ]; then
     say "-- recreating the environment before $n"
-    if ! ./up.sh --fresh >"results/$stamp-up.log" 2>&1 </dev/null; then
+    two=()
+    if wants_two "$n"; then two=(--two); fi
+    if ! ./up.sh --fresh "${two[@]+"${two[@]}"}" >"results/$stamp-up.log" 2>&1 </dev/null; then
       echo "Could not recreate the environment. See resilience/results/$stamp-up.log" >&2
       exit 2
     fi

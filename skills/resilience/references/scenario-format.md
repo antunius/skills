@@ -7,6 +7,7 @@ Everything the runner accepts. There is no need to read `chaos.py`: `chaos.py sc
 | `name`, `description` | the same name as the file |
 | `maturity` | `L1`, `L2` (local only), `L3`, `L4` (require `blast_radius`) |
 | `target` | base URL of the app |
+| `instances` | `1` (default) or `2`: also needs `chaos-app-2` healthy (`up.sh --two`; `test.sh` starts it by itself) |
 | `hypothesis` | what must happen, with a number |
 | `abort` | `max_error_rate` and/or `max_p99_ms`; `min_requests` (default 20) before it counts |
 | `steady_state` | `max_error_rate`, `max_p99_ms`: measured without the failure; outside it, nothing is injected |

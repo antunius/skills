@@ -17,7 +17,7 @@
 # addresses and local credentials.
 
 services:
-  app:
+  app: &app
     build:
       context: ..
       dockerfile: resilience/Dockerfile.chaos     # ADJUST: the project's Dockerfile, if it already has one
@@ -54,6 +54,18 @@ services:
       toxiproxy: { condition: service_started }
       kafka: { condition: service_started }
     networks: [isolated]
+
+  # Second instance, for the scenarios with "instances: 2" (scheduled jobs, locks): ./resilience/up.sh --two
+  # Same image and variables as "app". It gets no HTTP load: the "app" proxy only points to the first one.
+  app-2:
+    <<: *app
+    container_name: chaos-app-2
+    profiles: [two]
+    depends_on:                                   # ADJUST: the same as "app", plus "app" itself, which creates the schema
+      postgres: { condition: service_healthy }
+      toxiproxy: { condition: service_started }
+      kafka: { condition: service_started }
+      app: { condition: service_healthy }
 
   toxiproxy:                                      # merged into the service of the base compose
     ports:

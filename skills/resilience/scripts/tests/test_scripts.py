@@ -1038,6 +1038,24 @@ class TestValidate(unittest.TestCase):
         self.assertTrue(any("outside localhost" in p for p in chaos.validate(remote)))
         self.assertEqual(chaos.validate(dict(remote, maturity="L3", blast_radius="staging, 50 req")), [])
 
+    def test_instances_field(self):
+        base = {"name": "x", "maturity": "L2", "target": "http://localhost:1", "hypothesis": "p99 < 10 ms",
+                "abort": {"max_error_rate": 0.5}, "assertions": {"max_p99_ms": 10}}
+        self.assertEqual(chaos.validate(dict(base, instances=2)), [])
+        for bad in (0, 3, "2", True):
+            with self.subTest(bad=bad):
+                self.assertIn("instances must be 1 or 2", chaos.validate(dict(base, instances=bad)))
+
+    def test_second_instance_must_be_healthy(self):
+        with mock.patch.object(chaos, "run_cmd", side_effect=AssertionError("docker was called")):
+            self.assertIsNone(chaos.missing_instance({}))
+        with mock.patch.object(chaos, "run_cmd", return_value="healthy\n"):
+            self.assertIsNone(chaos.missing_instance({"instances": 2}))
+        with mock.patch.object(chaos, "run_cmd", return_value="starting\n"):
+            self.assertIn("up.sh --two", chaos.missing_instance({"instances": 2}))
+        with mock.patch.object(chaos, "run_cmd", side_effect=RuntimeError("No such object")):
+            self.assertIn("up.sh --two", chaos.missing_instance({"instances": 2}))
+
     def test_fault_and_invariant_shapes(self):
         scn = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "error < 1%",
                "abort": {"max_error_rate": 0.5},
@@ -1145,6 +1163,19 @@ LATENCY_FAULT = """faults:
 
 
 class TestChaosRun(ChaosRunBase):
+    def test_no_go_without_the_second_instance(self):
+        path = self.scenario("""hypothesis: "error < 1%"
+instances: 2
+abort: {max_error_rate: 0.5}
+invariants:
+  - {name: i, command: "echo 1", expect: 1}
+""")
+        with mock.patch.object(chaos, "missing_instance", return_value="needs two instances"):
+            code, out = self.run_scn(path)
+            self.assertEqual(code, 2, out)
+            self.assertIn("needs two instances", out)
+            self.assertEqual(self.run_scn(path, "--dry-run")[0], 0)
+
     def test_confirmed(self):
         path = self.scenario('hypothesis: "With shipping at +150 ms, GET /shipping responds p99 < 2000 ms"\n'
                              "steady_state: {max_error_rate: 0.01, max_p99_ms: 120}\n"
