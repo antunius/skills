@@ -34,7 +34,7 @@ ALL_RULES = {
     "RES-HTTP-01", "RES-HTTP-02", "RES-RETRY-01", "RES-RETRY-02", "RES-CB-01", "RES-CONS-01", "RES-CONS-02",
     "RES-CONS-03", "RES-CONS-04", "RES-CONS-05", "RES-CONS-06", "RES-CONS-07", "RES-CONS-08", "RES-MSG-01",
     "RES-MSG-02", "RES-MSG-03", "RES-BIZ-01", "RES-BIZ-02", "RES-BIZ-03", "RES-LIFE-01", "RES-LIFE-02",
-    "RES-DB-01", "RES-DB-02", "RES-CACHE-01", "RES-KAFKA-01",
+    "RES-DB-01", "RES-DB-02", "RES-CACHE-01", "RES-KAFKA-01", "RES-JOB-01",
 }
 
 
@@ -169,6 +169,9 @@ class TestScanSampleRepo(unittest.TestCase):
         self.assertRule("RES-CONS-04", "CheckoutService.java", "medium")
         self.assertRule("RES-CONS-05", "CheckoutService.java", "high")
         self.assertRule("RES-CONS-06", "ShipmentListener.java", "high")
+
+    def test_scheduled_job(self):
+        self.assertRule("RES-JOB-01", "BillingJob.java", "medium")
 
     def test_business_rules(self):
         self.assertRule("RES-BIZ-01", "OrderController.java", "medium")
@@ -641,6 +644,60 @@ class B {}""")
         self.assertEqual([f.id for f in self.found() if f.id.startswith("RES-CONS")], ["RES-CONS-05"])
         self.java("S.java", code % "return Receipt.pending(o.id());")
         self.assertEqual([f for f in self.found() if f.id.startswith("RES-CONS")], [])
+
+    # ---- scheduled jobs (RES-JOB-01)
+    JOB = """class J { private final PaymentClient payment; private final InvoiceRepository invoices;
+        private final JdbcTemplate jdbc; private final JavaMailSender mail; private final LockingTaskExecutor executor;
+        @Scheduled(cron = "0 0 2 * * *") %s void run() { %s } }"""
+
+    def jobs(self, body: str, header: str = "") -> List[str]:
+        self.clients()
+        self.java("J.java", self.JOB % (header, body))
+        return [f.severity for f in self.found() if f.id == "RES-JOB-01"]
+
+    def test_job_without_protection(self):
+        for body, expected in (
+                ("payment.charge(1L);", ["medium"]), ("mail.send(m);", ["medium"]),
+                ('kafkaTemplate.send("t", e);', ["medium"]), ("payment.charge(1L); // ShedLock would help", ["medium"]),
+                ("invoices.save(i);", ["low"]), ('jdbc.update("insert into report values (1)");', ["low"]),
+                ('jdbc.update("""\n    insert into report values (1)""");', ["low"]),
+                ('jdbc.update("delete from token where expired");', []), ('jdbc.update("update t set x = 1");', []),
+                ("invoices.deleteExpired();", []), ("invoices.findAll();", [])):
+            with self.subTest(body=body):
+                self.assertEqual(self.jobs(body), expected)
+
+    def test_job_protections(self):
+        for header, body in (
+                ('@SchedulerLock(name = "j")', ""),
+                ("", 'jdbc.query("select id from invoice for update skip locked", m);'),
+                ("", 'jdbc.query("select pg_try_advisory_xact_lock(1)", m);'),
+                ("", "executor.executeWithLock(r, c);"),
+                ("", 'jdbc.update("update job_lease set lease_until = now() where token = ?", t);')):
+            with self.subTest(header=header, body=body):
+                self.assertEqual(self.jobs(body + " payment.charge(1L);", header), [])
+
+    def test_lock_on_one_job_does_not_cover_the_other(self):
+        self.clients()
+        self.java("J.java", """class J { private final PaymentClient payment;
+            @Scheduled(fixedDelay = 1) @SchedulerLock(name = "a") void a() { payment.charge(1L); }
+            @Scheduled(fixedDelay = 1) void b() { payment.charge(2L); } }""")
+        self.assertEqual([f.message.split("(")[0] for f in self.found() if f.id == "RES-JOB-01"], ["b"])
+
+    def test_job_reaches_the_effect_through_a_service(self):
+        self.clients()
+        self.java("B.java", "class B { private final PaymentClient payment; void bill() { payment.charge(1L); } }")
+        self.java("J.java", "class J { private final B b; @Scheduled(fixedDelay = 1) void run() { b.bill(); } }")
+        self.assertEqual([f.file.split("/")[-1] for f in self.found() if f.id == "RES-JOB-01"], ["J.java"])
+
+    def test_kotlin_job(self):
+        self.clients()
+        self.java("J.kt", """class J(private val payment: PaymentClient) {
+            @Scheduled(fixedDelay = 1) fun run() { payment.charge(1L) } }""")
+        self.assertEqual([f.severity for f in self.found() if f.id == "RES-JOB-01"], ["medium"])
+
+    def test_pattern_templates_have_no_unprotected_job(self):
+        found, _ = scan_risks.scan(os.path.join(TEMPLATES, "patterns"))
+        self.assertEqual([(f.file, f.line) for f in found if f.id == "RES-JOB-01"], [])
 
     def test_flows_cli(self):
         self.java("L.java", """class L { private final ARepository a; private final MongoTemplate mongo;

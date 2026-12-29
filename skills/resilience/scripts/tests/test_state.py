@@ -23,6 +23,7 @@ class StateTest(unittest.TestCase):
         self.repo = os.path.join(tempfile.mkdtemp(), "repo")
         self.addCleanup(shutil.rmtree, os.path.dirname(self.repo))
         shutil.copytree(os.path.join(HERE, "..", "assets", "sample_repo"), self.repo)
+        os.remove(os.path.join(self.repo, SRC, "BillingJob.java"))    # one entry less to account for
 
     def run_cmd(self, cmd, *args, code=None):
         out, err = io.StringIO(), io.StringIO()

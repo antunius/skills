@@ -77,6 +77,8 @@ FIX = {
                "(Error swallowed in the middle of the flow)",
     "background": "Wait for the result and handle the error, or record the step before it runs (outbox) — "
                   "references/faults/consistency.md (Error swallowed in the middle of the flow)",
+    "job": "Claim rows in the database (for update skip locked + lease + key per item), ShedLock or a lease with a token — "
+           "references/faults/coordination.md; templates/patterns/scheduled-job/",
     "acks": "acks=all + enable.idempotence=true in the producer — references/java-spring.md §4",
 }
 
@@ -140,6 +142,11 @@ READ_VERB = re.compile(
 DURABLE_FLOW = re.compile(
     r"\bsaga\w*(?:Repository|Repo|Store|Orchestrator|Manager|Definition)\b|\bio\.temporal\b|\bcamunda\b|"
     r"\borg\.axonframework\b|\bSagaLifecycle\b", re.I)
+# What keeps two instances of a scheduled job from doing the same work (@SchedulerLock is checked on the job itself).
+JOB_COORDINATION = re.compile(
+    r"skip\s+locked|\bexecuteWithLock\s*\(|\bpg_(?:try_)?advisory_\w*lock|\bLockRegistry\b|"
+    r"\bRLock\b|\bInterProcessMutex\b|\b\w*lease_?(?:token|until)\b", re.I)
+INSERTS = re.compile(r"^(?:save|insert|persist|merge)", re.I)
 COMPENSATION = re.compile(r"\bcompensa\w*\s*\(|\bcompensate\w*\s*\(|\bestorn\w*\s*\(|\brefund\w*\s*\(", re.I)
 LOOP = re.compile(r"\bfor\s*\(|\.\s*forEach\s*(?:\(|\{)")
 # Where a step writes: type of the field → store. Types that are not here and end in Client/Gateway count as HTTP.
@@ -583,7 +590,8 @@ class Scanner:
                 self.entities[e.name] = e
             self.repos.update(find_repositories(src))
             self.locked.update(locked_finders(src))
-        for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_multi_store_flow, self.r_listeners,
+        for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_multi_store_flow, self.r_jobs,
+                     self.r_listeners,
                      self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_cache,
                      self.r_kafka_acks):
             rule()
@@ -1169,6 +1177,34 @@ class Scanner:
                      f"midway leaves the previous ones applied{extra}. Test a failure in each step (--flows)", "multi-store", MEDIUM)
         self._swallowed_steps()
         self._ignored_results()
+
+    def r_jobs(self) -> None:
+        """A scheduled job runs on every instance: with an effect and no coordination, each one repeats it."""
+        self._index_types()
+        self._index_stores()
+        self._index_events()
+        by_file = {src.rel: src for src in self.sources}
+
+        def inserts(st: FlowStep) -> bool:
+            if not st.store.startswith("database"):
+                return False
+            statement = "\n".join(without_comments(by_file[st.file].text).split("\n")[st.line - 1:]).split(";", 1)[0]
+            sql = re.search(r"\"\s*(insert|update|delete|merge)\b", statement, re.I)
+            return sql.group(1).lower() in ("insert", "merge") if sql else bool(INSERTS.match(st.label.split(".")[-1]))
+
+        for src in self.sources:
+            for meth in src.methods:
+                if not re.search(r"@Scheduled\b", meth.header) or meth.annotation("SchedulerLock"):
+                    continue
+                steps = self._steps(src, meth)
+                remote = [st for st in steps if st.store in ("http", "messaging", "mail")]
+                first = next(iter(remote or [st for st in steps if inserts(st)]), None)
+                if not first or any(JOB_COORDINATION.search(without_comments(by_file[f].text))
+                                    for f in {src.rel} | {st.file for st in steps}):
+                    continue
+                self.add("RES-JOB-01", MEDIUM if remote else LOW, src.rel, meth.line,
+                         f"{meth.name}(): scheduled job with an effect and nothing that coordinates instances — if more than "
+                         f"one instance runs, each one repeats it ({first.label} [{first.store}])", "job", MEDIUM)
 
     def _ignored_results(self) -> None:
         """The method turns the failure of a write into false/null and the caller does not look at it."""
