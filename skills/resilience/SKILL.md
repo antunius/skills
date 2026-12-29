@@ -1,6 +1,6 @@
 ---
 name: resilience
-description: Injects real failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with the right microservice pattern — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding — proving it with a before/after experiment. Use whenever the user asks "what if this API/database/Kafka/Redis goes down or gets slow?" or "what if one step of the endpoint/consumer fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, liveness/readiness, wants to reproduce an incident, or asks why its audit missed one. Not for logic bugs without failure/concurrency, telemetry or postmortems (use observability), or load testing.
+description: Injects real failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with the right microservice pattern — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding, proven before/after. Use whenever the user asks "what if this API/database/Kafka/Redis goes down or gets slow?" or "what if one step of the endpoint/consumer fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, scheduled job on several replicas, distributed lock, ShedLock, liveness/readiness, wants to reproduce an incident, or asks why its audit missed one. Not for logic bugs without failure/concurrency, telemetry or postmortems (use observability), or load testing.
 ---
 
 # Resilience
@@ -113,6 +113,7 @@ Read the file of the mode before starting: the steps, the deliverable and the ch
 | Kafka/queue: duplicates, ordering, poison, lag, broker down | `references/faults/messaging.md` |
 | Dual write, saga, multi-step endpoint/listener, partial batch, remote call in a transaction | `references/faults/consistency.md` |
 | API idempotency, duplicate request, concurrency, invariants | `references/faults/business-rules.md` |
+| `@Scheduled` job on several replicas, distributed lock, ShedLock, lease that expires | `references/faults/coordination.md` |
 | Redis/cache down, stampede, stale | `references/faults/cache.md` |
 | Dead pod, deploy, OOM, shutdown, probes | `references/faults/instance-lifecycle.md` |
 | Spike, retry storm, cascade | `references/faults/overload.md` |

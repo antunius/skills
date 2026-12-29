@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -240,6 +241,22 @@ class TestMissedFailureEvals(unittest.TestCase):
 
     def test_scan_reports_the_failure_when_somebody_runs_it(self):
         self.assertIn("RES-RETRY-01", self.codes("java-missed-audit-never-ran"))
+
+
+class TestSkillPages(unittest.TestCase):
+    ROOT = os.path.dirname(SCRIPTS)
+
+    def test_skill_description_fits(self):
+        with open(os.path.join(self.ROOT, "SKILL.md"), encoding="utf-8") as fh:
+            description = re.search(r"^description: (.*)$", fh.read(), re.M).group(1)
+        self.assertLessEqual(len(description), 1024)
+        self.assertIn("ShedLock", description)
+
+    def test_fixes_point_to_pages_that_exist(self):
+        for key, text in scan_risks.FIX.items():
+            for path in re.findall(r"(?:references|templates)/[\w./-]+[\w/]", text):
+                with self.subTest(fix=key, path=path):
+                    self.assertTrue(os.path.exists(os.path.join(self.ROOT, path)))
 
 
 class TestScanFixtures(unittest.TestCase):
@@ -682,6 +699,54 @@ class B {}""")
             @Scheduled(fixedDelay = 1) @SchedulerLock(name = "a") void a() { payment.charge(1L); }
             @Scheduled(fixedDelay = 1) void b() { payment.charge(2L); } }""")
         self.assertEqual([f.message.split("(")[0] for f in self.found() if f.id == "RES-JOB-01"], ["b"])
+
+    def test_job_protection_outside_the_job(self):
+        head = "class J { private final PaymentClient payment; %s @Scheduled(fixedDelay = 1) void run() { %s } }"
+        query = '@Query(value = "select * from invoice for update skip locked", nativeQuery = true)'
+        for field, body, files in (
+                ("private final InvoiceRepository repo;", "for (var i : repo.claimDue()) payment.charge(1L);",
+                 {"InvoiceRepository.java": "interface InvoiceRepository extends JpaRepository<Invoice, Long> { %s "
+                                            "List<Invoice> claimDue(); }" % query}),
+                ("private final ClaimDao dao;", "dao.claim().forEach(i -> payment.charge(1L));",
+                 {"ClaimDao.java": 'class ClaimDao { static final String SQL = "select 1 for update skip locked"; '
+                                   "List<Long> claim() { return jdbc.query(SQL, m); } }"}),
+                ("private final B b;", "b.bill();",
+                 {"B.java": 'class B { private final PaymentClient payment; @SchedulerLock(name = "b") '
+                            "void bill() { payment.charge(1L); } }"}),
+                ("private final RedisLockRegistry locks;", 'if (locks.obtain("x").tryLock()) payment.charge(1L);', {}),
+                ("private final RedissonClient redisson;", 'if (redisson.getLock("x").tryLock()) payment.charge(1L);', {}),
+                ("", 'q.setHint("x", LockOptions.SKIP_LOCKED); payment.charge(1L);', {})):
+            with self.subTest(body=body):
+                self.clients()
+                for name, text in files.items():
+                    self.java(name, text)
+                self.java("J.java", head % (field, body))
+                self.assertEqual([f.file for f in self.found() if f.id == "RES-JOB-01"], [])
+
+    def test_job_protection_that_is_not_one(self):
+        self.assertEqual(self.jobs("payment.charge(1L); auth.releaseToken();"), ["medium"])
+        self.clients()
+        self.java("J.java", """class J { private final PaymentClient payment; private final JdbcTemplate jdbc;
+            @Scheduled(fixedDelay = 1) void a() { jdbc.query("select 1 for update skip locked", m); payment.charge(1L); }
+            @Scheduled(fixedDelay = 1) void b() { payment.charge(2L); }
+            // @Scheduled(fixedDelay = 1)
+            void c() { payment.charge(3L); } }""")
+        self.assertEqual([f.message.split("(")[0] for f in self.found() if f.id == "RES-JOB-01"], ["b"])
+
+    def test_job_insert_in_a_constant_and_kotlin_statement(self):
+        self.java("J.java", """class J { private final JdbcTemplate jdbc;
+            static final String ADD = "insert into report values (1)"; static final String DROP = "delete from report";
+            @Scheduled(fixedDelay = 1) void a() { jdbc.update(ADD); }
+            @Scheduled(fixedDelay = 1) void b() { jdbc.update(DROP); } }""")
+        self.java("K.kt", """class K(private val invoices: InvoiceRepository, private val jdbc: JdbcTemplate) {
+            @Scheduled(fixedDelay = 1)
+            fun k() {
+                invoices.save(Invoice())
+                jdbc.update("delete from t")
+            }
+        }""")
+        self.assertEqual(sorted((f.message.split("(")[0], f.severity) for f in self.found() if f.id == "RES-JOB-01"),
+                         [("a", "low"), ("k", "low")])
 
     def test_job_reaches_the_effect_through_a_service(self):
         self.clients()

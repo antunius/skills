@@ -194,6 +194,28 @@ int reserveAtomically(long id, int qty);                 // 0 rows = insufficien
 ```
 Deadlock/serialization failure (`CannotAcquireLockException`, SQLState `40001`/`40P01`): retry of the **whole transaction** (annotation outside `@Transactional`), with a short backoff.
 
+### 7.1 Scheduled job on several instances
+
+Every instance runs every `@Scheduled`. Choice and reasons: `faults/coordination.md`; complete code: `templates/patterns/scheduled-job/`.
+
+```sql
+-- 1. the work divides into rows (default): each instance claims different ones, in one short statement
+update invoice set claim_token = :token, lease_until = now() + interval '60 seconds'
+ where id in (select id from invoice where status = 'DUE' and (lease_until is null or lease_until < now())
+               order by id limit 20 for update skip locked)
+returning id, amount;
+-- before each charge, renew: the lease covers one charge, not the batch. 0 rows = it has another owner, skip it
+update invoice set lease_until = now() + interval '60 seconds', attempts = attempts + 1 where id = :id and claim_token = :token and status = 'DUE';
+-- charge outside the transaction, with Idempotency-Key "invoice-<id>"; record only if the row is still yours
+update invoice set status = 'PAID' where id = :id and claim_token = :token and status = 'DUE';
+```
+```java
+// 2. one block, repeating it is harmless: ShedLock with usingDbTime(). One owner only until lockAtMostFor
+@Scheduled(cron = "0 0 2 * * *")
+@SchedulerLock(name = "report", lockAtMostFor = "30m", lockAtLeastFor = "1m")
+```
+3. One block, and a late owner would overwrite the result: `job_lease` table with a token that grows, checked in the same transaction as each write.
+
 ## 8. Lifecycle
 
 ```yaml

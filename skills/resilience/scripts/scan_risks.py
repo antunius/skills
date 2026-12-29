@@ -144,8 +144,9 @@ DURABLE_FLOW = re.compile(
     r"\borg\.axonframework\b|\bSagaLifecycle\b", re.I)
 # What keeps two instances of a scheduled job from doing the same work (@SchedulerLock is checked on the job itself).
 JOB_COORDINATION = re.compile(
-    r"skip\s+locked|\bexecuteWithLock\s*\(|\bpg_(?:try_)?advisory_\w*lock|\bLockRegistry\b|"
-    r"\bRLock\b|\bInterProcessMutex\b|\b\w*lease_?(?:token|until)\b", re.I)
+    r"skip[\s_]+locked|@SchedulerLock\b|\bexecuteWithLock\s*\(|\bpg_(?:try_)?advisory_\w*lock|\w*LockRegistry\b|"
+    r"\bRLock\b|\bgetLock\s*\(|\bInterProcessMutex\b|\bsetIfAbsent\s*\(|(?:\b|_)lease_?(?:token|until)\b|"
+    r"(?-i:[a-z]Lease(?:Token|Until)\b)", re.I)
 INSERTS = re.compile(r"^(?:save|insert|persist|merge)", re.I)
 COMPENSATION = re.compile(r"\bcompensa\w*\s*\(|\bcompensate\w*\s*\(|\bestorn\w*\s*\(|\brefund\w*\s*\(", re.I)
 LOOP = re.compile(r"\bfor\s*\(|\.\s*forEach\s*(?:\(|\{)")
@@ -1178,6 +1179,32 @@ class Scanner:
         self._swallowed_steps()
         self._ignored_results()
 
+    @staticmethod
+    def _constants(src: SourceFile, code: str) -> str:
+        """Values of the CONSTANTS of the file that the code mentions: that is where the SQL often is."""
+        out = []
+        for name in sorted(set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", code))):
+            m = re.search(r"\b" + name + r"\b(?:\s*:\s*\w+)?\s*=(?!=)", src.masked)
+            if m:
+                stop = re.compile(r"\n\s*(?:@|\}|(?:\w+\s+)*(?:val|var|fun|class|init)\b)" if src.kotlin else ";").search(src.masked, m.end())
+                out.append(without_comments(src.text)[m.end():stop.start() if stop else len(src.text)])
+        return "\n".join(out)
+
+    def _reached_text(self, src: SourceFile, meth: Method, seen: Tuple[int, ...] = ()) -> str:
+        """Code and annotations of the method and of what it calls in the project, reads and repository queries included."""
+        if len(seen) > 6 or id(meth) in seen:
+            return ""
+        body = without_comments(meth.body)
+        parts = [without_comments(meth.header), body, self._constants(src, body)]
+        for _, typ, name, targets in self._callees(src, meth):
+            parts.append(typ or "")
+            parts += [self._reached_text(s, t, seen + (id(meth),)) for s, t in targets]
+            for s in self.types.get(typ or "", []) if not targets else []:      # interface: the query is in the annotation
+                for m in re.finditer(r"\b" + re.escape(name) + r"\s*\(", s.masked):
+                    declaration = without_comments(s.text)[header_start(s.masked, m.start(), 0):m.end()]
+                    parts += [declaration, self._constants(s, declaration)]
+        return "\n".join(parts)
+
     def r_jobs(self) -> None:
         """A scheduled job runs on every instance: with an effect and no coordination, each one repeats it."""
         self._index_types()
@@ -1188,19 +1215,21 @@ class Scanner:
         def inserts(st: FlowStep) -> bool:
             if not st.store.startswith("database"):
                 return False
-            statement = "\n".join(without_comments(by_file[st.file].text).split("\n")[st.line - 1:]).split(";", 1)[0]
-            sql = re.search(r"\"\s*(insert|update|delete|merge)\b", statement, re.I)
-            return sql.group(1).lower() in ("insert", "merge") if sql else bool(INSERTS.match(st.label.split(".")[-1]))
+            source, name = by_file[st.file], st.label.split(".")[-1]
+            line = sum(len(x) for x in source.text.splitlines(True)[:st.line - 1])
+            call = re.compile(r"\b" + re.escape(name) + r"\s*\(").search(source.masked, line)
+            args = without_comments(source.text)[call.end():match_brace(source.masked, call.end() - 1, "(", ")")] if call else ""
+            sql = re.search(r"\"\s*(insert|update|delete|merge)\b", args + self._constants(source, args), re.I)
+            return sql.group(1).lower() in ("insert", "merge") if sql else bool(INSERTS.match(name))
 
         for src in self.sources:
             for meth in src.methods:
-                if not re.search(r"@Scheduled\b", meth.header) or meth.annotation("SchedulerLock"):
+                if not re.search(r"@Scheduled\b", without_comments(meth.header)):
                     continue
                 steps = self._steps(src, meth)
                 remote = [st for st in steps if st.store in ("http", "messaging", "mail")]
                 first = next(iter(remote or [st for st in steps if inserts(st)]), None)
-                if not first or any(JOB_COORDINATION.search(without_comments(by_file[f].text))
-                                    for f in {src.rel} | {st.file for st in steps}):
+                if not first or JOB_COORDINATION.search(self._reached_text(src, meth)):
                     continue
                 self.add("RES-JOB-01", MEDIUM if remote else LOW, src.rel, meth.line,
                          f"{meth.name}(): scheduled job with an effect and nothing that coordinates instances — if more than "
