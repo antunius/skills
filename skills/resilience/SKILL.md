@@ -1,6 +1,6 @@
 ---
 name: resilience
-description: Injects real failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with the right microservice pattern — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding, proven before/after. Use whenever the user asks "what if this API/database/Kafka/Redis goes down or gets slow?" or "what if one step of the endpoint/consumer fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, scheduled job on several replicas, distributed lock, ShedLock, liveness/readiness, wants to reproduce an incident, or asks why its audit missed one. Not for logic bugs without failure/concurrency, telemetry or postmortems (use observability), or load testing.
+description: Injects failures into Java/Spring services (Toxiproxy, WireMock, Chaos Monkey, Docker, Testcontainers) and fixes them with microservice patterns — timeout, retry with backoff, circuit breaker, bulkhead, fallback, idempotency key, inbox, outbox, saga, optimistic lock, graceful shutdown, load shedding, proven before/after. Use whenever the user asks "what if this API/database/Kafka/Redis/MongoDB/Elasticsearch/MySQL/Oracle goes down or gets slow?" or "what if an endpoint/consumer step fails midway?", mentions resilience, chaos engineering, gameday, cascading failure, Resilience4j, Hystrix, rate limit, idempotency, double click, duplicate charge or message, out of order, DLQ/DLT, consumer lag, dual write, partial flow, compensation, race condition, oversell, scheduled job on several replicas, distributed lock, ShedLock, liveness/readiness, wants to reproduce an incident, or asks why its audit missed one. Not for logic bugs without failure/concurrency, load testing, telemetry or postmortems (use observability).
 ---
 
 # Resilience
@@ -75,8 +75,10 @@ Applies to an endpoint, listener or job that changes two or more systems, in any
 | `spring-cloud-starter-netflix-hystrix`, `@HystrixCommand` | Legacy Hystrix (EOL): fix in place; migration only if asked |
 | `RestTemplate`, `RestClient`, `WebClient`, `@FeignClient` | HTTP client: where to configure the timeout (`java-spring.md` §2) |
 | `spring-kafka`, `@KafkaListener`, `KafkaTemplate` | messaging: idempotency, error handler, DLT, commit |
-| `spring-boot-starter-data-jpa`, `@Entity`, `HikariCP` | database: pool, timeouts, `@Version` |
-| `spring-boot-starter-data-redis`, `RedisTemplate`, `@Cacheable` | cache |
+| `spring-boot-starter-data-jpa`, `@Entity`, `HikariCP` | database: pool, timeouts, `@Version`, indexes; the driver or the JDBC URL says which one (PostgreSQL, MySQL/MariaDB, Oracle) |
+| `spring-boot-starter-data-redis`, `RedisTemplate`, `@Cacheable` | cache, lock: timeout, expiration |
+| `spring-boot-starter-data-mongodb`, `MongoRepository`, `MongoTemplate` | MongoDB: indexes that exist, operation timeout |
+| `spring-boot-starter-data-elasticsearch`, `ElasticsearchClient` | Elasticsearch: bulk errors, refresh, wildcards |
 | `chaos-monkey-spring-boot` | in-app injector already available |
 | `testcontainers`, `wiremock` in the pom/gradle | it can be proven in an integration test |
 | `docker-compose*.yml`, `k8s/`, `helm/` | where to run the experiment; probes and shutdown |
@@ -114,7 +116,9 @@ Read the file of the mode before starting: the steps, the deliverable and the ch
 | Dual write, saga, multi-step endpoint/listener, partial batch, remote call in a transaction | `references/faults/consistency.md` |
 | API idempotency, duplicate request, concurrency, invariants | `references/faults/business-rules.md` |
 | `@Scheduled` job on several replicas, distributed lock, ShedLock, lease that expires | `references/faults/coordination.md` |
-| Redis/cache down, stampede, stale | `references/faults/cache.md` |
+| Redis/cache down, stampede, stale, `KEYS`, data or lock without expiration | `references/faults/cache.md` |
+| MongoDB: missing index, `@Indexed` that creates nothing, no timeout | `references/faults/mongodb.md` |
+| Elasticsearch: bulk errors, wildcard, exact filter on text, refresh | `references/faults/elasticsearch.md` |
 | Dead pod, deploy, OOM, shutdown, probes | `references/faults/instance-lifecycle.md` |
 | Spike, retry storm, cascade | `references/faults/overload.md` |
 | Partition, DNS, TLS, missing config, clock | `references/faults/network-infra.md` |

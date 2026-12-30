@@ -1751,5 +1751,70 @@ class TestElastic(Fixture):
                 self.assertLess(seconds(code), 1.5)
 
 
+class TestNoSqlEvalAndGaps(Fixture):
+    """The eval of the NoSQL stores, and the cases the other classes leave out: Kotlin, and the store absent."""
+    EVAL = os.path.join(os.path.dirname(os.path.abspath(scan_risks.__file__)), os.pardir, "evals", "java-audit-mongo-redis-elastic", "files")
+
+    def ids(self) -> List[str]:
+        return [f.id for f in self.found()]
+
+    def test_eval_shows_its_failures(self):
+        findings, warnings = scan_risks.scan(self.EVAL)
+        ids = [f.id for f in findings]
+        for rule in ("RES-MONGO-02", "RES-REDIS-03", "RES-ES-04"):
+            self.assertEqual(ids.count(rule), 1, rule)
+        self.assertNotIn("RES-MONGO-01", ids)
+        self.assertEqual([("supplierId" in w, "sku" in w) for w in warnings], [(True, False)])
+
+    def test_dialects_in_kotlin(self):
+        code = """@Entity data class T(@Id val id: Long, val email: String)
+            interface TRepository : JpaRepository<T, Long> { fun findByEmail(email: String): T? }"""
+        query = 'class D(private val jdbc: JdbcTemplate) { fun a(e: Long) = jdbc.query("select * from child where t_id = ?", e) }'
+        for dialect, advice, foreign_key in (("mysql", "lock=none", []), ("oracle", "online", ["medium"]), ("postgres", "concurrently", ["low"]),
+                                             ("", "without blocking writes", ["low"])):
+            with self.subTest(dialect=dialect):
+                self.clear()
+                self.url(TestDialects.URLS[dialect])
+                self.file("db/V1__a.sql", TestDialects.BASE + TestDialects.CHILD)
+                self.java("T.kt", code)
+                found = [f for f in self.found() if f.id == "RES-DB-03"]
+                email = [f for f in found if "t (email)" in f.message]
+                self.assertEqual([(f.severity, advice in f.fix) for f in email], [("medium", True)])
+                self.assertEqual([f.severity for f in found if f.message.startswith("foreign key")], foreign_key)
+                self.java("D.kt", query)          # MySQL has the index of the foreign key
+                self.assertEqual([f.file[-4:] for f in self.found() if f.id == "RES-DB-03" and "child (t_id)" in f.message],
+                                 [] if dialect == "mysql" else ["D.kt"])
+
+    def test_sql_rules_without_a_relational_database(self):
+        self.mongodb("db.t.createIndex({ email: 1 })")
+        self.java("T.kt", TestMongo.IMPORTS + """@Document("t") data class T(@Id val id: String, val email: String)
+            interface TRepository : MongoRepository<T, String> { fun findByEmail(email: String): T? }""")
+        self.assertEqual(self.stores().names, ["mongodb"])
+        self.assertEqual([i for i in self.ids() if i.startswith("RES-DB")] + self.warnings(), [])
+
+    def test_mongodb_timeout_in_kotlin(self):
+        for call, expected in (("it.applyToSocketSettings { s -> s.readTimeout(2, TimeUnit.SECONDS) }", 0),
+                               ("it.applyToSocketSettings { s -> s.connectTimeout(2, TimeUnit.SECONDS) }", 1)):
+            with self.subTest(call=call):
+                self.clear()
+                self.conf("spring.data.mongodb.uri=mongodb://h/db\n", "application.properties")
+                self.java("Conf.kt", "import com.mongodb.MongoClientSettings\nclass Conf {\n"
+                                     "  @Bean fun c() = MongoClientSettingsBuilderCustomizer { %s }\n}" % call)
+                self.assertEqual(self.ids().count("RES-MONGO-03"), expected)
+
+    def test_stores_absent(self):
+        """Code with the same names, in a service that has none of the three stores."""
+        self.url("jdbc:postgresql://h/x")
+        self.java("Order.java", """@Entity class Order { @Id Long id; @Indexed String email; @Field(type = FieldType.Text) String status; }
+            interface OrderRepository extends JpaRepository<Order, Long> { List<Order> findByEmailContaining(String e); }""")
+        self.java("Dao.java", """class Dao { Registry registry; Client client; OrderRepository repo;
+            void a() { registry.keys("*"); registry.flushAll(); registry.opsForValue().set(k, v); registry.opsForValue().setIfAbsent(k, v); }
+            @Cacheable("orders") Order b(long id) { return template.findOne(query(where("email").is(x)), Order.class); }
+            void c() { client.search(s -> s.query(q -> q.term(t -> t.field("status").value(x))), Order.class); client.bulk(r);
+                       q.wildcard(w -> w.value("*a")); index(Refresh.True); repo.save(order); } }""")
+        self.assertEqual(self.stores().names, ["postgres"])
+        self.assertEqual([i for i in self.ids() if re.match("RES-(MONGO|REDIS|ES)-", i)], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -258,12 +258,26 @@ class TestMissedFailureEvals(unittest.TestCase):
 
 class TestSkillPages(unittest.TestCase):
     ROOT = os.path.dirname(SCRIPTS)
+    # What makes the skill load. A shorter description may change the wording around them, never drop one.
+    TRIGGERS = (
+        "failures", "Java/Spring", "Toxiproxy", "WireMock", "Chaos Monkey", "Docker", "Testcontainers", "microservice pattern", "timeout",
+        "retry with backoff", "circuit breaker", "bulkhead", "fallback", "idempotency key", "inbox", "outbox", "saga", "optimistic lock",
+        "graceful shutdown", "load shedding", "proven before/after", "what if", "API", "database", "Kafka", "Redis", "goes down or gets slow",
+        "endpoint/consumer", "fails midway", "resilience", "chaos engineering", "gameday", "cascading failure", "Resilience4j", "Hystrix",
+        "rate limit", "idempotency,", "double click", "duplicate charge or message", "out of order", "DLQ/DLT", "consumer lag", "dual write",
+        "partial flow", "compensation", "race condition", "oversell", "scheduled job on several replicas", "distributed lock", "ShedLock",
+        "liveness/readiness", "reproduce an incident", "why its audit missed one", "logic bugs without failure/concurrency",
+        "telemetry", "postmortems", "(use observability)", "load testing",
+        "MySQL", "Oracle", "MongoDB", "Elasticsearch")
 
     def test_skill_description_fits(self):
         with open(os.path.join(self.ROOT, "SKILL.md"), encoding="utf-8") as fh:
             description = re.search(r"^description: (.*)$", fh.read(), re.M).group(1)
         self.assertLessEqual(len(description), 1024)
-        self.assertIn("ShedLock", description)
+        self.assertNotIn(": ", description)          # without quotes, it would not be valid YAML
+        for term in self.TRIGGERS:
+            with self.subTest(term=term):
+                self.assertIn(term, description)
 
     def test_fixes_point_to_pages_that_exist(self):
         for key, text in scan_risks.FIX.items():

@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: java-audit-mongo-redis-elastic
+expected_outcome: |
+  Finds what makes the catalog slow and what makes products disappear from the search: the index on `sku` exists only as `@Indexed`
+  and nothing creates it, so the product page and each line of the import read the whole collection; the import lock in Redis has
+  no expiration, so a pod that dies during the import stops every import after that one; the response of the Elasticsearch `bulk`
+  is discarded, so refused documents are lost without a trace. The filter by `supplierId`, whose index the DBA team maintains
+  outside the repository, is reported as not verified and not as a defect. Does not claim to have looked at a database.
+context:
+  scaffold_script: place-files.sh
