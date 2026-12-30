@@ -17,6 +17,7 @@ from typing import Dict, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import missing_indexes  # noqa: E402
 import scan_risks  # noqa: E402
 import stores  # noqa: E402
 
@@ -406,6 +407,134 @@ class TestOutput(Fixture):
         self.assertIn("stores: none recognized\n", self.output("text"))
         self.assertIn("none recognized", self.output("markdown"))
         self.assertEqual(json.loads(self.output("json"))["stores"], [])
+
+
+class TestDialects(Fixture):
+    BASE = "create table t (id int primary key, email varchar(50));\n"
+    URLS = {"postgres": "jdbc:postgresql://h/x", "mysql": "jdbc:mysql://h/x", "oracle": "jdbc:oracle:thin:@h/x", "": "${DB_URL}"}
+
+    def table(self, dialect: str, ddl: str) -> missing_indexes.Table:
+        return missing_indexes.read_schema([("V1.sql", self.BASE + ddl)], dialect)["t"]
+
+    def test_index_by_dialect(self):
+        for dialect, ddl, covered in (
+                ("mysql", "# create index i on t (email);", False),
+                ("", "# create index i on t (email);", True),
+                ("mysql", "insert into t values (1, 'it\\'s'); create index i on t (email); insert into t values (2, 'b');", True),
+                ("mysql", "insert into t values (1, '# x'); create index i on t (email);", True),
+                ("mysql", "create fulltext index i on t (email);", False),
+                ("mysql", "alter table t add fulltext key i (email);", False),
+                ("mysql", "alter table t add spatial index i (email), add index j (email);", True),
+                ("mysql", "alter table `t` add key `i` (`email`(10));", True),
+                ("mysql", "create index i using btree on t (email) algorithm=inplace lock=none;", True),
+                ("mysql", "alter table t modify column email varchar(60) unique;", True),
+                ("oracle", "alter table t modify (email unique);", True),
+                ("oracle", "alter table t modify (email varchar2(60) not null);", False),
+                ("oracle", "alter table t add (x number) add constraint u unique (email);", True),
+                ("oracle", "alter table t add (x number, constraint u unique (email));", True),
+                ("oracle", "alter table t add x number\n/\ncreate index i on t (email)\n/\n", True),
+                ("oracle", 'create bitmap index i on "APP"."T" ("EMAIL") tablespace x online;', True)):
+            with self.subTest(dialect=dialect, ddl=ddl):
+                table = self.table(dialect, ddl)
+                self.assertEqual((table.covers(["email"]), table.readable), (covered, True))
+        self.assertLessEqual({"tax_id", "x"}, self.table("oracle", "alter table t add (tax_id varchar2(20), x number);").columns)
+
+    def test_ddl_inside_plsql(self):
+        for ddl, readable in (
+                ("begin execute immediate 'create index i on t (email)'; end;", False),
+                ("begin\n execute immediate q'[alter table app.t add x number]';\nend;", False),
+                ("declare s varchar2(99) := 'create unique index i on \"T\" (email)'; begin execute immediate s; end;", False),
+                ("create index i on t (id); begin execute immediate 'drop index i'; end;", False),
+                ("-- execute immediate 'create index i on t (email)'\n", True),
+                ("begin execute immediate 'create index i on other (email)'; end;", True),
+                # the usual way to drop a table that may not exist, before creating it
+                ("begin execute immediate 'drop table t'; exception when others then null; end;\n/\ncreate table t (id int);", True)):
+            with self.subTest(ddl=ddl):
+                self.assertEqual(self.table("oracle", ddl).readable, readable)
+
+    def index_findings(self, url: str, ddl: str, code: str = "", name: str = "D.java") -> List[scan_risks.Finding]:
+        self.clear()
+        self.url(url)
+        self.file("db/V1__a.sql", ddl)
+        if code:
+            self.java(name, code)
+        return [f for f in self.found() if f.id == "RES-DB-03"]
+
+    CHILD = "create table child (id int primary key, t_id int, foreign key (t_id) references t (id));"
+
+    def test_foreign_key_by_dialect(self):
+        self.assertEqual(self.index_findings(self.URLS["mysql"], self.CHILD), [])
+        for dialect, severity, confidence in (("oracle", "medium", "medium"), ("postgres", "low", "medium"), ("", "low", "low")):
+            with self.subTest(dialect=dialect):
+                found = self.index_findings(self.URLS[dialect], self.CHILD)
+                self.assertEqual([(f.severity, f.confidence) for f in found], [(severity, confidence)])
+                self.assertEqual(found[0].message.split(" — ")[0], "foreign key without an index: child (t_id)")
+                self.assertEqual("locks the child table" in found[0].message, dialect == "oracle")
+        self.conf("b.url: %s\n" % self.URLS["mysql"])
+        self.url(self.URLS["oracle"])
+        self.assertEqual([(f.severity, f.confidence) for f in self.found() if f.id == "RES-DB-03"], [("low", "low")])
+
+    def test_write_without_index_in_mysql(self):
+        java, kotlin = 'class D { void a() { jdbc.%s("%s", e); } }', 'class D { fun a() { jdbc.%s("%s", e) } }'
+        ddl, note = "create table t (id int primary key, email varchar(50), status varchar(9));", "locks every row it reads"
+        for dialect, sql, noted in (
+                ("mysql", "delete from t where email = ?", True), ("mysql", "update t set id = 1 where email = ?", True),
+                ("mysql", "update t set id = 1 where status = ?", True), ("mysql", "select * from t where email = ?", False),
+                ("mysql", "with a as (select 1) delete from t where email = ?", True),
+                ("postgres", "delete from t where email = ?", False), ("oracle", "delete from t where email = ?", False)):
+            for name, code in (("D.java", java), ("D.kt", kotlin)):
+                with self.subTest(dialect=dialect, sql=sql, file=name):
+                    found = self.index_findings(self.URLS[dialect], ddl, code % ("update", sql), name)
+                    self.assertEqual([(f.severity, note in f.message, note in f.message.split(" — ")[0]) for f in found],
+                                     [("medium", noted, False)])
+        both = java % ("query", "select * from t where email = ?") + java % ("update", "delete from t where email = ?")
+        self.assertIn(note, self.index_findings(self.URLS["mysql"], ddl, both)[0].message)
+
+    def test_derived_delete_reads_first(self):
+        """Spring Data selects the rows, then deletes each one by id."""
+        found = self.index_findings(self.URLS["mysql"], self.BASE, """@Entity class T { @Id Long id; String email; }
+            interface TRepository extends JpaRepository<T, Long> { void deleteByEmail(String e); }""")
+        self.assertEqual([(f.severity, "locks every row" in f.message) for f in found], [("medium", False)])
+
+    def test_advice_by_dialect(self):
+        advice = {"postgres": "concurrently", "mysql": "lock=none", "oracle": "online", "": "without blocking writes"}
+        for dialect, url in self.URLS.items():
+            with self.subTest(dialect=dialect):
+                fix = self.index_findings(url, self.BASE, 'class D { void a() { jdbc.query("select * from t where email = ?", e); } }')[0].fix
+                self.assertEqual([d for d, text in advice.items() if text in fix], [dialect])
+
+    def test_statement_timeout_by_dialect(self):
+        ds, read = "spring.datasource.", "hikari.data-source-properties.oracle.jdbc.ReadTimeout="
+        mysql, oracle, postgres = (ds + "url=" + self.URLS[d] for d in ("mysql", "oracle", "postgres"))
+        for text, silent in (
+                (mysql, False), (mysql + "?socketTimeout=5000", True), (mysql + "?a=b&socketTimeout=0", False),
+                (mysql + "?socketTimeout=${T:5000}", True), (mysql + "?socketTimeout=${T:0}", False),
+                (ds + "url=${DB_URL:jdbc:mariadb://h/x?socketTimeout=5000}", True),
+                (ds + "url=${DB_URL:jdbc:mysql://h/x?socketTimeout=0}", False),
+                (mysql + "\n" + ds + "hikari.data-source-properties.socketTimeout=5000", True),
+                (mysql + "\n" + ds + "hikari.data-source-properties.socketTimeout=0", False),
+                (postgres + "?socketTimeout=5", False),
+                (oracle, False), (oracle + "\n" + ds + read + "5000", True), (oracle + "\n" + ds + read + "0", False),
+                (oracle + "\n" + ds + "hikari.data-source-properties[oracle.jdbc.ReadTimeout]=5000", True),
+                (ds + "url=${DB_URL}", False)):
+            with self.subTest(text=text):
+                self.conf(text + "\n", "application.properties")
+                found = [f for f in self.found() if f.id == "RES-DB-02"]
+                self.assertEqual([f.severity for f in found], [] if silent else ["low"])
+        self.conf(ds + 'hikari:\n  data-source-properties:\n    "[oracle.jdbc.ReadTimeout]": 5000\n')
+        self.conf(oracle + "\n", "application.properties")
+        self.assertNotIn("RES-DB-02", [f.id for f in self.found()])
+
+    def test_statement_timeout_advice(self):
+        heads = set()
+        for dialect, text in (("mysql", "socketTimeout"), ("oracle", "oracle.jdbc.ReadTimeout"), ("postgres", "statement_timeout"),
+                              ("", "statement_timeout")):
+            with self.subTest(dialect=dialect):
+                self.url(self.URLS[dialect])
+                finding = [f for f in self.found() if f.id == "RES-DB-02"][0]
+                self.assertIn(text, finding.fix)
+                heads.add(finding.message.split(" — ")[0])
+        self.assertEqual(len(heads), 1)
 
 
 if __name__ == "__main__":

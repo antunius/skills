@@ -5,7 +5,8 @@ Hibernate creates the schema (ddl-auto create/create-drop/update): with Flyway o
 Queries: derived methods of Spring Data repositories, and SQL/JPQL in string literals (@Query, JdbcTemplate).
 
 It stays silent about what it cannot read: a column it does not find in the table, a query built with variables,
-criteria/QueryDSL. A queried table whose DDL is not in the repository is listed as not verified.
+criteria/QueryDSL. A queried table whose DDL is not in the repository, or runs inside PL/SQL, is listed as not verified.
+The syntax of every dialect is read in any project, except for what means something else in another one (`#` in MySQL).
 An index counts when its first column is in the filter, or when it is partial and its columns and predicate hold the
 whole filter. Whether the query implies the predicate of a partial index is not checked.
 """
@@ -20,15 +21,24 @@ from stores import entity_source, is_entity, repo_key
 
 NAME = r"[\w.\"`\[\]]+"
 COMMENTS = re.compile(r"('(?:''|[^'])*')|--[^\n]*|/\*.*?\*/", re.S)
+MYSQL_COMMENTS = re.compile(r"('(?:''|\\.|[^'\\])*')|--[^\n]*|#[^\n]*|/\*.*?\*/", re.S)
 DDL = re.compile(
     r"\bcreate\s+(?:\w+\s+){0,2}?table\s+(?:if\s+not\s+exists\s+)?(?P<table>%(n)s)\s*(?=\()|"
-    r"\bcreate\s+(?:\w+\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(?:(?!on\s)(?P<index>%(n)s)\s+)?"
-    r"on\s+(?:only\s+)?(?P<on>%(n)s)\s*(?:using\s+\w+\s*)?(?=\()|"
-    r"\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?P<alter>%(n)s)\s+(?P<actions>[^;]*)|"
+    r"\bcreate\s+(?:(?P<kind>\w+)\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(?:(?!on\s)(?P<index>%(n)s)\s+)?"
+    r"(?:using\s+\w+\s+)?on\s+(?:only\s+)?(?P<on>%(n)s)\s*(?:using\s+\w+\s*)?(?=\()|"
+    r"\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?P<alter>%(n)s)\s+(?P<actions>(?:(?!\n[ \t]*/[ \t]*(?:\n|$))[^;])*)|"
     r"\bdrop\s+index\s+(?:concurrently\s+)?(?:if\s+exists\s+)?(?P<dropindex>%(n)s)|"
     r"\bdrop\s+table\s+(?:if\s+exists\s+)?(?P<droptable>%(n)s)" % {"n": NAME}, re.I)
+# What a string that PL/SQL executes does to a table or an index.
+DYNAMIC_DDL = re.compile(
+    r"^\W*(?:(?:(?P<drop>drop)|create|alter)\s+(?:\w+\s+){0,3}?table\s+(?:if\s+(?:not\s+)?exists\s+)?(?P<table>%(n)s)|"
+    r"create\s+(?:\w+\s+)?index\s+(?:if\s+not\s+exists\s+)?%(n)s\s+on\s+(?P<on>%(n)s)|"
+    r"(?:drop|alter)\s+index\s+(?:if\s+exists\s+)?(?P<index>%(n)s))" % {"n": NAME}, re.I)
+# Oracle takes several clauses without a comma: `add (...) modify (...) add constraint ...`.
+ACTION = r",|(?=\b(?:(?:add|modify)\s*\(|add\s+constraint\b))"
+NOT_FOR_FILTERS = ("fulltext", "spatial")
 TABLE_KEY = re.compile(
-    r"^(?:constraint\s+(?P<name>%s)\s+)?(?:primary\s+key|unique(?:\s+(?:key|index))?|(?:fulltext\s+|spatial\s+)?(?:key|index))"
+    r"^(?:constraint\s+(?P<name>%s)\s+)?(?:primary\s+key|unique(?:\s+(?:key|index))?|(?:(?P<kind>fulltext|spatial)\s+)?(?:key|index))"
     r"\s*(?P<key>(?!\()%s)?\s*(?:using\s+\w+\s*)?(?=\()" % (NAME, NAME), re.I)
 FOREIGN_KEY = re.compile(r"^(?:constraint\s+%s\s+)?foreign\s+key\s*(?:%s\s*)?\(\s*(%s)" % (NAME, NAME, NAME), re.I)
 NOT_A_COLUMN = re.compile(r"^(?:constraint|check|exclude|like|period|partition)\b", re.I)
@@ -90,6 +100,7 @@ class Missing:
     foreign_key: bool = False
     annotated: bool = False                # the entity declares the index, and nothing creates it
     others: int = 0                        # other queries with the same filter
+    write: bool = False                    # one of them is an update or a delete
 
 
 def ident(raw: str) -> str:
@@ -104,7 +115,7 @@ def split_top(text: str, sep: str = r",") -> List[str]:
     """Splits by `sep` outside parentheses."""
     out, depth, last = [], 0, 0
     for m in re.finditer(r"[()]|" + sep, text, re.I):
-        if m.group(0) in "()":
+        if m.group(0) in ("(", ")"):
             depth += 1 if m.group(0) == "(" else -1
         elif depth == 0:
             out.append(text[last:m.start()])
@@ -124,9 +135,22 @@ def first_key(inside: str) -> str:
 # --------------------------------------------------------------------------- schema
 
 
-def _clean(sql: str) -> str:
-    """Without comments and without the content of strings; positions kept."""
-    return COMMENTS.sub(lambda m: re.sub(r"[^\n']", " ", m.group(0)) if m.group(1) else re.sub(r"[^\n]", " ", m.group(0)), sql)
+def _clean(sql: str, dialect: str, strings: bool = False) -> str:
+    """Without comments and, unless `strings`, without the content of strings; positions kept."""
+    def blank(m: Any) -> str:
+        if m.group(1):
+            return m.group(0) if strings else re.sub(r"[^\n']", " ", m.group(0))
+        return re.sub(r"[^\n]", " ", m.group(0))
+    return (MYSQL_COMMENTS if dialect == "mysql" else COMMENTS).sub(blank, sql)
+
+
+def _dynamic_ddl(sql: str, dialect: str) -> List[Any]:
+    """DDL in strings of a file that has `execute immediate`. Whether and when it runs is not known."""
+    text = _clean(sql, dialect, strings=True)
+    if not re.search(r"\bexecute\s+immediate\b", _clean(sql, dialect), re.I):
+        return []
+    literals = (m for m in (MYSQL_COMMENTS if dialect == "mysql" else COMMENTS).finditer(text) if m.group(1))
+    return [(m.start(), ddl) for m in literals for ddl in [DYNAMIC_DDL.match(m.group(1))] if ddl]
 
 
 def _item(table: Table, item: str, file: str, line: int) -> None:
@@ -134,6 +158,8 @@ def _item(table: Table, item: str, file: str, line: int) -> None:
     item = item.strip()
     key = TABLE_KEY.match(item)
     if key:
+        if (key.group("kind") or "").lower() in NOT_FOR_FILTERS:
+            return
         inside = item[key.end() + 1:match_brace(item, key.end(), "(", ")")]
         table.indexes.append((ident(key.group("name") or key.group("key") or ""), first_key(inside)))
         return
@@ -152,21 +178,42 @@ def _item(table: Table, item: str, file: str, line: int) -> None:
         table.foreign_keys[name] = (file, line)
 
 
-def read_schema(files: List[Tuple[str, str]]) -> Dict[str, Table]:
+def _not_verified(tables: Dict[str, Table], gone: Set[str], ddl: Any) -> None:
+    """The tables a DDL inside PL/SQL names are no longer readable."""
+    if ddl.group("index"):
+        for table in tables.values():
+            table.readable &= ident(ddl.group("index")) not in {name for name, _ in table.indexes}
+        return
+    name = ident(ddl.group("table") or ddl.group("on"))
+    tables.setdefault(name, Table()).readable = False
+    if ddl.group("drop"):
+        gone.add(name)
+
+
+def read_schema(files: List[Tuple[str, str]], dialect: str = "") -> Dict[str, Table]:
     """Tables after applying every .sql file, V2 before V10."""
     tables: Dict[str, Table] = {}
+    gone: Set[str] = set()                 # inside PL/SQL: a plain `create table` afterwards starts from zero
     natural = lambda f: [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.findall(r"\d+|\D+", f[0])]  # noqa: E731
     for file, raw in sorted(files, key=natural):
-        sql = _clean(raw)
+        sql = _clean(raw, dialect)
+        dynamic = _dynamic_ddl(raw, dialect)
         for m in DDL.finditer(sql):
+            while dynamic and dynamic[0][0] < m.start():
+                _not_verified(tables, gone, dynamic.pop(0)[1])
             line = sql.count("\n", 0, m.start()) + 1
             if m.group("table"):
+                if ident(m.group("table")) in gone:
+                    gone.remove(ident(m.group("table")))
+                    tables.pop(ident(m.group("table")), None)
                 table = tables.setdefault(ident(m.group("table")), Table())
                 at = m.end() + 1
                 for item in split_top(sql[at:match_brace(sql, m.end(), "(", ")")]):
                     _item(table, item, file, sql.count("\n", 0, at + len(item) - len(item.lstrip())) + 1)
                     at += len(item) + 1
             elif m.group("on"):
+                if (m.group("kind") or "").lower() in NOT_FOR_FILTERS:
+                    continue
                 close = match_brace(sql, m.end(), "(", ")")
                 table, name, first = tables.setdefault(ident(m.group("on")), Table()), ident(m.group("index") or ""), first_key(sql[m.end() + 1:close])
                 table.indexes.append((name, first))
@@ -175,11 +222,16 @@ def read_schema(files: List[Tuple[str, str]]) -> Dict[str, Table]:
                     table.partial.append((name, {first} | set(re.findall(r"\w+", predicate.group(1).lower()))))
             elif m.group("alter"):
                 table = tables.setdefault(ident(m.group("alter")), Table())
-                for action in split_top(m.group("actions")):
+                for action in split_top(m.group("actions"), ACTION):
+                    several = re.match(r"^\s*(?:add|modify)\s*(?=\()", action, re.I)
+                    modified = re.match(r"^\s*modify\s+(.*)$", action, re.I | re.S)
                     added = re.match(r"^\s*add\s+(.*)$", action, re.I | re.S)
                     dropped = re.match(r"^\s*drop\s+(?:constraint|index|key)\s+(?:if\s+exists\s+)?(%s)" % NAME, action, re.I)
-                    if added:
-                        _item(table, added.group(1), file, line)
+                    if several:
+                        for item in split_top(action[several.end() + 1:match_brace(action, several.end(), "(", ")")]):
+                            _item(table, item, file, line)
+                    elif added or modified:
+                        _item(table, (added or modified).group(1), file, line)
                     elif dropped:
                         table.drop(ident(dropped.group(1)))
                     elif re.match(r"^\s*rename\b", action, re.I):
@@ -189,6 +241,9 @@ def read_schema(files: List[Tuple[str, str]]) -> Dict[str, Table]:
                     table.drop(ident(m.group("dropindex")))
             else:
                 tables.pop(ident(m.group("droptable")), None)
+                gone.discard(ident(m.group("droptable")))
+        for _, ddl in dynamic:
+            _not_verified(tables, gone, ddl)
     return tables
 
 
@@ -254,8 +309,8 @@ def derived_filters(entity: Entity, criteria: str) -> Iterator[List[str]]:
         yield columns
 
 
-def sql_filters(sql: str) -> Iterator[Tuple[str, List[str]]]:
-    """(table or entity, columns) of each Or branch of each select/update/delete, subqueries included."""
+def sql_filters(sql: str) -> Iterator[Tuple[str, List[str], bool]]:
+    """(table or entity, columns, whether it is an update or a delete) of each Or branch of each select/update/delete, subqueries included."""
     sql = re.sub(r"'(%?)(?:''|[^'])*'", r"'\1'", re.sub(r"--[^\n]*", " ", sql))
     ctes = {ident(n) for n in re.findall(r"(\w+)\s+as\s+(?:not\s+)?(?:materialized\s+)?\(", sql, re.I)} \
         if re.match(r"\s*with\b", sql, re.I) else set()
@@ -274,6 +329,7 @@ def sql_filters(sql: str) -> Iterator[Tuple[str, List[str]]]:
             if not rest:
                 continue
             origin = re.search(r"\bfrom\b", head, re.I)
+            write = bool(re.search(r"(?:^|\0)\s*(?:update|delete)\b", head, re.I))      # \0: after the CTEs
             # the commas of a select list or of a set are not tables
             listed = head[origin.start():] if origin else (re.match(r"\s*update\s+[^,]*?(?=\bset\b)", head, re.I) or [""])[0]
             names: Dict[str, str] = {}
@@ -296,7 +352,7 @@ def sql_filters(sql: str) -> Iterator[Tuple[str, List[str]]]:
                     table = names.get(owner.lower()) if owner else only
                     if table and ident(table) not in ctes:
                         found.setdefault(table, []).append(f"{p.group(1).lower()}({column})" if p.group(1) else column)
-                yield from found.items()
+                yield from ((table, columns, write) for table, columns in found.items())
 
 
 def literal_statements(code: str) -> Iterator[Tuple[int, str]]:
@@ -314,11 +370,12 @@ def literal_statements(code: str) -> Iterator[Tuple[int, str]]:
 
 
 def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tuple[str, str]], sql_files: List[Tuple[str, str]],
-                 elsewhere: Set[str], annotations_apply: bool, indexes_foreign_keys: bool) -> Tuple[List[Missing], List[str]]:
+                 elsewhere: Set[str], annotations_apply: bool, dialect: str) -> Tuple[List[Missing], List[str]]:
     """(filters without an index, queried tables whose schema is not readable).
 
     `clean`: file → text without comments. `repos`: the relational ones, repo_key → (file, name) of the entity. `elsewhere`: tables changed by a changelog that is not .sql."""
-    tables = read_schema(sql_files)
+    tables = read_schema(sql_files, dialect)
+    indexes_foreign_keys = dialect == "mysql"         # InnoDB creates the index
     entities: Dict[Tuple[str, str], Entity] = {}      # by (file, name): a document may have the name of a JPA entity
     for src in sources:
         for name in re.findall(r"\b(?:class|record)\s+(\w+)", src.masked):
@@ -337,7 +394,7 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
     found: Dict[Tuple[str, Tuple[str, ...]], Missing] = {}
     unread: Set[str] = set()
 
-    def check(table_name: str, columns: List[str], src: Any, pos: int) -> None:
+    def check(table_name: str, columns: List[str], src: Any, pos: int, write: bool = False) -> None:
         columns = list(dict.fromkeys(columns))
         table = tables.get(table_name)
         if not columns:
@@ -352,9 +409,11 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
         key = (table_name, tuple(sorted(columns)))
         if key in found:
             found[key].others += 1
+            found[key].write |= write
             return
         declared = any(e.table == table_name and e.schema.covers(columns) for e in entities.values())
-        found[key] = Missing(table_name, columns, src.rel, src.line_at(pos), all(FEW_VALUES.search(c) for c in bare), annotated=declared)
+        found[key] = Missing(table_name, columns, src.rel, src.line_at(pos), all(FEW_VALUES.search(c) for c in bare), annotated=declared,
+                             write=write)
 
     def named(name: str, src: Any) -> Tuple[Optional[Entity], bool]:
         """(entity a JPQL query in `src` calls `name`, whether more than one fits)."""
@@ -377,19 +436,19 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
                 own = re.split(r"\bfun\b", before)[-2:-1] if src.kotlin else re.split(r"[;}]", before)[-1:]
                 if own and "@Query" in own[0]:
                     continue
-                for columns in derived_filters(entity, d.group(1)):
+                for columns in derived_filters(entity, d.group(1)):      # deleteBy too: it selects, then deletes by id
                     check(entity.table, columns, src, d.start())
         for pos, sql in literal_statements(code):
-            for name, columns in sql_filters(sql):
+            for name, columns, write in sql_filters(sql):
                 entity, ambiguous = named(name, src)
                 if ambiguous:
                     continue
                 if entity:
                     columns = [re.sub(r"[\w.]+(?=\)|$)", lambda c: property_column(entity, c.group(0)), c, count=1) if "(" not in c else
                                re.sub(r"\(([\w.]+)\)", lambda c: "(%s)" % property_column(entity, c.group(1)), c) for c in columns]
-                    check(entity.table, [c for c in columns if c and "()" not in c], src, pos)
+                    check(entity.table, [c for c in columns if c and "()" not in c], src, pos, write)
                 else:
-                    check(ident(name), [re.sub(r"[\"`]", "", c).lower() for c in columns], src, pos)
+                    check(ident(name), [re.sub(r"[\"`]", "", c).lower() for c in columns], src, pos, write)
     out = list(found.values())
     if not indexes_foreign_keys:
         reported = {(m.table, c) for m in out for c in m.columns}

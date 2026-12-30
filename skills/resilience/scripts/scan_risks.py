@@ -31,7 +31,7 @@ import error_paths as ep  # noqa: E402
 import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
-from stores import RELATIONAL, Stores, recognize, repo_key, repository_entity, repository_store  # noqa: E402
+from stores import RELATIONAL, Stores, recognize, repo_key, repository_entity, repository_store, resolved  # noqa: E402
 
 HIGH, MEDIUM, LOW = "high", "medium", "low"
 SEVERITY_RANK = {LOW: 1, MEDIUM: 2, HIGH: 3}
@@ -66,8 +66,19 @@ FIX = {
     "hikari": "spring.datasource.hikari.connection-timeout — references/java-spring.md §2",
     "statement": "statement_timeout in the URL, query timeout or spring.transaction.default-timeout — "
                  "references/java-spring.md §2",
-    "index": "Confirm with explain on a table of production size, then create index concurrently in a new migration — "
+    "statement-mysql": "socketTimeout in the URL (ms, above the query timeout) and query timeout or spring.transaction.default-timeout — "
+                       "references/java-spring.md §2; references/faults/database.md (Missing index)",
+    "statement-oracle": "oracle.jdbc.ReadTimeout in spring.datasource.hikari.data-source-properties (ms, above the query timeout) and "
+                        "query timeout or spring.transaction.default-timeout — references/java-spring.md §2; "
+                        "references/faults/database.md (Missing index)",
+    "index": "Confirm with explain on a table of production size, then create the index without blocking writes, in a new migration — "
              "references/faults/database.md (Missing index)",
+    "index-mysql": "Confirm with explain on a table of production size, then create index … algorithm=inplace lock=none in a new "
+                   "migration — references/faults/database.md (Missing index)",
+    "index-oracle": "Confirm with explain plan on a table of production size, then create index … online (Enterprise Edition) in a new "
+                    "migration — references/faults/database.md (Missing index)",
+    "index-postgres": "Confirm with explain on a table of production size, then create index concurrently in a new "
+                      "migration — references/faults/database.md (Missing index)",
     "redis": "spring.data.redis.timeout (and connect-timeout) — references/java-spring.md §2",
     "saga": "Saga: persisted state per step, idempotent compensation and resumption — templates/patterns/saga/; "
             "references/faults/consistency.md (Failure in the middle of a flow; per-step decision); "
@@ -1468,6 +1479,19 @@ class Scanner:
                              f"liveness includes {', '.join(bad)}: the dependency goes down and Kubernetes restarts all "
                              "the pods in a cascade", "liveness", HIGH)
 
+    def _read_timeout(self, url: str) -> bool:
+        """A timeout of the MySQL or Oracle driver; 0 is none. In Postgres, socketTimeout is not looked at."""
+        def on(value: Any) -> bool:
+            text = resolved(value)
+            return text is None or bool(re.search(r"[1-9]", text))      # None: `${X}`, set somewhere else
+        properties = r"\.datasourceproperties[.\[]"
+        mysql = re.search(r"jdbc(?:-secretsmanager)?:(?:\w+:)?(?:mysql|mariadb):", url)
+        in_url = re.search(r"[?&]sockettimeout=(\$\{[^}]*\}|[^&}]*)", url) if mysql else None
+        return bool(in_url and on(in_url.group(1))) or any(
+            on(entries[0].value) for key, entries in self.config.entries.items()
+            if re.search(properties + r"oracle\.jdbc\.readtimeout$", key)
+            or self.stores.dialect == "mysql" and re.search(properties + r"sockettimeout$", key))
+
     def r_db(self) -> None:
         ds = self.config.with_prefix("spring.datasource.")
         if not ds:
@@ -1480,12 +1504,16 @@ class Scanner:
         url = value_str(entry.value).lower() if self.config.get("spring.datasource.url") else ""
         has_stmt = ("statement_timeout" in url or "statementtimeout" in url or "querytimeout" in url
                     or self.config.any_key(r"(?:\.query\.timeout|querytimeout)$")
-                    or self.config.has("spring.transaction.defaulttimeout")
+                    or self.config.has("spring.transaction.defaulttimeout") or self._read_timeout(url)
                     or any(re.search(r"@Transactional\s*\([^)]*timeout", s.masked) for s in self.sources))
         if not has_stmt:
+            dialect = self.stores.dialect
+            other = {"mysql": " — statement_timeout belongs to Postgres; in MySQL, socketTimeout",
+                     "oracle": " — statement_timeout belongs to Postgres; in Oracle, oracle.jdbc.ReadTimeout"}.get(dialect, "")
             self.add("RES-DB-02", LOW, entry.file, entry.line,
                      "no statement timeout (statement_timeout in the URL, query.timeout or "
-                     "spring.transaction.default-timeout): a stuck query holds the pool's connection", "statement",
+                     "spring.transaction.default-timeout): a stuck query holds the pool's connection" + other,
+                     f"statement-{dialect}" if other else "statement",
                      MEDIUM)
 
     def r_indexes(self) -> None:
@@ -1495,21 +1523,27 @@ class Scanner:
             self.sources, {src.rel: without_comments(src.text) for src in self.sources},
             {key: entity for key, entity in self.repo_entities.items() if self.repo_stores[key] == "relational"}, self.sql_files,
             self.changelog_tables, ddl in ("create", "create-drop", "update"),
-            any(re.search(r"jdbc:(?:\w+:)?(?:mysql|mariadb)", value_str(e.value))
-                for entries in self.config.entries.values() for e in entries))
+            self.stores.dialect)
+        dialect = self.stores.dialect
+        fix = f"index-{dialect}" if dialect else "index"
         for m in found:
             target = f"{m.table} ({', '.join(m.columns)})"
             if m.foreign_key:
-                self.add("RES-DB-03", LOW, m.file, m.line,
-                         f"foreign key without an index: {target} — deleting the parent row or joining by it reads the whole table, "
-                         "with the parent locked meanwhile", "index", MEDIUM)
+                effect = ("deleting the parent row or changing its key locks the child table against writes and reads all of it"
+                          if dialect == "oracle" else
+                          "deleting the parent row or joining by it reads the whole table, with the parent locked meanwhile")
+                effect += "" if dialect else " (MySQL creates this index by itself)"
+                self.add("RES-DB-03", MEDIUM if dialect == "oracle" else LOW, m.file, m.line,
+                         f"foreign key without an index: {target} — {effect}", fix, MEDIUM if dialect else LOW)
                 continue
-            notes = "; an index helps only if the value searched is rare" if m.few_values else ""
+            locks = m.write and dialect == "mysql"
+            notes = "; the update/delete locks every row it reads until the transaction ends (InnoDB, default isolation)" if locks else ""
+            notes += "; an index helps only if the value searched is rare" if m.few_values else ""
             notes += "; @Index/unique is on the entity, but the migrations do not create it" if m.annotated else ""
             notes += f"; {m.others} more with the same filter" if m.others else ""
-            self.add("RES-DB-03", LOW if m.few_values else MEDIUM, m.file, m.line,
+            self.add("RES-DB-03", LOW if m.few_values and not locks else MEDIUM, m.file, m.line,
                      f"query filters by {target} and no index starts with it — it reads the whole table, and as the table grows it holds "
-                     f"the pool's connections{notes}", "index", MEDIUM)
+                     f"the pool's connections{notes}", fix, MEDIUM)
         if unread:
             self.warnings.append(f"indexes not verified: no readable DDL in the repository for {', '.join(unread)}")
 
