@@ -125,11 +125,11 @@ load: {method: GET, path: /products/42, requests: 2000, concurrency: 200}
 
 **Symptom:** every route that uses Redis gets slow at the same time, for tens of milliseconds to seconds, often at a fixed hour or when an admin route is called; `SLOWLOG GET` shows `KEYS`, `FLUSHALL` or `FLUSHDB`. The scan points it out as `RES-REDIS-01`.
 
-**How to inject:** volume, not latency. Fill a Redis with a production-like number of keys (`redis-cli EVAL "for i=1,2000000 do redis.call('SET','fill:'..i,i) end" 0`, only in the experiment's container), run the normal load and call the route that uses the command in the middle of it.
+**How to inject:** volume, not latency. Fill a Redis with a production-like number of keys (only in the experiment's container: `for n in $(seq 0 19); do redis-cli EVAL "for i=1,100000 do redis.call('SET','fill:'..ARGV[1]..':'..i,i) end" 0 $n; done`), **wait for the fill to end**, run the normal load and call the route that uses the command in the middle of it. The fill is split because a script that takes more than 5 s (`busy-reply-threshold`) makes the other clients get `BUSY`, which is not the failure under test.
 
-**What breaks without protection:** Redis runs one command at a time, and `KEYS` goes through every key of the database, whatever the pattern: the other clients wait, their timeouts expire and the retries arrive together. `FLUSHALL`/`FLUSHDB` without `ASYNC` also free the memory on the spot, and then every read goes to the origin (see "Stampede").
+**What breaks without protection:** Redis runs one command at a time, and `KEYS` goes through every key of the database, whatever the pattern: the other clients wait, their timeouts expire and the retries arrive together. `FLUSHALL`/`FLUSHDB` empty the cache, and every read goes to the origin (see "Stampede"), in any version and with `ASYNC` too. Without `ASYNC`, before Redis 7.4 everybody also waits while the memory is freed; since 7.4 only the caller waits, except inside `MULTI` or a script. `lazyfree-lazy-user-flush yes` (6.2+; the default is `no`) makes a flush without an option behave as `ASYNC`.
 
-**Correct pattern:** `SCAN` with a `COUNT`, which gives the turn to the others between pages; `UNLINK` to delete; when the application needs the list often, a set with the names of the keys. To empty a database, `FLUSHDB ASYNC`.
+**Correct pattern:** `SCAN` with a `COUNT`, which gives the turn to the others between pages; `UNLINK` to delete; when the application needs the list often, a set with the names of the keys. To empty a database, `FLUSHDB ASYNC`, at a moment when the origin can take all the reads.
 ```java
 try (Cursor<String> keys = redis.scan(ScanOptions.scanOptions().match("product:*").count(500).build())) {
     keys.forEachRemaining(redis::unlink);
@@ -159,6 +159,8 @@ With a `RedisCacheConfiguration` or `RedisCacheManager` of your own the property
 **How to verify:** after the load, `redis-cli TTL` on a sample of the keys never answers `-1`; `used_memory` becomes stable.
 
 Data that is permanent on purpose (a configuration, a counter) needs no expiration: the finding about `set` is low for that reason. When the repository does not say which provider keeps `@Cacheable`, the scan gives a warning instead of a finding.
+
+Not verified by the scan: the rule about `@Cacheable` is decided once for the folder scanned, so one module with an expiration silences the others (run it on each service), and one cache with `entryTtl` silences the caches without it. `time-to-live` together with a `RedisCacheManager` of your own is not detected either, although the property has no effect there.
 
 ## Lock without expiration
 
@@ -190,4 +192,4 @@ Boolean mine = redis.opsForValue().setIfAbsent("lock:" + id, token, Duration.ofS
 | Data that never expires | small `maxmemory` + many ids | `time-to-live`, `entryTtl`, `set` with a `Duration` | a number as the third argument of `set` |
 | Lock without expiration | `docker kill` on the owner | `setIfAbsent` with a duration | `expire` in a separate call |
 
-Sources: Redis ([KEYS](https://redis.io/docs/latest/commands/keys/), [FLUSHALL](https://redis.io/docs/latest/commands/flushall/)); Spring Data Redis ([cache](https://docs.spring.io/spring-data/redis/reference/redis/redis-cache.html), [ValueOperations](https://github.com/spring-projects/spring-data-redis/blob/main/src/main/java/org/springframework/data/redis/core/ValueOperations.java)); Spring Boot ([caching](https://docs.spring.io/spring-boot/reference/io/caching.html)).
+Sources: Redis ([KEYS](https://redis.io/docs/latest/commands/keys/), [FLUSHALL](https://redis.io/docs/latest/commands/flushall/), [flush in 7.4](https://github.com/redis/redis/blob/7.4/src/db.c), [redis.conf](https://github.com/redis/redis/blob/7.4/redis.conf)); Spring Data Redis ([cache](https://docs.spring.io/spring-data/redis/reference/redis/redis-cache.html), [ValueOperations](https://github.com/spring-projects/spring-data-redis/blob/main/src/main/java/org/springframework/data/redis/core/ValueOperations.java)); Spring Boot ([caching](https://docs.spring.io/spring-boot/reference/io/caching.html)).

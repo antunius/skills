@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -42,6 +42,17 @@ class Fixture(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
+
+    def assertLinear(self, run: Callable[[int], Callable[[], object]], n: int) -> None:
+        """Four times the input takes about four times the CPU, however busy the machine is; quadratic would be sixteen.
+        `run(size)` prepares the input and returns what is measured."""
+        def seconds(size: int) -> float:
+            measured = run(size)
+            start = time.process_time()
+            measured()
+            return time.process_time() - start
+        small, big = seconds(n), seconds(4 * n)
+        self.assertLess(big, 10 * small + 0.3, f"{n}: {small:.2f} s, {4 * n}: {big:.2f} s")
 
     def file(self, path: str, text: str) -> None:
         path = os.path.join(self.tmp, path)
@@ -632,9 +643,7 @@ class TestDialects(Fixture):
 
     def test_unclosed_quote_is_linear(self):
         for quote in "'\"":
-            start = time.perf_counter()
-            missing_indexes.read_schema([("V1.sql", quote + ("\\" + quote) * 20000)], "mysql")
-            self.assertLess(time.perf_counter() - start, 2)
+            self.assertLinear(lambda n: lambda: missing_indexes.read_schema([("V1.sql", quote + ("\\" + quote) * n)], "mysql"), 5000)
 
     def test_foreign_key_filter_with_mysql_and_another(self):
         code = 'class D { void a() { jdbc.query("select * from child where %s = ?", e); } }'
@@ -1032,24 +1041,26 @@ class TestMongo(Fixture):
 
     def test_large_project(self):
         """Close to linear: before, 2000 methods took a minute and 1200 classes 8 seconds."""
-        order = "@Document(\"orders\") class Order { String id; String email; }"
-        methods = "".join("\n List<Order> a%d(String x) { Query q = query(where(\"email\").is(x)); return template.find(q, Order.class); }" % i for i in range(2000))
-        derived = "interface R extends MongoRepository<Order, String> { %s }" % " ".join("List<Order> findBy%sEmail(String e);" % "" for _ in range(2000))
-        texts = {"Order.java": order, "Dao.java": "class Dao { MongoTemplate template; IndexOperations ops; " + methods + " }", "R.java": derived}
-        texts.update({"E%d.java" % i: "@Document class E%d { String id; @Indexed String email; Order o; void a() { "
-                                      "t.indexOps(E%d.class).ensureIndex(new Index().on(\"email\", ASC)); } }" % (i, i) for i in range(1200)})
-        scanner = scan_risks.Scanner(self.tmp)
-        scanner.stores = stores.Stores(["mongodb"], "")
-        for name, text in texts.items():
-            text = "package x;\n" + self.IMPORTS + text
-            scanner.sources.append(scan_risks.SourceFile(name, name, text, False, scan_risks.mask_source(text)))
-        scanner.clean = {s.rel: scan_risks.without_comments(s.text) for s in scanner.sources}
-        scanner.repo_stores, scanner.repo_entities = {"R.java#R": "mongodb"}, {"R.java#R": ("Order.java", "Order")}
-        start = time.perf_counter()
-        hits, _ = rules_mongo.find(scanner)
-        self.assertLess(time.perf_counter() - start, 8)
-        self.assertEqual([h.rule for h in hits], ["RES-MONGO-01"])
-        self.assertIn("3999 more", hits[0].message)
+        hits: List[List[stores.Hit]] = []
+
+        def project(n: int) -> Callable[[], object]:
+            order = "@Document(\"orders\") class Order { String id; String email; }"
+            methods = "".join("\n List<Order> a%d(String x) { Query q = query(where(\"email\").is(x)); return template.find(q, Order.class); }" % i for i in range(5 * n))
+            derived = "interface R extends MongoRepository<Order, String> { %s }" % " ".join("List<Order> findBy%sEmail(String e);" % "" for _ in range(5 * n))
+            texts = {"Order.java": order, "Dao.java": "class Dao { MongoTemplate template; IndexOperations ops; " + methods + " }", "R.java": derived}
+            texts.update({"E%d.java" % i: "@Document class E%d { String id; @Indexed String email; Order o; void a() { "
+                                          "t.indexOps(E%d.class).ensureIndex(new Index().on(\"email\", ASC)); } }" % (i, i) for i in range(3 * n)})
+            scanner = scan_risks.Scanner(self.tmp)
+            scanner.stores = stores.Stores(["mongodb"], "")
+            for name, text in texts.items():
+                text = "package x;\n" + self.IMPORTS + text
+                scanner.sources.append(scan_risks.SourceFile(name, name, text, False, scan_risks.mask_source(text)))
+            scanner.clean = {s.rel: scan_risks.without_comments(s.text) for s in scanner.sources}
+            scanner.repo_stores, scanner.repo_entities = {"R.java#R": "mongodb"}, {"R.java#R": ("Order.java", "Order")}
+            return lambda: hits.append(rules_mongo.find(scanner)[0])
+        self.assertLinear(project, 100)
+        self.assertEqual([h.rule for h in hits[-1]], ["RES-MONGO-01"])
+        self.assertIn("3999 more", hits[-1][0].message)
 
     def test_no_index_anywhere(self):
         self.project(repo="List<Order> findByEmail(String e); List<Order> findByNameAndStatus(String n, String s);", js="")
@@ -1165,25 +1176,27 @@ class TestMongo(Fixture):
         self.assertTrue(any("1 more" in f.message for f in self.found() if f.id == "RES-MONGO-01"))
 
     def test_malformed_input_is_linear(self):
-        n = 8000
-        for label, js, code in (("json", "db.orders.createIndex(" + "{a:" * n, ""), ("calls", "db.orders.createIndex(" * n, ""),
-                                ("nested", "db.orders.createIndex(" + "{a:" * n + "1" + "}" * n + ")", ""),
-                                ("brackets", "db.orders.createIndex({ a: " + "[" * n + " })", ""), ("quote", "db.orders.createIndex({ '" + "a" * n * 4, ""),
-                                ("blocks", "{" * n + "db.orders.createIndex({ a: 1 });" * 100, ""), ("lines", "x = db.orders" + "\n" * n * 4 + "x.createIndex({ a: 1 })", ""),
-                                ("criteria", "", "void a() { template.find(" + "where(\"a\").and(" * n), ("spaces", "db" + " " * n * 4 + "x", ""),
-                                ("nested criteria", "", "void a() { template.find(" + "query(" * n + ")" * n + ", Dao.class); }"),
-                                ("dots", "", "void a() { " + "a." * n * 2), ("generic", "", "void a() { template.find" + "<" * n * 2),
-                                ("fields", "", "@Indexed(" * n), ("words", "", "a " * n * 3 + ";")):
-            with self.subTest(label):              # only this module: the scan as a whole is not what is measured
-                scanner = scan_risks.Scanner(self.tmp)
-                scanner.stores = stores.Stores(["mongodb"], "")
-                text = self.IMPORTS + "@Document class Dao { MongoTemplate template; " + code + " }"
-                scanner.sources = [scan_risks.SourceFile("Dao.java", "Dao.java", text, False, scan_risks.mask_source(text))]
-                scanner.js_files = [scan_risks.SourceFile("a.js", "a.js", js, False, scan_risks.mask_source(js))]
-                scanner.clean = {s.rel: scan_risks.without_comments(s.text) for s in scanner.sources + scanner.js_files}
-                start = time.perf_counter()
-                rules_mongo.find(scanner)
-                self.assertLess(time.perf_counter() - start, 1.5)
+        cases = lambda n: (("json", "db.orders.createIndex(" + "{a:" * n, ""), ("calls", "db.orders.createIndex(" * n, ""),
+                           ("nested", "db.orders.createIndex(" + "{a:" * n + "1" + "}" * n + ")", ""),
+                           ("brackets", "db.orders.createIndex({ a: " + "[" * n + " })", ""), ("quote", "db.orders.createIndex({ '" + "a" * n * 4, ""),
+                           ("blocks", "{" * n + "db.orders.createIndex({ a: 1 });" * 100, ""), ("lines", "x = db.orders" + "\n" * n * 4 + "x.createIndex({ a: 1 })", ""),
+                           ("criteria", "", "void a() { template.find(" + "where(\"a\").and(" * n), ("spaces", "db" + " " * n * 4 + "x", ""),
+                           ("nested criteria", "", "void a() { template.find(" + "query(" * n + ")" * n + ", Dao.class); }"),
+                           ("dots", "", "void a() { " + "a." * n * 2), ("generic", "", "void a() { template.find" + "<" * n * 2),
+                           ("fields", "", "@Indexed(" * n), ("words", "", "a " * n * 3 + ";"))  # noqa: E731
+
+        def run(case: int, n: int) -> Callable[[], object]:        # only this module: the scan as a whole is not what is measured
+            _, js, code = cases(n)[case]
+            scanner = scan_risks.Scanner(self.tmp)
+            scanner.stores = stores.Stores(["mongodb"], "")
+            text = self.IMPORTS + "@Document class Dao { MongoTemplate template; " + code + " }"
+            scanner.sources = [scan_risks.SourceFile("Dao.java", "Dao.java", text, False, scan_risks.mask_source(text))]
+            scanner.js_files = [scan_risks.SourceFile("a.js", "a.js", js, False, scan_risks.mask_source(js))]
+            scanner.clean = {s.rel: scan_risks.without_comments(s.text) for s in scanner.sources + scanner.js_files}
+            return lambda: rules_mongo.find(scanner)
+        for case, (label, _, _) in enumerate(cases(1)):
+            with self.subTest(label):
+                self.assertLinear(lambda n: run(case, n), 2000)
 
 
 class TestRedis(Fixture):
@@ -1370,24 +1383,107 @@ class TestRedis(Fixture):
         self.assertEqual(len(set(heads[0])), 4)
         self.assertFalse([h for h in heads[0] if re.search(r"\d", h)])
 
+    def test_jpa_cacheable_is_not_the_cache_of_spring(self):
+        for label, body in (("import", "import jakarta.persistence.Cacheable; %s"), ("old import", "import javax.persistence.Cacheable; %s"),
+                            ("wildcard", "import jakarta.persistence.*; %s"), ("entity", "%s"), ("qualified", "@jakarta.persistence.Cacheable class B { }")):
+            with self.subTest(label):
+                self.redis("", conf=self.TYPE)
+                self.java("A.java", body.replace("%s", "@Entity @Cacheable class A { @Id Long id; }"))
+                self.assertEqual(self.hits(), [])
+                self.conf("", "application.properties")
+                self.assertFalse([w for w in self.warnings() if "Redis" in w])
+        for label, body in (("import", "import org.springframework.cache.annotation.Cacheable; import jakarta.persistence.*; class A { %s }"),
+                            ("wildcard", "import org.springframework.cache.annotation.*; @Entity class E { } class A { %s }"),
+                            ("CachePut", "class A { @CachePut(\"products\") Product put(Product p) { return p; } }")):
+            with self.subTest("spring " + label):
+                self.redis("", conf=self.TYPE)
+                self.java("A.java", body.replace("%s", self.CACHED))
+                self.assertEqual(self.hits(), [("REDIS-02", "medium")])
+
+    def test_cache_expiration_in_code(self):
+        fires, silent = [("REDIS-02", "medium")], []
+        manager = "@Bean RedisCacheManager m(RedisTemplate t) { RedisCacheManager m = new RedisCacheManager(t); %s return m; }"
+        for label, body, expected in (
+                ("redisson", "@Bean CacheManager m(RedissonClient c) { return new RedissonSpringCacheManager(c, \"classpath:/cache.yaml\"); }", silent),
+                ("default expiration", manager % "m.setDefaultExpiration(600);", silent),
+                ("expirations by cache", manager % "m.setExpires(times);", silent),
+                ("no default expiration", manager % "m.setDefaultExpiration(0);", fires),
+                ("header of an answer", "void a(HttpHeaders h) { h.setExpires(0L); }", fires),
+                ("zero", "@Bean RedisCacheConfiguration c() { return RedisCacheConfiguration.defaultCacheConfig().entryTtl(Duration.ZERO); }", fires)):
+            with self.subTest(label):
+                self.assertEqual(self.redis(self.CACHED + body, conf=self.TYPE), expected)
+
+    def test_import_of_the_manager_is_not_use(self):
+        self.redis(self.CACHED)
+        self.java("A.java", "import org.springframework.data.redis.cache.RedisCacheManager; class A { }")
+        self.assertEqual(self.hits(), [])
+        self.assertTrue(any("Redis cache expiration not verified" in w for w in self.warnings()))
+
+    def test_other_ways_to_give_the_expiration(self):
+        low = [("REDIS-02", "low")]
+        write = "redis.opsForValue().set(%s, v); "
+        for label, body, expected in (
+                ("getOperations", "ValueOperations<String, String> ops; void a() { ops.set(k, v); ops.getOperations().expire(k, ttl); }", []),
+                ("getAndExpire", "void a() { redis.opsForValue().set(k, v); redis.opsForValue().getAndExpire(k, ttl); }", []),
+                ("redisson", "RedissonClient redisson; void a() { " + write % "k" + "redisson.getBucket(k).expire(ttl); }", []),
+                ("redisson with another key", "RedissonClient redisson; void a() { " + write % '"a:" + k' + 'redisson.getBucket("b:" + k).expire(ttl); }', low),
+                ("write of redisson", "RedissonClient redisson; void a() { redisson.getBucket(k).set(v); }", []),
+                ("wrapped key", "void a(RedisConnection c) { " + write % "key(id)" + "c.expire(raw(key(id)), 60); }", []),
+                ("wrapped key with another argument", "void a(RedisConnection c) { " + write % "key(id)" + "c.expire(raw(key(o.id())), 60); }", []),
+                ("key of another method", "void a() { " + write % "cart(id)" + "redis.expire(session(id), ttl); }", low),
+                ("same method", "void a() { " + write % "cart(id)" + "redis.expire(cart(o.id()), ttl); }", [])):
+            with self.subTest(label):
+                self.assertEqual(self.redis(body), expected)
+        for label, body, expected in (
+                ("operations", "fun a(ops: ValueOperations<String, String>) { ops.set(k, v); ops.operations.expire(k, t) }", []),
+                ("expireAndAwait", "suspend fun a() { redis.opsForValue().setAndAwait(k, v); redis.expireAndAwait(k, t) }", []),
+                ("setAndAwait", "suspend fun a() { redis.opsForValue().setAndAwait(k, v) }", low),
+                ("setAndAwait with a duration", "suspend fun a() { redis.opsForValue().setAndAwait(k, v, ttl) }", []),
+                ("setIfAbsentAndAwait", "suspend fun a() { redis.opsForValue().setIfAbsentAndAwait(k, v) }", [("REDIS-03", "medium")]),
+                ("keysAsFlow", "fun a() = redis.keysAsFlow(p)", [("REDIS-01", "high")]),
+                ("scanAsFlow", "fun a() = redis.scanAsFlow(o)", [])):
+            with self.subTest("kotlin " + label):
+                self.assertEqual(self.kotlin(body, "private val redis: ReactiveStringRedisTemplate"), expected)
+
+    def test_transaction_of_the_method(self):
+        lock = [("REDIS-03", "medium")]
+        write = "o.opsForValue().setIfAbsent(k, v); "
+        for label, body, expected in (
+                ("multi in another method", "void a() { redis.multi(); redis.exec(); }\n void b() { redis.opsForValue().setIfAbsent(k, v); redis.expire(k, ttl); }", lock),
+                ("multi in the method after", "void b() { redis.opsForValue().setIfAbsent(k, v); redis.expire(k, ttl); } void a() { redis.multi(); }", lock),
+                ("multi without an expire", "void a(RedisOperations<String, String> o) { o.multi(); " + write + "o.exec(); }", lock),
+                ("session", "void a() { redis.execute(new SessionCallback<Object>() { public Object execute(RedisOperations o) { "
+                            "o.multi(); " + write + "o.expire(k, ttl); return o.exec(); } }); }", [])):
+            with self.subTest(label):
+                self.assertEqual(self.redis(body), expected)
+
+    def test_comma_inside_generics(self):
+        for body, expected in (("setIfAbsent(k, new HashMap<String, Long>())", [("REDIS-03", "medium")]), ("setIfAbsent(k, Map.<String, List<Long>>of())", [("REDIS-03", "medium")]),
+                               ("setIfAbsent(k, new HashMap<String, Long>(), ttl)", []), ("set(k, new HashMap<String, Long>())", [("REDIS-02", "low")]),
+                               ("set(k, a < B, c)", [])):
+            with self.subTest(body):
+                self.assertEqual(self.redis("void a() { redis.opsForValue().%s; }" % body), expected)
+
+    def test_keys_of_one_node(self):
+        self.assertEqual(self.redis("void a(RedisClusterConnection c) { c.keys(node, p); }"), [])
+
     def test_redis_time_is_linear(self):
-        def seconds(code: str) -> float:
+        cases = lambda n: (("calls", "redis.keys(" * n), ("nested", "redis.keys(" * n + ")" * n), ("dots", "redis." * n), ("spaces", "redis" + " " * n * 4 + "x"),
+                           ("generic", "Map<" * n), ("generic with names", "Map<A, " * n), ("words", "A a " * n), ("chain", "redis" + ".keys(a)" * n),
+                           ("braces", "{" * n), ("mixed", "({[" * n), ("lambda", "(a) -> " * n), ("quote", "redis.keys(\"" + "a" * n * 4),
+                           ("sets", "void a() { redis.opsForValue().set(\"a\" + b, c); redis.expire(\"d\" + b, e); }\n" * (n // 8)),
+                           ("keys", "".join("void a() { redis.opsForValue().set(\"a%d:\" + b, c); redis.expire(\"b%d:\" + b, e); }\n" % (i, i) for i in range(n // 2))))  # noqa: E731
+
+        def run(case: int, n: int) -> Callable[[], object]:
             scanner = scan_risks.Scanner(self.tmp)
             scanner.stores = stores.Stores(["redis"], "")
-            text = "class Dao { StringRedisTemplate redis; " + code + " }"
+            text = "class Dao { StringRedisTemplate redis; " + cases(n)[case][1] + " }"
             scanner.sources = [scan_risks.SourceFile("Dao.java", "Dao.java", text, False, scan_risks.mask_source(text))]
             scanner.clean = {"Dao.java": scan_risks.without_comments(text)}
-            start = time.perf_counter()
-            rules_redis.find(scanner)
-            return time.perf_counter() - start
-        n = 8000
-        for label, code in (("calls", "redis.keys(" * n), ("nested", "redis.keys(" * n + ")" * n), ("dots", "redis." * n), ("spaces", "redis" + " " * n * 4 + "x"),
-                            ("generic", "Map<" * n), ("generic with names", "Map<A, " * n), ("words", "A a " * n), ("chain", "redis" + ".keys(a)" * n),
-                            ("braces", "{" * n), ("mixed", "({[" * n), ("lambda", "(a) -> " * n), ("quote", "redis.keys(\"" + "a" * n * 4),
-                            ("sets", "void a() { redis.opsForValue().set(\"a\" + b, c); redis.expire(\"d\" + b, e); }\n" * (n // 8)),
-                            ("keys", "".join("void a() { redis.opsForValue().set(\"a%d:\" + b, c); redis.expire(\"b%d:\" + b, e); }\n" % (i, i) for i in range(n // 2)))):
+            return lambda: rules_redis.find(scanner)
+        for case, (label, _) in enumerate(cases(1)):
             with self.subTest(label):
-                self.assertLess(seconds(code), 1.5)
+                self.assertLinear(lambda n: run(case, n), 2000)
 
 
 class TestElastic(Fixture):
