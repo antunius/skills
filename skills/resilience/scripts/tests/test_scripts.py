@@ -35,7 +35,7 @@ ALL_RULES = {
     "RES-HTTP-01", "RES-HTTP-02", "RES-RETRY-01", "RES-RETRY-02", "RES-CB-01", "RES-CONS-01", "RES-CONS-02",
     "RES-CONS-03", "RES-CONS-04", "RES-CONS-05", "RES-CONS-06", "RES-CONS-07", "RES-CONS-08", "RES-MSG-01",
     "RES-MSG-02", "RES-MSG-03", "RES-BIZ-01", "RES-BIZ-02", "RES-BIZ-03", "RES-LIFE-01", "RES-LIFE-02",
-    "RES-DB-01", "RES-DB-02", "RES-CACHE-01", "RES-KAFKA-01", "RES-JOB-01",
+    "RES-DB-01", "RES-DB-02", "RES-DB-03", "RES-CACHE-01", "RES-KAFKA-01", "RES-JOB-01",
 }
 
 
@@ -186,6 +186,8 @@ class TestScanSampleRepo(unittest.TestCase):
         self.assertRule("RES-LIFE-02", "application.yml", "high")
         self.assertRule("RES-DB-01", "application.yml", "low")
         self.assertRule("RES-DB-02", "application.yml", "low")
+        self.assertRule("RES-DB-03", "CustomerRepository.java", "medium")
+        self.assertRule("RES-DB-03", "V1__store.sql", "low")
         self.assertRule("RES-CACHE-01", "application.yml", "medium")
 
     def test_src_test_is_ignored_by_default(self):
@@ -905,6 +907,126 @@ class B {}""")
         self.conf("spring:\n  datasource:\n    url: jdbc:postgresql://db/app\n    hikari:\n      connectionTimeout: 2000\n"
                   "  jpa:\n    properties:\n      jakarta.persistence.query.timeout: 5000\n")
         self.assertEqual(self.ids(), [])
+
+    # ---- missing index (RES-DB-03)
+    DDL = """create table orders (id bigint primary key, customer_id bigint not null, email text, status text,
+        created_at timestamptz, code text unique);
+        """
+    ENTITY = """@Entity @Table(name = "orders"%s) class Order { @Id private Long id; private String email; private String status;
+        @ManyToOne @JoinColumn(name = "customer_id") private Customer customer; private Instant createdAt; private String code; }"""
+
+    def filters(self, ddl: str, *queries: str, table: str = "") -> List[Tuple[str, str]]:
+        """(table and columns, severity) reported for these repository methods."""
+        write(os.path.join(self.tmp, "src/main/resources/db/migration/V1__a.sql"), ddl)
+        self.java("Order.java", self.ENTITY % table)
+        self.java("OrderRepository.java", "interface OrderRepository extends JpaRepository<Order, Long> { %s }" % " ".join(queries))
+        return self.indexes()
+
+    def indexes(self) -> List[Tuple[str, str]]:
+        return [(re.search(r"\w+ \([^—]*?\)(?= and| —)", f.message).group(0), f.severity) for f in self.found() if f.id == "RES-DB-03"]
+
+    def test_index_missing_for_a_query(self):
+        native = '@Query(value = "%s", nativeQuery = true) List<Order> q();'
+        jpql = '@Query("%s") List<Order> q(Long id);'
+        for query, expected in (
+                ("List<Order> findByEmail(String e);", "orders (email)"),
+                ("boolean existsByCustomerId(Long id);", "orders (customer_id)"),
+                ("List<Order> findByCustomer(Customer c);", "orders (customer_id)"),
+                ("List<Order> findByCustomerIdAndStatusOrderByCodeDesc(Long id, String s);", "orders (customer_id, status)"),
+                ("List<Order> findByCodeOrEmail(String c, String e);", "orders (email)"),
+                ("List<Order> findByCodeIgnoreCase(String c);", "orders (upper(code))"),
+                ("List<Order> findByCreatedAtBefore(Instant i);", "orders (created_at)"),
+                (jpql % "select o from Order o where o.customer.id = :id and o.createdAt > :d", "orders (customer_id, created_at)"),
+                (native % "select * from orders where email = ? order by code", "orders (email)"),
+                (native % "select 1 from item i join orders o on o.id = i.order_id where o.email = ?", "orders (email)"),
+                (native % "delete from orders where id in (select id from orders where created_at < now() limit 10)", "orders (created_at)"),
+                (native % "update orders set status = 'X', code = null where created_at between ? and ? and status = 'A'",
+                 "orders (created_at, status)")):
+            with self.subTest(query=query):
+                self.assertEqual(self.filters(self.DDL, query), [(expected, "medium")])
+
+    def test_index_that_serves_the_query(self):
+        for ddl, query in (
+                ("", "Order findByCode(String c);"), ("", "Order findByIdAndEmail(Long id, String e);"),
+                ("create index i on orders (email, status);", "Order findByEmail(String e);"),
+                ("create index concurrently if not exists i on public.orders using btree (email);", "Order findByEmail(String e);"),
+                ("create index on orders (email);", "Order findByEmail(String e);"),
+                ("create index i on orders (upper(email));", "Order findByEmailIgnoreCase(String e);"),
+                ("create index i on orders (created_at) where status = 'DUE';", "List<Order> findByStatus(String s);"),
+                ("alter table orders add constraint u unique (email);", "Order findByEmail(String e);"),
+                # no index would serve these
+                ("", "List<Order> findByEmailContaining(String e);"), ("", "List<Order> findByEmailNot(String e);"),
+                ("", '@Query(value = "select * from orders where email like \'%x\'") List<Order> q();'),
+                ("", '@Query("select o from Order o where o.id = :id") Order findByEmail(Long id);'),
+                # not a column of this table: nothing can be said
+                ("", "List<Order> findByCustomerEmail(String e);")):
+            with self.subTest(ddl=ddl, query=query):
+                self.assertEqual(self.filters(self.DDL + ddl, query), [])
+
+    def test_index_second_column_and_unrelated_partial_do_not_serve(self):
+        for ddl in ("create index i on orders (status, email);", "create index i on orders (code) where status = 'DUE';",
+                    "-- create index i on orders (email);", "create index i on orders (email); drop index i;"):
+            with self.subTest(ddl=ddl):
+                self.assertEqual(self.filters(self.DDL + ddl, "Order findByEmail(String e);"), [("orders (email)", "medium")])
+
+    def test_index_migrations_apply_in_version_order(self):
+        write(os.path.join(self.tmp, "src/main/resources/db/migration/V10__b.sql"), "drop index i;")
+        write(os.path.join(self.tmp, "src/main/resources/db/migration/V2__b.sql"), "create index i on orders (email);")
+        self.assertEqual(self.filters(self.DDL, "Order findByEmail(String e);"), [("orders (email)", "medium")])
+
+    def test_index_few_values_is_low_and_repeated_filter_is_one_finding(self):
+        self.assertEqual(self.filters(self.DDL, "List<Order> findByStatus(String s);", "long countByStatus(String s);"),
+                         [("orders (status)", "low")])
+        self.assertIn("1 more with the same filter", [f.message for f in self.found() if f.id == "RES-DB-03"][0])
+
+    def test_index_only_in_the_entity(self):
+        declared = ', indexes = @Index(name = "i", columnList = "email")'
+        query = "Order findByEmail(String e);"
+        self.assertEqual(self.filters(self.DDL, query, table=declared), [("orders (email)", "medium")])
+        self.assertIn("migrations do not create it", [f.message for f in self.found() if f.id == "RES-DB-03"][0])
+        self.conf("spring.jpa.hibernate.ddl-auto: update\n")
+        self.assertEqual(self.filters("", query, table=declared), [])
+        self.assertEqual(self.filters("", query), [("orders (email)", "medium")])
+
+    def test_index_foreign_key(self):
+        ddl = "create table item (id bigint primary key, order_id bigint references orders (id));"
+        self.assertEqual(self.filters(ddl), [("item (order_id)", "low")])
+        self.assertEqual(self.filters(ddl + "create index i on item (order_id);"), [])
+        self.assertEqual(self.filters("create table item (order_id bigint, foreign key (order_id) references orders (id));"),
+                         [("item (order_id)", "low")])
+        self.conf("spring.datasource.url: jdbc:mysql://db/app\n")   # InnoDB creates the index of the foreign key
+        self.assertEqual(self.filters(ddl), [])
+
+    def test_index_in_jdbc_and_kotlin(self):
+        write(os.path.join(self.tmp, "schema.sql"), self.DDL)
+        self.java("D.java", '''class D { void a() { jdbc.query("""
+            select * from orders
+             where email = ?""", m, e); }
+            void b() { jdbc.query("select * from orders " + "where customer_id = ?", m, 1); }
+            void c(String extra) { jdbc.query("select * from orders where created_at = ?" + extra, m); } }''')
+        self.assertEqual(self.indexes(), [("orders (email)", "medium"), ("orders (customer_id)", "medium")])
+        self.java("D.java", "class D {}")
+        self.java("O.kt", """@Entity @Table(name = "orders") class Order(@Id val id: Long, val email: String, val code: String)
+            interface ORepository : JpaRepository<Order, Long> {
+                @Query("select o from Order o where o.id = :id")
+                fun findByCustomerId(id: Long): Order?
+                fun findByEmail(email: String): Order?
+                fun findByCode(code: String): Order? }""")
+        self.assertEqual(self.indexes(), [("orders (email)", "medium")])
+
+    def test_index_schema_that_cannot_be_read_is_a_warning(self):
+        self.java("D.java", 'class D { void a() { jdbc.query("select * from ghost where a = ?", m); } }')
+        findings, warnings = scan_risks.scan(self.tmp)
+        self.assertEqual([f.id for f in findings], [])
+        self.assertIn("ghost", warnings[0])
+        write(os.path.join(self.tmp, "V1.sql"), "create table ghost (a int);")
+        write(os.path.join(self.tmp, "changelog.xml"), '<databaseChangeLog><createIndex tableName="ghost"/></databaseChangeLog>')
+        findings, warnings = scan_risks.scan(self.tmp)
+        self.assertEqual(([f.id for f in findings], len(warnings)), ([], 1))
+
+    def test_pattern_templates_have_no_missing_index(self):
+        found, _ = scan_risks.scan(os.path.join(TEMPLATES, "patterns"))
+        self.assertEqual([(f.file, f.line) for f in found if f.id == "RES-DB-03"], [])
 
     def test_redis_from_code(self):
         self.java("C.java", "class C { StringRedisTemplate t; }")

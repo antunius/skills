@@ -4,7 +4,7 @@
     python scan_risks.py <repo> [--format text|json|markdown] [--output FILE]
                                 [--fail-on high|medium|low] [--include-tests] [--flows | --failure-points]
 
-Reads .java/.kt files and application*.{yml,yaml,properties}. The configuration is flattened into dotted keys
+Reads .java/.kt files, application*.{yml,yaml,properties} and the .sql files (tables and indexes). The configuration is flattened into dotted keys
 with relaxed binding (lowercase, without '-' or '_'), so `connect-timeout`, `connectTimeout` and
 `connect_timeout` are the same key. Methods are extracted approximately (annotations + signature +
 brace matching; `fun` in Kotlin). Ignores target/, build/, .git/, node_modules/ and, by default, src/test.
@@ -27,6 +27,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import error_paths as ep  # noqa: E402
+import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
 
@@ -62,6 +63,8 @@ FIX = {
     "hikari": "spring.datasource.hikari.connection-timeout — references/java-spring.md §2",
     "statement": "statement_timeout in the URL, query timeout or spring.transaction.default-timeout — "
                  "references/java-spring.md §2",
+    "index": "Confirm with explain on a table of production size, then create index concurrently in a new migration — "
+             "references/faults/database.md (Missing index)",
     "redis": "spring.data.redis.timeout (and connect-timeout) — references/java-spring.md §2",
     "saga": "Saga: persisted state per step, idempotent compensation and resumption — templates/patterns/saga/; "
             "references/faults/consistency.md (Failure in the middle of a flow; per-step decision); "
@@ -557,6 +560,8 @@ class Scanner:
         self.include_tests = include_tests
         self.sources: List[SourceFile] = []
         self.config = Config()
+        self.sql_files: List[Tuple[str, str]] = []
+        self.changelog_tables: Set[str] = set()     # tables a Liquibase changelog in XML/YAML/JSON changes
         self.warnings: List[str] = []
         self.findings: List[Finding] = []
 
@@ -576,6 +581,13 @@ class Scanner:
                 err = parse_config_text(_read(path), rel, self.config)
                 if err:
                     self.warnings.append(err)
+            elif fn.endswith(".sql"):
+                self.sql_files.append((rel, _read(path)))
+            elif fn.endswith((".xml", ".yml", ".yaml", ".json")):
+                text = _read(path)
+                if "databaseChangeLog" in text:
+                    self.changelog_tables.update(
+                        n.lower() for n in re.findall(r"\b(?:baseT|t)ableName\"?\s*[:=]\s*[\"']?(\w+)", text))
 
     def add(self, rule: str, severity: str, file: str, line: int, message: str, fix: str,
             confidence: str = MEDIUM) -> None:
@@ -593,7 +605,7 @@ class Scanner:
             self.locked.update(locked_finders(src))
         for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_multi_store_flow, self.r_jobs,
                      self.r_listeners,
-                     self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_cache,
+                     self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_indexes, self.r_cache,
                      self.r_kafka_acks):
             rule()
         self.findings.sort(key=lambda f: (-SEVERITY_RANK[f.severity], f.file, f.line, f.id))
@@ -1457,6 +1469,33 @@ class Scanner:
                      "no statement timeout (statement_timeout in the URL, query.timeout or "
                      "spring.transaction.default-timeout): a stuck query holds the pool's connection", "statement",
                      MEDIUM)
+
+    def r_indexes(self) -> None:
+        """A filter with no index reads the whole table: fast in tests, slow once the table grows."""
+        mongo = {m.group(1) for src in self.sources
+                 for m in re.finditer(r"interface\s+(\w+)\s*(?:extends|:)\s*[\w.]*Mongo\w*\s*<", src.masked)}
+        ddl = value_str(getattr(self.config.get("spring.jpa.hibernate.ddlauto"), "value", "")).lower()
+        found, unread = missing_indexes.find_missing(
+            self.sources, {src.rel: without_comments(src.text) for src in self.sources},
+            {repo: entity for repo, entity in self.repos.items() if repo not in mongo}, self.sql_files,
+            self.changelog_tables, ddl in ("create", "create-drop", "update"),
+            any(re.search(r"jdbc:(?:\w+:)?(?:mysql|mariadb)", value_str(e.value))
+                for entries in self.config.entries.values() for e in entries))
+        for m in found:
+            target = f"{m.table} ({', '.join(m.columns)})"
+            if m.foreign_key:
+                self.add("RES-DB-03", LOW, m.file, m.line,
+                         f"foreign key without an index: {target} — deleting the parent row or joining by it reads the whole table, "
+                         "with the parent locked meanwhile", "index", MEDIUM)
+                continue
+            notes = "; an index helps only if the value searched is rare" if m.few_values else ""
+            notes += "; @Index/unique is on the entity, but the migrations do not create it" if m.annotated else ""
+            notes += f"; {m.others} more with the same filter" if m.others else ""
+            self.add("RES-DB-03", LOW if m.few_values else MEDIUM, m.file, m.line,
+                     f"query filters by {target} and no index starts with it — it reads the whole table, and as the table grows it holds "
+                     f"the pool's connections{notes}", "index", MEDIUM)
+        if unread:
+            self.warnings.append(f"indexes not verified: no readable DDL in the repository for {', '.join(unread)}")
 
     def r_cache(self) -> None:
         cfg = self.config.any_key(r"^spring\.(?:data\.)?redis\.") or (

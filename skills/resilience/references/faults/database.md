@@ -23,6 +23,20 @@ faults:
 
 **How to verify:** no request above the budget; `QueryTimeoutException` (SQLState `57014`) in the log instead of stuck threads; pending returns to 0 after `finally`.
 
+## Missing index
+
+**Symptom:** a query that was fast at launch gets slower as the table grows, until it becomes the "Slow query" above: p99 rising over weeks with the same traffic, `seq_scan` and `seq_tup_read` growing in `pg_stat_user_tables`, pool busy, then timeouts on routes that do not use that table. The scan points it out as `RES-DB-03`.
+
+**How to inject:** data volume, not latency. Fill the table with a production-like number of rows and distribution (`insert into orders … select … from generate_series(1, 1000000)`, then `analyze orders`) and run the same load.
+
+**What breaks without protection:** each call reads the whole table; `statement_timeout` protects the pool, but turns the slow query into an error. An `update`/`delete` without an index is worse: in InnoDB it locks every row it reads, and in Postgres deleting a parent row reads the whole child table for each foreign key without an index (InnoDB creates that index, Postgres does not).
+
+**Correct pattern:** an index that starts with the columns compared by equality, then the range or sort column: `where customer_id = ? and created_at > ?` → `(customer_id, created_at)`. A rare value in a column with few values (`status = 'DUE'`) → a partial index `… where status = 'DUE'`. `lower(email) = ?` → an index on `lower(email)`; `IgnoreCase` in Spring Data generates `upper(...)`. In production, `create index concurrently`, in a migration of its own outside a transaction (Flyway: `executeInTransaction=false` in the `.sql.conf` file).
+
+**Common mistake when applying it:** `@Index` on the entity with Flyway/Liquibase (it only creates something with `ddl-auto`); a plain `create index` on a large table (blocks writes until it ends); one index per column instead of one for the query; an index for every finding (each one makes writes slower, and a small table does not need it); not checking for an `invalid` index after a `concurrently` that failed.
+
+**How to verify:** `explain (analyze, buffers)` on the table with volume: `Seq Scan` with a high `Rows Removed by Filter` before, `Index Scan` after; same load, before/after p99. On an almost empty table the planner chooses `Seq Scan` even with the index, so it proves nothing.
+
 ## Exhausted pool (Hikari)
 
 **Symptom:** `SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms`, which Spring wraps in `CannotCreateTransactionException`; `hikaricp_connections_timeout_total` rising.
@@ -133,6 +147,7 @@ faults:
 | Failure | Injector | Pattern | Common mistake |
 |---|---|---|---|
 | Slow query | Chaos Monkey `repository` / toxic `latency` | `statement_timeout` + transaction timeout + `connection-timeout` | pool timeout only |
+| Missing index | table with production volume | index in the order equality → range, `concurrently` | `@Index` on the entity only |
 | Exhausted pool | lock through `psql` + load | no remote I/O in the transaction, `open-in-view: false`, pool + bulkhead | giant pool |
 | Deadlock / serialization | load in reverse order | lock order + retry of the whole transaction | retry inside the transaction |
 | Failover | `docker restart` with `when: during` | multi-host `targetServerType`, `max-lifetime`, readiness | liveness with db |

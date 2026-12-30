@@ -109,7 +109,7 @@ Read the file of the mode before starting: the steps, the deliverable and the ch
 | Bringing the app up in Docker (with or without a Dockerfile), isolation, smoke test, shutdown | `references/environment.md` |
 | Pattern index: when to use, when NOT to use, anti-pattern | `references/patterns.md` |
 | External API/HTTP slow, down, 5xx, 429, contract | `references/faults/http-dependency.md` |
-| Slow database, exhausted pool, deadlock, failover | `references/faults/database.md` |
+| Slow database, missing index, exhausted pool, deadlock, failover | `references/faults/database.md` |
 | Kafka/queue: duplicates, ordering, poison, lag, broker down | `references/faults/messaging.md` |
 | Dual write, saga, multi-step endpoint/listener, partial batch, remote call in a transaction | `references/faults/consistency.md` |
 | API idempotency, duplicate request, concurrency, invariants | `references/faults/business-rules.md` |
