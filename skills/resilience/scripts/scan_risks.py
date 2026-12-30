@@ -548,6 +548,7 @@ class SourceFile:
     kotlin: bool
     masked: str = ""
     methods: List[Method] = field(default_factory=list)
+    var_types: Dict[str, Optional[str]] = field(default_factory=dict, repr=False, compare=False)   # answers of _var_type
 
     def line_at(self, idx: int) -> int:
         return self.text.count("\n", 0, idx) + 1
@@ -871,9 +872,11 @@ class Scanner:
 
     @staticmethod
     def _var_type(src: SourceFile, var: str) -> Optional[str]:
-        m = re.search(r"\b([A-Z]\w*)(?:\s*<[^;=(){}]*>)?\s+" + re.escape(var) + r"\s*[;=,)]", src.masked) or \
-            re.search(r"\b" + re.escape(var) + r"\s*:\s*([A-Z]\w*)", src.masked)
-        return m.group(1) if m else None
+        if var not in src.var_types:                  # each answer reads the whole file: once per name, not per call
+            m = re.search(r"\b([A-Z]\w*)(?:\s*<[^;=(){}]*>)?\s+" + re.escape(var) + r"\s*[;=,)]", src.masked) or \
+                re.search(r"\b" + re.escape(var) + r"\s*:\s*([A-Z]\w*)", src.masked)
+            src.var_types[var] = m.group(1) if m else None
+        return src.var_types[var]
 
     def _callees(self, src: SourceFile, meth: Method) -> List[Tuple[int, Optional[str], str, List[Tuple[SourceFile, Method]]]]:
         """Calls in the body: (position, target type, name, repository methods that may serve it)."""

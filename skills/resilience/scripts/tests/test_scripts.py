@@ -1053,6 +1053,14 @@ class B {}""")
         found, _ = scan_risks.scan(os.path.join(TEMPLATES, "patterns"))
         self.assertEqual([(f.file, f.line) for f in found if f.id == "RES-DB-03"], [])
 
+    def test_type_of_a_variable_is_searched_once_per_file(self):
+        self.java("S.java", "class S { private final ARepository a; %s }" %
+                  " ".join("void m%d() { a.save(x); }" % i for i in range(50)))
+        scanner = scan_risks.Scanner(self.tmp)
+        with mock.patch.object(scan_risks.re, "escape", wraps=re.escape) as escape:
+            scanner.scan()
+        self.assertLess(sum(1 for c in escape.call_args_list if c.args == ("a",)), 5)
+
     def test_redis_from_code(self):
         self.java("C.java", "class C { StringRedisTemplate t; }")
         self.assertEqual(self.ids(), ["RES-CACHE-01"])
