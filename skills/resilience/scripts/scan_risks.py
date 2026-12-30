@@ -4,8 +4,8 @@
     python scan_risks.py <repo> [--format text|json|markdown] [--output FILE]
                                 [--fail-on high|medium|low] [--include-tests] [--flows | --failure-points]
 
-Reads .java/.kt files, application*.{yml,yaml,properties}, the .sql files (tables and indexes) and the Maven/Gradle build
-files (which data stores the project uses). The configuration is flattened into dotted keys
+Reads .java/.kt files, application*.{yml,yaml,properties}, the .sql files (tables and indexes), the .js files that create MongoDB
+indexes and the Maven/Gradle build files (which data stores the project uses). The configuration is flattened into dotted keys
 with relaxed binding (lowercase, without '-' or '_'), so `connect-timeout`, `connectTimeout` and
 `connect_timeout` are the same key. Methods are extracted approximately (annotations + signature +
 brace matching; `fun` in Kotlin). Ignores target/, build/, .git/, node_modules/ and, by default, src/test.
@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import error_paths as ep  # noqa: E402
 import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
+import rules_mongo  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
 from stores import RELATIONAL, URL, Stores, recognize, repo_key, repository_entity, repository_store, resolved  # noqa: E402
 
@@ -79,6 +80,12 @@ FIX = {
                     "(Standard Edition is reported to refuse it: test on your edition) — references/faults/database.md (Missing index)",
     "index-postgres": "Confirm with explain on a table of production size, then create index concurrently in a new "
                       "migration — references/faults/database.md (Missing index)",
+    "mongo-index": "Confirm with explain(\"executionStats\") on a collection of production size, then create the index in a migration — "
+                   "references/faults/mongodb.md (Missing index)",
+    "mongo-annotation": "Create the index in a migration (Mongock, a .js script), or indexOps(...) at startup — "
+                        "references/faults/mongodb.md (Index that nobody creates)",
+    "mongo-timeout": "timeoutMS (driver 5.2+) or socketTimeoutMS in the URI, above the slowest legitimate query — "
+                     "references/faults/mongodb.md (No operation timeout)",
     "redis": "spring.data.redis.timeout (and connect-timeout) — references/java-spring.md §2",
     "saga": "Saga: persisted state per step, idempotent compensation and resumption — templates/patterns/saga/; "
             "references/faults/consistency.md (Failure in the middle of a flow; per-step decision); "
@@ -577,6 +584,8 @@ class Scanner:
         self.sql_files: List[Tuple[str, str]] = []
         self.changelog_tables: Set[str] = set()     # tables a Liquibase changelog in XML/YAML/JSON changes
         self.build_files: List[Tuple[str, str]] = []
+        self.js_files: List[SourceFile] = []        # the ones that create or drop an index
+        self.clean: Dict[str, str] = {}             # file → text without comments, strings and positions kept
         self.stores = Stores([], "")
         self.repo_stores: Dict[str, str] = {}       # repo_key → store ("" when not recognized)
         self.repo_entities: Dict[str, Tuple[str, str]] = {}   # repo_key → (file of the entity, "" when not found; its name)
@@ -603,6 +612,10 @@ class Scanner:
                 self.build_files.append((rel, _read(path)))
             elif fn.endswith(".sql"):
                 self.sql_files.append((rel, _read(path)))
+            elif fn.endswith(".js"):
+                text = _read(path)
+                if re.search(r"\b(?:create|ensure|drop)Index", text):
+                    self.js_files.append(SourceFile(path, rel, text, False, mask_source(text)))
             elif fn.endswith((".xml", ".yml", ".yaml", ".json")):
                 text = _read(path)
                 if "databaseChangeLog" in text:
@@ -615,6 +628,7 @@ class Scanner:
 
     def scan(self) -> List[Finding]:
         self.load()
+        self.clean = {src.rel: without_comments(src.text) for src in self.sources + self.js_files}
         self.entities: Dict[str, EntityInfo] = {}
         self.repos: Dict[str, str] = {}
         self.locked: set = set()
@@ -634,7 +648,7 @@ class Scanner:
                                  "belongs to which; if they are separate services, scan each folder on its own")
         for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_multi_store_flow, self.r_jobs,
                      self.r_listeners,
-                     self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_indexes, self.r_cache,
+                     self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_indexes, self.r_stores, self.r_cache,
                      self.r_kafka_acks):
             rule()
         self.findings.sort(key=lambda f: (-SEVERITY_RANK[f.severity], f.file, f.line, f.id))
@@ -1520,7 +1534,7 @@ class Scanner:
         """A filter with no index reads the whole table: fast in tests, slow once the table grows."""
         ddl = value_str(getattr(self.config.get("spring.jpa.hibernate.ddlauto"), "value", "")).lower()
         found, unread = missing_indexes.find_missing(
-            self.sources, {src.rel: without_comments(src.text) for src in self.sources},
+            self.sources, self.clean,
             {key: entity for key, entity in self.repo_entities.items() if self.repo_stores[key] == "relational"}, self.sql_files,
             self.changelog_tables, ddl in ("create", "create-drop", "update"),
             self.stores.dialect)
@@ -1548,6 +1562,14 @@ class Scanner:
                      f"the pool's connections{notes}", fix, LOW if unsure else MEDIUM)
         if unread:
             self.warnings.append(f"indexes not verified: no readable DDL in the repository for {', '.join(unread)}")
+
+    def r_stores(self) -> None:
+        """The rules of each NoSQL store, in a module of its own."""
+        for module in (rules_mongo,):
+            hits, warnings = module.find(self)
+            for h in hits:
+                self.add(h.rule, h.severity, h.file, h.line, h.message, h.fix, h.confidence)
+            self.warnings += warnings
 
     def r_cache(self) -> None:
         cfg = self.config.any_key(r"^spring\.(?:data\.)?redis\.") or (

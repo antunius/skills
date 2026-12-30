@@ -65,6 +65,18 @@ class Stores:
     dialect: str                                      # one of RELATIONAL, "" when none or several
 
 
+@dataclass
+class Hit:
+    """A finding of the rules of one store; `fix` is a key of FIX in scan_risks.py."""
+    rule: str
+    severity: str
+    file: str
+    line: int
+    message: str
+    fix: str
+    confidence: str = "medium"
+
+
 def resolved(value: Any) -> Optional[str]:
     """`${X:default}` → `default`; `${X}` → None; text with a placeholder inside → as written."""
     if value is None:
@@ -205,9 +217,9 @@ def repository_entity(src: Any, interface: str, sources: List[Any]) -> Tuple[str
     return owner.rel if owner else "", entity
 
 
-def entity_source(src: Any, name: str, sources: List[Any]) -> Optional[Any]:
+def entity_source(src: Any, name: str, sources: List[Any], kind: str = "class|record") -> Optional[Any]:
     """The file that declares the class `src` calls `name`; None when it is outside the project or more than one fits."""
-    return _declaring(src, name, sources, "class|record")
+    return _declaring(src, name, sources, kind)
 
 
 def annotations(src: Any, name: str) -> str:
@@ -218,6 +230,15 @@ def annotations(src: Any, name: str) -> str:
 
 def is_entity(src: Any, name: str) -> bool:
     return bool(re.search(r"@[\w.]*\bEntity\b", annotations(src, name)))
+
+
+def document_store(src: Any, name: str) -> str:
+    """"mongodb" or "elasticsearch" for a class with @Document: Spring Data has one for each; "" for any other."""
+    notes = annotations(src, name)
+    if not re.search(r"@[\w.]*\bDocument\b", notes) or OTHER_MAPPING.search(src.masked):
+        return ""
+    elastic = "indexName" in notes or "data.elasticsearch" in src.masked and "data.mongodb" not in src.masked
+    return "elasticsearch" if elastic else "mongodb"
 
 
 def _entity(src: Any, interface: str, sources: List[Any]) -> Tuple[Optional[Any], str]:
@@ -293,10 +314,7 @@ def _entity_store(owner: Any, entity: str) -> str:
         return "redis"
     if OTHER_MAPPING.search(owner.masked):
         return ""
-    if re.search(r"@[\w.]*\bDocument\b", notes):      # Spring Data has one for each of the two stores
-        elastic = "indexName" in notes or "data.elasticsearch" in owner.masked and "data.mongodb" not in owner.masked
-        return "elasticsearch" if elastic else "mongodb"
-    return "relational"                               # Spring Data JDBC needs no annotation on the class
+    return document_store(owner, entity) or "relational"      # Spring Data JDBC needs no annotation on the class
 
 
 def _before(masked: str, pos: int) -> str:

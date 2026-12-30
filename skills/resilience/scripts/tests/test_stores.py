@@ -19,6 +19,7 @@ from typing import Dict, List, Tuple
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import missing_indexes  # noqa: E402
+import rules_mongo  # noqa: E402
 import scan_risks  # noqa: E402
 import stores  # noqa: E402
 
@@ -69,6 +70,11 @@ class Fixture(unittest.TestCase):
         scanner = scan_risks.Scanner(self.tmp)
         scanner.scan()
         return scanner
+
+    def mongodb(self, index: str) -> None:
+        """MongoDB with a timeout and one index: nothing left to warn about."""
+        self.conf("spring.data.mongodb.uri=mongodb://h/db?timeoutMS=2000\n", "application.properties")
+        self.file("migrations/001.js", index)
 
     def stores(self) -> stores.Stores:
         return self.scanner().stores
@@ -232,6 +238,7 @@ class TestRepositories(Fixture):
         self.java("OrderRepository.java", "interface OrderRepository extends JpaRepository<Order, Long> { Order findByEmail(String e); }")
         self.java("Order2.java", "@Document class Order2 { @Id String id; String email; }")
         self.java("Order2Repository.java", "interface Order2Repository extends MongoRepository<Order2, String> { Order2 findByEmail(String e); }")
+        self.mongodb("db.order2.createIndex({ email: 1 })")
         self.java("Product.java", '@Document(indexName = "p") class Product { @Id String id; String name; }')
         self.java("ProductRepository.java",
                   "interface ProductRepository extends ElasticsearchRepository<Product, String> { Product findByName(String n); }")
@@ -278,6 +285,8 @@ class TestRepositories(Fixture):
                     with self.subTest(parent=parent, jpa=jpa, query=query):
                         self.clear()
                         self.file("db/V1__a.sql", self.PRODUCTS)
+                        if parent == "MongoRepository":
+                            self.mongodb("db.product.createIndex({ name: 1 })")
                         self.java(f"{jpa}/Product.java", self.JPA % f"com.x.{jpa}")
                         self.java(f"{other}/Product.java", f"package com.x.{other};\n{document} class Product {{ @Id String id; String name; }}")
                         self.java(f"{jpa}/ProductJpaRepository.java",
@@ -318,6 +327,7 @@ class TestRepositories(Fixture):
     def test_two_stores_in_one_kotlin_file(self):
         """An interface without a body does not own the methods of the next one."""
         self.file("db/V1__a.sql", self.PRODUCTS)
+        self.mongodb("db.item.createIndex({ name: 1 })")
         self.java("All.kt", """
             @Entity @Table(name = "products") class Product(@Id val id: Long, val name: String)
             @Document class Item(@Id val id: String, val name: String)
@@ -671,6 +681,371 @@ class TestDialects(Fixture):
                 self.assertIn(text, finding.fix)
                 heads.add(finding.message.split(" — ")[0])
         self.assertEqual(len(heads), 1)
+
+
+class TestMongo(Fixture):
+    URI = "spring.data.mongodb.uri=mongodb://h/db?timeoutMS=2000\n"
+    AUTO = "spring.data.mongodb.auto-index-creation=true\n"
+    IMPORTS = ("import org.springframework.data.mongodb.core.*; import org.springframework.data.mongodb.core.index.*; "
+               "import org.springframework.data.mongodb.core.mapping.*; import org.springframework.data.mongodb.core.query.*;\n")
+    ORDER = ("@Document(\"orders\") class Order { @Id String id; private String email; String name; String status; "
+             "Address address; List<Item> items; Map<String, String> tags; }\n"
+             "class Address { String city; }\nclass Item { @Field(\"code\") String sku; }\n")
+    OTHER = "db.orders.createIndex({ other: 1 })\n"         # one index takes effect in the project
+
+    def project(self, order: str = "", repo: str = "", code: str = "", js: str = OTHER, conf: str = URI) -> None:
+        self.clear()
+        self.conf(conf, "application.properties")
+        if js:
+            self.file("migrations/001.js", js)
+        self.java("Order.java", self.IMPORTS + (order or self.ORDER))
+        if repo:
+            self.java("OrderRepository.java", "interface OrderRepository extends MongoRepository<Order, String> { %s }" % repo)
+        if code:
+            self.java("Dao.java", self.IMPORTS + "class Dao { MongoTemplate template; %s }" % code)
+
+    def mongo(self, rule: str = "RES-MONGO-01") -> List[Tuple[str, str]]:
+        """(severity, target) of each finding of the rule."""
+        return [(f.severity, re.search(r"orders? \(([^)]*)\)", f.message).group(1)) for f in self.found() if f.id == rule]
+
+    def assertReported(self, expected: str) -> None:
+        self.assertEqual(self.mongo(), [("medium", expected)] if expected else [])
+
+    def test_filter_without_index(self):
+        find = "List<Order> a(String x) { return template.find(%s, Order.class); }"
+        for label, args in (
+                ("derived", dict(repo="List<Order> findByEmail(String e);")),
+                ("derived with a sort", dict(repo="@Query(sort = \"{ name: 1 }\") List<Order> findByEmail(String e);")),
+                ("json", dict(repo="@Query(\"{ 'email': ?0 }\") List<Order> a(String e);")),
+                ("json with projection", dict(repo="@Query(fields = \"{ 'name': 1 }\", value = \"{ email : ?0 }\") List<Order> a(String e);")),
+                ("json in a text block", dict(repo="@Query(\"\"\"\n  {\n   'email': { $in: ?0 }\n  }\n  \"\"\")\n List<Order> a(List<String> e);")),
+                ("json joined", dict(repo="@Query(\"{ 'email': ?0, \"\n + \"'name': { $ne: ?1 } }\") List<Order> a(String e, String n);")),
+                ("json with SpEL", dict(repo="@Query(\"{ 'email': ?#{ [0] ? {$exists :true} : [1] } }\") List<Order> a(String e);")),
+                ("json $and", dict(repo="@Query(\"{ $and: [ { email: ?0 }, { name: { $not: { $eq: 'x' } } } ] }\") List<Order> a(String e);")),
+                ("criteria", dict(code=find % "new Query(Criteria.where(\"email\").is(x))")),
+                ("static where", dict(code=find % "query(where(\"email\").is(x))")),
+                ("Query.query", dict(code=find % "Query.query(Criteria.where(\"email\").gte(x).lt(y)).limit(10)")),
+                ("addCriteria", dict(code=find % "new Query().addCriteria(new Criteria(\"email\").is(x)).with(page)")),
+                ("multi-line", dict(code=find % "Query.query(\n  Criteria\n   .where(\"email\")\n   .is(x)\n   .and(\"name\").ne(y))")),
+                ("andOperator", dict(code=find % "new Query(new Criteria().andOperator(where(\"email\").is(x), where(\"name\").ne(\"(\")))")),
+                ("variable", dict(code="Order a() { Query q = new Query(); q.addCriteria(where(\"email\").is(x)); q.limit(1); "
+                                       "return template.findOne(q, Order.class); }")),
+                ("criteria variable", dict(code="Order a() { Criteria c = where(\"email\").is(x); Query q = query(c); "
+                                                "return this.template.findOne(q, Order.class); }")),
+                ("updateFirst", dict(code="void a() { template.updateFirst(query(where(\"email\").is(x)), new Update().set(\"name\", y), Order.class); }")),
+                ("remove", dict(code="void a() { template.remove(query(where(\"email\").is(x)), Order.class); }")),
+                ("collection name", dict(code="static final String C = \"orders\"; void a() { template.remove(query(where(\"email\").is(x)), C); }")),
+                ("field constant", dict(code="static final String F = \"email\"; void a() { template.exists(query(where(F).is(x)), Order.class); }")),
+                ("fluent", dict(code="void a() { template.query(Order.class).matching(query(where(\"email\").is(x))).all(); }")),
+                ("fluent criteria", dict(code="void a() { template.update(Order.class).matching(where(\"email\").is(x)).apply(u).first(); }")),
+                ("findDistinct", dict(code="void a() { template.findDistinct(query(where(\"email\").is(x)), \"name\", Order.class, String.class); }")),
+                ("BasicQuery", dict(code=find % "new BasicQuery(\"{ email: 'a' }\")"))):
+            with self.subTest(label):
+                self.project(**args)
+                self.assertReported("email")
+        self.project(repo="List<Order> findByEmail(String e);")
+        finding = [f for f in self.found() if f.id == "RES-MONGO-01"][0]
+        self.assertEqual((finding.file, finding.line), ("src/main/java/x/OrderRepository.java", 1))
+        self.assertIn("references/faults/mongodb.md", finding.fix)
+
+    def test_kotlin(self):
+        self.clear()
+        self.conf(self.URI, "application.properties")
+        self.file("db/001.js", self.OTHER)
+        self.java("Order.kt", self.IMPORTS.replace(";", "\n") +
+                  '@Document(collection = "orders")\n@CompoundIndexes(CompoundIndex(def = "{\'name\': 1, \'status\': 1}"))\n'
+                  'data class Order(\n  @Id val id: String? = null,\n  val email: String,\n  @Indexed(unique = true) val code: String,\n'
+                  '  @field:Indexed val phone: String?,\n  val name: String = "a, b",\n  val address: Address\n) : Base()\n\n'
+                  'data class Address(@Indexed val city: String, val zip: String)\nopen class Base { var tenant: String = "" }\n')
+        self.java("OrderRepository.kt", "interface OrderRepository : CoroutineCrudRepository<Order, String> {\n"
+                  "  suspend fun findByEmail(email: String): Order?\n  @Query(\"{ '\\$or': [ { 'address.zip': ?0 } ] }\")\n  fun a(z: String): Flow<Order>\n"
+                  "  fun findByTenant(t: String): Flow<Order>\n  fun findByCode(c: String): Order?\n  fun findByAddressCity(c: String): Order?\n}\n")
+        self.java("Dao.kt", self.IMPORTS.replace(";", "\n") +
+                  "class Dao(private val template: ReactiveMongoTemplate) {\n"
+                  "  fun a(x: String) = template.find<Order>(Query(Criteria.where(\"address.zip\").`is`(x).and(\"tenant\").isEqualTo(x)))\n"
+                  "  fun b(x: String) {\n    val query = Query()\n      .addCriteria(Order::address / Address::zip isEqualTo x)\n"
+                  "    template.findOne(query, Order::class.java)\n  }\n}\n")
+        self.assertEqual(sorted(t for _, t in self.mongo()), ["address.zip", "address.zip, tenant", "email", "tenant"])
+        self.assertEqual(sorted(t for _, t in self.mongo("RES-MONGO-02")), ["address.city", "code", "name, status", "phone"])
+        self.conf(self.URI + self.AUTO, "application.properties")
+        self.assertEqual(self.mongo("RES-MONGO-02"), [])
+
+    def test_record_and_reactive(self):
+        self.project("@Document record Order(@Id String id, @Indexed(unique = true) String code, String email, Map<String, Integer> m, "
+                     "Address address) { }\nrecord Address(@Indexed String city, String zip) { }")
+        self.file("migrations/001.js", "db.order.createIndex({ other: 1 })")
+        self.java("R.java", "interface R extends ReactiveMongoRepository<Order, String> { Flux<Order> findByEmail(String e); "
+                            "Flux<Order> findByAddressZip(String z); Mono<Order> findByCode(String c); }")
+        self.assertEqual(sorted(t for _, t in self.mongo()), ["address.zip", "email"])
+        self.assertEqual(sorted(t for _, t in self.mongo("RES-MONGO-02")), ["address.city", "code"])
+
+    def test_field_names(self):
+        order = "@Document(\"orders\") class Order { String id; @Field(\"mail\") String email; Address address; List<Item> items; %s } "
+        nested = "class Address { String id, city; } class Item { @Field(name = \"code\") String sku; }"
+        for repo, js, expected in (
+                ("List<Order> findByEmail(String e);", "db.orders.createIndex({ mail: 1 })", ""),
+                ("List<Order> findByEmail(String e);", "db.orders.createIndex({ email: 1 })", "mail"),
+                ("@Query(\"{ 'email': ?0 }\") List<Order> a(String e);", "db.orders.createIndex({ mail: 1 })", ""),
+                ("List<Order> findByAddressCity(String e);", "db.orders.createIndex({ 'address.city': 1 })", ""),
+                ("List<Order> findByAddress_City(String e);", "db.orders.createIndex({ 'address.city': 1 })", ""),
+                ("@Query(\"{ 'address.city': ?0 }\") List<Order> a(String e);", "db.orders.createIndex({ 'address.city': 1 })", ""),
+                ("@Query(\"{ 'address.city': ?0 }\") List<Order> a(String e);", "db.orders.createIndex({ city: 1 })", "address.city"),
+                ("List<Order> findByItemsSku(String e);", "db.orders.createIndex({ 'items.code': 1 })", ""),
+                ("@Query(\"{ items: { $elemMatch: { sku: ?0 } } }\") List<Order> a(String e);", "db.orders.createIndex({ 'items.code': 1 })", ""),
+                ("@Query(\"{ 'items.0.sku': ?0 }\") List<Order> a(String e);", self.OTHER, "items.code"),
+                ("List<Order> findByAddressId(String e);", "db.orders.createIndex({ 'address._id': 1 })", ""),
+                # not a field of the class: the scan does not guess
+                ("List<Order> findByWhatever(String e);", self.OTHER, ""), ("@Query(\"{ '?0': ?1 }\") List<Order> a(String k, String e);", self.OTHER, "")):
+            with self.subTest(repo=repo, js=js):
+                self.project(order % "" + nested, repo, js=js)
+                self.assertReported(expected)
+        self.project(order % "" + nested, code="void a() { template.indexOps(Order.class).ensureIndex(new Index().on(\"email\", ASC)); }",
+                     repo="List<Order> findByEmail(String e);", js="")
+        self.assertReported("")
+        self.project(order % "@DBRef Customer customer; Map<String, String> tags;" + nested + " class Customer { String id; String tax; }",
+                     "List<Order> findByCustomerTax(String t); @Query(\"{ 'tags.a': ?0 }\") List<Order> a(String e);")
+        self.assertReported("tags.a")
+
+    def test_properties_in_a_compound_index(self):
+        """Spring translates them to the stored names: address.id is stored as address._id."""
+        self.project("@CompoundIndex(def = \"{ 'address.id': 1, 'mail': 1 }\") " + self.ORDER.replace("String city", "String id"),
+                     "List<Order> findByAddressId(String i);", conf=self.URI + self.AUTO)
+        self.assertReported("")
+        self.project("@CompoundIndex(def = \"{ 'address.id': 1 }\") " + self.ORDER.replace("String city", "String id"),
+                     code="void a() { template.indexOps(Order.class).ensureIndex(new Index().on(\"address.id\", ASC)); }")
+        self.assertEqual(self.mongo("RES-MONGO-02"), [])
+        self.project("@CompoundIndex(def = \"{ 'name': 1 }\") " + self.ORDER,      # it may be the one created in the loop
+                     code="void a() { for (String f : names) template.indexOps(Order.class).ensureIndex(new Index().on(f, ASC)); }")
+        self.assertEqual(self.mongo("RES-MONGO-02"), [])
+        self.assertTrue(any("orders (name)" in w for w in self.warnings()))
+
+    def test_inherited_fields_and_collection(self):
+        self.project("@Document(\"orders\") abstract class Base { @Indexed String tenant; String email; } class Order extends Base { String name; }",
+                     "List<Order> findByTenant(String t); List<Order> findByEmail(String e);")
+        self.assertReported("email")
+        self.assertEqual(self.mongo("RES-MONGO-02"), [("medium", "tenant")])
+
+    def test_index_that_takes_effect(self):
+        repo = "List<Order> findByEmail(String e);"
+        java = "void a() { %s }"
+        for label, args in (
+                ("ensureIndex", dict(code=java % "template.indexOps(Order.class).ensureIndex(new Index().on(\"email\", Direction.ASC).unique());")),
+                ("createIndex of Spring", dict(code=java % "template.indexOps(\"orders\").createIndex(new Index(\"email\", Direction.ASC));")),
+                ("variable", dict(code=java % "IndexOperations ops = template.indexOps(Order.class);\n var i = new Index().on(\"email\", ASC);\n ops.ensureIndex(i);")),
+                ("compound", dict(code=java % "template.indexOps(Order.class).ensureIndex(new CompoundIndexDefinition(new Document(\"email\", 1).append(\"status\", 1)));")),
+                ("hashed", dict(code=java % "template.indexOps(Order.class).ensureIndex(HashedIndex.hashed(\"email\"));")),
+                ("driver", dict(code=java % "template.getCollection(\"orders\").createIndex(Indexes.ascending(\"email\"), new IndexOptions().unique(true));")),
+                ("driver, by class", dict(code=java % "template.getCollection(template.getCollectionName(Order.class)).createIndex(ascending(\"email\", \"name\"));")),
+                ("driver, several", dict(code=java % "MongoCollection<Document> c = db.getCollection(\"orders\"); c.createIndexes(List.of("
+                                                     "new IndexModel(Indexes.ascending(\"name\")), new IndexModel(Indexes.compoundIndex(Indexes.descending(\"email\"), Indexes.ascending(\"name\")))));")),
+                ("driver, document", dict(code=java % "db.getCollection(\"orders\").createIndex(Document.parse(\"{ email: 1 }\"));")),
+                ("constants", dict(code="static final String C = \"orders\"; static final String F = \"email\"; "
+                                        "void a() { template.indexOps(C).ensureIndex(new Index().on(F, ASC)); }")),
+                ("mongock", dict(code="@Execution public void run(MongoTemplate t) { t.indexOps(Order.class).ensureIndex(new Index().on(\"email\", ASC).named(\"mail\")); } "
+                                      "@RollbackExecution public void undo(MongoTemplate t) { t.indexOps(Order.class).dropIndex(\"mail\"); }")),
+                ("resolver", dict(order=self.ORDER.replace("private String email", "@Indexed private String email"),
+                                  code=java % "new MongoPersistentEntityIndexResolver(ctx).resolveIndexFor(Order.class).forEach(ops::ensureIndex);")),
+                ("shell", dict(js="db.orders.createIndex({email: 1});")),
+                ("shell, more spellings", dict(js="db.getCollection('orders').createIndex(\n  { 'email': -1, status: 1 },\n  { unique: true }\n)")),
+                ("node", dict(js="module.exports = { async up(db) { await db.collection(\"orders\").createIndex({ email: 1 }) } }")),
+                ("shell, several", dict(js="db.orders.createIndexes([{ name: 1 }, { email: 1 }])")),
+                ("command", dict(js="db.runCommand({ createIndexes: 'orders', indexes: [{ key: { email: 1 }, name: 'e' }] })")),
+                ("wildcard", dict(js="db.orders.createIndex({ '$**': 1 })")),
+                ("ttl", dict(js="db.orders.createIndex({ email: 1 }, { expireAfterSeconds: 60 })")),
+                ("dropped and created again", dict(js="db.orders.createIndex({email: 1});\ndb.orders.dropIndex('email_1');\ndb.orders.createIndex({email: -1});")),
+                ("compound annotation", dict(order="@CompoundIndex(def = \"{'email': 1, 'status': 1}\") " + self.ORDER, conf=self.URI + self.AUTO)),
+                ("compound annotations", dict(order="@CompoundIndexes({ @CompoundIndex(name = \"a\", def = \"{'name': 1}\"), @CompoundIndex(name = \"b\", "
+                                                    "def = \"{'email': 1}\") }) " + self.ORDER, conf=self.URI + self.AUTO)),
+                ("annotation", dict(order=self.ORDER.replace("private String email", "@Indexed(unique = true) private String email"),
+                                    conf=self.URI + self.AUTO.replace("true", "${AUTO:true}"))),
+                ("autoIndexCreation()", dict(order=self.ORDER.replace("private String email", "@Indexed private String email"),
+                                             code="@Override protected boolean autoIndexCreation() { return true; }"))):
+            with self.subTest(label):
+                args.setdefault("js", self.OTHER)
+                self.project(repo=repo, **args)
+                self.assertReported("")
+                self.assertEqual(self.mongo("RES-MONGO-02"), [])
+                self.assertEqual(self.warnings(), [])
+
+    def test_index_that_does_not_serve(self):
+        repo = "List<Order> findByEmail(String e);"
+        for label, args in (
+                ("second field", dict(js="db.orders.createIndex({ status: 1, email: 1 })")),
+                ("another collection", dict(js="db.customers.createIndex({ email: 1 })")),
+                ("comment", dict(js=self.OTHER + "// db.orders.createIndex({ email: 1 })\n/* db.orders.createIndex({ email: 1 }) */")),
+                ("text", dict(js="db.orders.createIndex({ email: 'text' })")),
+                ("geo", dict(js="db.orders.createIndex({ email: '2dsphere' })")),
+                ("dropped", dict(js=self.OTHER + "db.orders.createIndex({ email: 1 })\ndb.orders.dropIndex('email_1')")),
+                ("driver text", dict(code="void a() { db.getCollection(\"orders\").createIndex(Indexes.text(\"email\")); }")),
+                ("TextIndexed", dict(order=self.ORDER.replace("private String email", "@TextIndexed private String email"), conf=self.URI + self.AUTO))):
+            with self.subTest(label):
+                self.project(repo=repo, **args)
+                self.assertReported("email")
+
+    def test_id_and_unusable_filters(self):
+        for repo in ("Optional<Order> findById(String id);", "Order findByIdAndEmail(String id, String e);", "List<Order> findByNameContaining(String n);",
+                     "List<Order> findByStatusNot(String s);", "List<Order> findByNameLike(String n);", "List<Order> findByNameRegex(String n);",
+                     "List<Order> findByEmailExists(boolean b);", "List<Order> findByEmailIgnoreCase(String e);",
+                     "List<Order> findAllByOrderByEmailDesc();", "@Query(\"{ '_id': ?0, email: ?1 }\") Order a(String i, String e);",
+                     "@Query(\"{ email: { $regex: ?0 } }\") Order a(String i);", "@Query(\"{ email: { $regex: '^?0', $options: 'i' } }\") Order a(String i);",
+                     "@Query(\"{ email: /abc/ }\") Order a();", "@Query(\"{ $text: { $search: ?0 } }\") Order a(String i);", "@Query(\"{}\") Order a();",
+                     "@Query(\"{ email: \") Order a();", "@Aggregation(\"{ $match: { email: ?0 } }\") Order findByEmail(String e);"):
+            with self.subTest(repo=repo):
+                self.project(repo=repo)
+                self.assertReported("")
+        for query in ("where(\"id\").is(x)", "where(\"email\").regex(x)", "where(\"email\").ne(x)", "where(\"email\").not().in(x)", "where(key).is(x)",
+                      "where(\"email\").is(x).and(key).is(y)", "new Criteria().andOperator(list)", "build(x)", "where(\"email\").regex(\"^a\", \"i\")"):
+            with self.subTest(query=query):
+                self.project(code="List<Order> a(String x) { return template.find(new Query(%s), Order.class); }" % query)
+                self.assertReported("")
+
+    def test_or_needs_an_index_for_each_side(self):
+        js = "db.orders.createIndex({ email: 1 })"
+        for repo in ("List<Order> findByEmailOrName(String e, String n);", "@Query(\"{ $or: [ { email: ?0 }, { name: ?1 } ] }\") List<Order> a(String e, String n);"):
+            self.project(repo=repo, js=js)
+            self.assertReported("name")
+        self.project(code="void a() { template.find(query(new Criteria().orOperator(where(\"email\").is(x), where(\"name\").is(y))), Order.class); }", js=js)
+        self.assertReported("name")
+        self.project(repo="@Query(\"{ email: ?0, $or: [ { status: 1 }, { name: ?1 } ] }\") List<Order> a(String e, String n);", js=js)
+        self.assertReported("")
+
+    def test_cannot_be_determined(self):
+        """No finding when the collection, or a criterion, is not known."""
+        for code in ("void a(Class<?> type) { template.find(query(where(\"email\").is(x)), type); }",
+                     "void a(String c) { template.find(query(where(\"email\").is(x)), Order.class, c); }",
+                     "void a(Query q) { template.find(q, Order.class); }",
+                     "void a() { Query q = query(where(\"email\").is(x)); restrict(q); template.find(q, Order.class); }",
+                     "void a() { jpa.find(query(where(\"email\").is(x)), Order.class); } R2dbcEntityTemplate jpa;"):
+            with self.subTest(code=code):
+                self.project(code=code)
+                self.assertReported("")
+        for code, js in (("void a() { for (String f : List.of(\"email\")) template.indexOps(Order.class).ensureIndex(new Index().on(f, ASC)); }", self.OTHER),
+                         ("void a(Class<?> type) { template.indexOps(type).ensureIndex(new Index().on(\"email\", ASC)); }", self.OTHER),
+                         ("", "for (const c of names) { db.getCollection(c).createIndex({ email: 1 }) }")):
+            with self.subTest(code=code, js=js):
+                self.project(repo="List<Order> findByEmail(String e);", code=code, js=js)
+                self.assertReported("")
+                self.assertEqual([w for w in self.warnings() if "orders (email)" in w and "not verified" in w], self.warnings())
+                self.assertEqual(len(self.warnings()), 1)
+
+    def test_few_values_is_low(self):
+        self.project(repo="List<Order> findByStatus(String s);")
+        self.assertEqual(self.mongo(), [("low", "status")])
+
+    def test_only_annotated(self):
+        order = self.ORDER.replace("private String email", "@Indexed private String email")
+        repo = "List<Order> findByEmail(String e);"
+        for conf in ("", self.AUTO.replace("true", "false")):
+            self.project(order, repo, conf=self.URI + conf)
+            self.assertEqual((self.mongo("RES-MONGO-02"), self.mongo()), ([("medium", "email")], []))
+        self.assertEqual([f.line for f in self.found() if f.id == "RES-MONGO-02"], [2])
+        self.project(order, repo, conf=self.URI + self.AUTO)
+        self.assertEqual((self.mongo("RES-MONGO-02"), self.mongo()), ([], []))
+        self.project(order, repo, js="db.orders.createIndex({ email: 1 })")
+        self.assertEqual((self.mongo("RES-MONGO-02"), self.mongo()), ([], []))
+        self.project(order, repo, conf=self.URI + self.AUTO.replace("true", "${AUTO}"))
+        self.assertEqual((self.mongo("RES-MONGO-02"), self.mongo()), ([], []))
+        self.assertTrue(any("auto-index-creation" in w and "orders (email)" in w for w in self.warnings()))
+        self.project(order, repo)                     # true only in one profile
+        self.conf(self.AUTO, "application-dev.properties")
+        self.assertEqual((self.mongo("RES-MONGO-02"), self.mongo()), ([], []))
+        self.assertTrue(any("auto-index-creation" in w for w in self.warnings()))
+
+    def test_no_index_anywhere(self):
+        self.project(repo="List<Order> findByEmail(String e); List<Order> findByNameAndStatus(String n, String s);", js="")
+        self.assertEqual(self.mongo(), [])
+        self.assertEqual(len(self.warnings()), 1)
+        self.assertRegex(self.warnings()[0], r"not verified.*orders \(email\), orders \(name, status\)")
+        self.project(self.ORDER.replace("String name", "@Indexed String name"), "List<Order> findByEmail(String e); List<Order> findByName(String n);", js="")
+        self.assertEqual((self.mongo(), self.mongo("RES-MONGO-02")), ([], [("medium", "name")]))
+        self.assertEqual(len(self.warnings()), 1)
+        self.assertNotIn("name", self.warnings()[0].split("orders", 1)[1])
+
+    def test_timeout(self):
+        key = "spring.data.mongodb.uri="
+        for text, expected in (
+                (key + "mongodb://h/db", "medium"), ("spring.mongodb.uri=mongodb+srv://h/db?retryWrites=true", "medium"),
+                (key + "mongodb://h/db?timeoutMS=2000", ""), (key + "mongodb://h/db?w=1&socketTimeoutMS=2000", ""), (key + "mongodb://h/db?sockettimeoutms=2000", ""),
+                (key + "mongodb://h/db?socketTimeoutMS=0", "medium"), (key + "mongodb://h/db?timeoutMS=0&socketTimeoutMS=5", "medium"),
+                (key + "mongodb://h/db?connectTimeoutMS=2000", "medium"), (key + "mongodb://h/db?timeoutMS=${T}", ""),
+                (key + "mongodb://h/db?timeoutMS=${T:0}", "medium"),
+                (key + "${MONGO_URI}", "warning"), (key + "mongodb://h/db?${OPTIONS}", "warning"), (key + "${MONGO_URI:mongodb://h/db}", "medium"),
+                (key + "mongodb://${HOST}/db", "medium"), ("spring.data.mongodb.host=h", "medium"), ("app.orders.uri=mongodb://h/db", "medium"),
+                ("spring.data.mongodb.database=x", "warning")):
+            with self.subTest(text=text):
+                self.project(conf=text + "\n")
+                found = [f for f in self.found() if f.id == "RES-MONGO-03"]
+                self.assertEqual([f.severity for f in found], ["medium"] if expected == "medium" else [])
+                self.assertEqual(any("timeout" in w and "not verified" in w for w in self.warnings()), expected == "warning")
+        for code, silent in (("b.applyToSocketSettings(s -> s.connectTimeout(1, SECONDS).readTimeout(2, SECONDS))", True),
+                             ("b.applyToSocketSettings(s -> s.connectTimeout(1, SECONDS))", False),
+                             ("b.applyToSocketSettings(s -> s.readTimeout(0, SECONDS))", False), ("b.timeout(2, SECONDS)", True)):
+            with self.subTest(code=code):
+                self.project(conf=key + "mongodb://h/db\n", code="MongoClientSettingsBuilderCustomizer c() { MongoClientSettings.Builder x; return b -> %s; }" % code)
+                self.assertEqual([f.id for f in self.found() if f.id == "RES-MONGO-03"], [] if silent else ["RES-MONGO-03"])
+        self.project(conf=key + "mongodb://h/db?timeoutMS=5\n")      # a developer's machine is not the service
+        self.conf(key + "mongodb://localhost/db\n", "application-dev.properties")
+        self.assertEqual([f for f in self.found() if f.id == "RES-MONGO-03"], [])
+
+    def test_stores_do_not_mix(self):
+        """The same class and repository names in JPA and in MongoDB."""
+        self.clear()
+        self.conf(self.URI + self.AUTO, "application.properties")
+        self.file("a.js", "db.orders.createIndex({ other: 1 })")
+        self.file("db/V1.sql", "create table orders (id int primary key, email varchar(9), phone varchar(9));")
+        self.file("src/main/java/a/Order.java", "package a; @Entity @Table(name = \"orders\") class Order { @Id Long id; String email; String phone; }")
+        self.file("src/main/java/a/OrderRepository.java", "package a; interface OrderRepository extends JpaRepository<Order, Long> { Order findByEmail(String e); }")
+        self.file("src/main/java/b/Order.java", "package b; " + self.IMPORTS + "@Document(\"orders\") class Order { String id; String email; String phone; }")
+        self.file("src/main/java/b/OrderRepository.java", "package b; interface OrderRepository extends MongoRepository<Order, String> { Order findByPhone(String e); }")
+        found = {(f.id, f.file) for f in self.found() if f.id in ("RES-DB-03", "RES-MONGO-01")}
+        self.assertEqual(found, {("RES-DB-03", "src/main/java/a/OrderRepository.java"), ("RES-MONGO-01", "src/main/java/b/OrderRepository.java")})
+
+    def test_store_absent(self):
+        self.url("jdbc:postgresql://h/x")
+        self.file("a.js", "db.orders.createIndex({ email: 1 })")
+        self.java("Order.java", "import org.springframework.data.elasticsearch.annotations.*; @Document(indexName = \"o\") class Order { String email; }")
+        self.java("R.java", "interface R extends ElasticsearchRepository<Order, String> { Order findByEmail(String e); }")
+        self.assertEqual([f for f in self.found() if "MONGO" in f.id] + self.warnings(), [])
+
+    def test_naming_strategy(self):
+        order = "@Document(\"orders\") class Order { String id; String taxId; }"
+        repo = "Order findByTaxId(String t);"
+        strategy = "spring.data.mongodb.field-naming-strategy=%s\n"
+        self.project(order, repo, js="db.orders.createIndex({ tax_id: 1 })", conf=self.URI + strategy % "org.springframework.data.mapping.model.SnakeCaseFieldNamingStrategy")
+        self.assertReported("")
+        self.project(order, repo, conf=self.URI + strategy % "x.Mine")
+        self.assertReported("")
+        self.assertTrue(any("not verified" in w for w in self.warnings()))
+
+    def test_message_identifies_the_risk(self):
+        """No counts or advice before the dash: state.py uses it as the identity."""
+        self.project(self.ORDER.replace("String name", "@Indexed String name"), "Order findByEmail(String e);", conf="spring.data.mongodb.uri=mongodb://h/db\n")
+        heads = {f.id: f.message.split(" — ")[0] for f in self.found() if "MONGO" in f.id}
+        self.java("Other.java", "interface Other extends MongoRepository<Order, String> { long countByEmail(String e); }")
+        self.assertEqual({f.id: f.message.split(" — ")[0] for f in self.found() if "MONGO" in f.id}, heads)
+        self.assertEqual(sorted(heads), ["RES-MONGO-01", "RES-MONGO-02", "RES-MONGO-03"])
+        self.assertTrue(any("1 more" in f.message for f in self.found() if f.id == "RES-MONGO-01"))
+
+    def test_malformed_input_is_linear(self):
+        n = 8000
+        for label, js, code in (("json", "db.orders.createIndex(" + "{a:" * n, ""), ("calls", "db.orders.createIndex(" * n, ""),
+                                ("nested", "db.orders.createIndex(" + "{a:" * n + "1" + "}" * n + ")", ""),
+                                ("brackets", "db.orders.createIndex({ a: " + "[" * n + " })", ""), ("quote", "db.orders.createIndex({ '" + "a" * n * 4, ""),
+                                ("blocks", "{" * n + "db.orders.createIndex({ a: 1 });" * 100, ""), ("lines", "x = db.orders" + "\n" * n * 4 + "x.createIndex({ a: 1 })", ""),
+                                ("criteria", "", "void a() { template.find(" + "where(\"a\").and(" * n), ("spaces", "db" + " " * n * 4 + "x", ""),
+                                ("nested criteria", "", "void a() { template.find(" + "query(" * n + ")" * n + ", Dao.class); }"),
+                                ("dots", "", "void a() { " + "a." * n * 2), ("generic", "", "void a() { template.find" + "<" * n * 2),
+                                ("fields", "", "@Indexed(" * n), ("words", "", "a " * n * 3 + ";")):
+            with self.subTest(label):              # only this module: the scan as a whole is not what is measured
+                scanner = scan_risks.Scanner(self.tmp)
+                scanner.stores = stores.Stores(["mongodb"], "")
+                text = self.IMPORTS + "@Document class Dao { MongoTemplate template; " + code + " }"
+                scanner.sources = [scan_risks.SourceFile("Dao.java", "Dao.java", text, False, scan_risks.mask_source(text))]
+                scanner.js_files = [scan_risks.SourceFile("a.js", "a.js", js, False, scan_risks.mask_source(js))]
+                scanner.clean = {s.rel: scan_risks.without_comments(s.text) for s in scanner.sources + scanner.js_files}
+                start = time.perf_counter()
+                rules_mongo.find(scanner)
+                self.assertLess(time.perf_counter() - start, 1.5)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from error_paths import match_brace
 from stores import entity_source, is_entity, repo_key
@@ -135,6 +135,7 @@ class Entity:
     fields: Dict[str, str]                 # property → column
     associations: Set[str]
     schema: Table                          # what the annotations declare
+    naming: Callable[[str], str] = field(default=lambda name: snake(name))      # column of a property without a given name
 
 
 @dataclass
@@ -418,7 +419,7 @@ def property_column(entity: Entity, path: str) -> str:
     owner = re.match(r"^(\w+?)(?:\.id|Id|_Id)$", prop)
     if owner and owner.group(1) in entity.associations:
         return entity.fields[owner.group(1)]
-    return "" if "." in prop else snake(prop)
+    return "" if "." in prop else entity.naming(prop)
 
 
 def derived_filters(entity: Entity, criteria: str) -> Iterator[List[str]]:
@@ -496,6 +497,21 @@ def literal_statements(code: str) -> Iterator[Tuple[int, str]]:
             yield m.start(), text
 
 
+def interfaces(src: Any) -> Iterator[Tuple[str, int, int]]:
+    """(name, start, end) of the body of each interface."""
+    # a Kotlin interface may have no body: the next declaration is not part of it
+    for m in re.finditer(r"\binterface\s+(\w+)(?:(?!\b(?:interface|(?<!:)class|object|fun)\b)[^{])*\{", src.masked):
+        yield m.group(1), m.end(), match_brace(src.masked, m.end() - 1)
+
+
+def derived_methods(src: Any, start: int, end: int) -> Iterator[Tuple[str, int, str]]:
+    """(criteria, position, what comes before it in the declaration) of each `findBy...` of the interface body."""
+    for d in DERIVED.finditer(src.masked, start, end):
+        before = src.masked[start:d.start()]
+        own = re.split(r"\bfun\b", before)[-2:-1] if src.kotlin else re.split(r"[;}]", before)[-1:]
+        yield d.group(1), d.start(), own[0] if own else ""
+
+
 # --------------------------------------------------------------------------- comparison
 
 
@@ -553,19 +569,13 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
 
     for src in sources:
         code = clean[src.rel]
-        # a Kotlin interface may have no body: the next declaration is not part of it
-        for m in re.finditer(r"\binterface\s+(\w+)(?:(?!\b(?:interface|(?<!:)class|object|fun)\b)[^{])*\{", src.masked):
-            entity = entities.get(repos.get(repo_key(src, m.group(1)), ("", "")))
-            if not entity:
-                continue
-            end = match_brace(src.masked, m.end() - 1)
-            for d in DERIVED.finditer(src.masked, m.end(), end):
-                before = src.masked[m.end():d.start()]
-                own = re.split(r"\bfun\b", before)[-2:-1] if src.kotlin else re.split(r"[;}]", before)[-1:]
-                if own and "@Query" in own[0]:
+        for interface, start, end in interfaces(src):
+            entity = entities.get(repos.get(repo_key(src, interface), ("", "")))
+            for criteria, pos, before in derived_methods(src, start, end) if entity else ():
+                if "@Query" in before:
                     continue
-                for columns in derived_filters(entity, d.group(1)):      # deleteBy too: it selects, then deletes by id
-                    check(entity.table, columns, src, d.start())
+                for columns in derived_filters(entity, criteria):      # deleteBy too: it selects, then deletes by id
+                    check(entity.table, columns, src, pos)
         for pos, sql in literal_statements(code):
             for name, columns, write in sql_filters(sql):
                 entity, ambiguous = named(name, src)
