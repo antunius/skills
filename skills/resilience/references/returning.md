@@ -17,6 +17,7 @@ The setup is reused. Read only what changed, run **every** test, update what is 
 | `MOVED` | nothing: `save` updates the link |
 | `NEW RISKS` | confirm in the code, as in the audit |
 | `RISKS NO LONGER FOUND` | update the line in `audit.md` once the test confirms it |
+| `NEW WARNINGS` | say in the report what the scan could not verify, or check it by hand; `save` marks it as known |
 | `OBSOLETE` | see "Removing" |
 | `PARTLY OBSOLETE` | take what is gone out of the test and register it again |
 | `MISSING FILE` | ask whether to write it again or `forget` it |
