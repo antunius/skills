@@ -31,7 +31,7 @@ import error_paths as ep  # noqa: E402
 import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
-from stores import RELATIONAL, Stores, recognize, repo_key, repository_entity, repository_store, resolved  # noqa: E402
+from stores import RELATIONAL, URL, Stores, recognize, repo_key, repository_entity, repository_store, resolved  # noqa: E402
 
 HIGH, MEDIUM, LOW = "high", "medium", "low"
 SEVERITY_RANK = {LOW: 1, MEDIUM: 2, HIGH: 3}
@@ -75,8 +75,8 @@ FIX = {
              "references/faults/database.md (Missing index)",
     "index-mysql": "Confirm with explain on a table of production size, then create index … algorithm=inplace lock=none in a new "
                    "migration — references/faults/database.md (Missing index)",
-    "index-oracle": "Confirm with explain plan on a table of production size, then create index … online (Enterprise Edition) in a new "
-                    "migration — references/faults/database.md (Missing index)",
+    "index-oracle": "Confirm with explain plan on a table of production size, then create index … online in a new migration "
+                    "(Standard Edition is reported to refuse it: test on your edition) — references/faults/database.md (Missing index)",
     "index-postgres": "Confirm with explain on a table of production size, then create index concurrently in a new "
                       "migration — references/faults/database.md (Missing index)",
     "redis": "spring.data.redis.timeout (and connect-timeout) — references/java-spring.md §2",
@@ -1485,8 +1485,8 @@ class Scanner:
             text = resolved(value)
             return text is None or bool(re.search(r"[1-9]", text))      # None: `${X}`, set somewhere else
         properties = r"\.datasourceproperties[.\[]"
-        mysql = re.search(r"jdbc(?:-secretsmanager)?:(?:\w+:)?(?:mysql|mariadb):", url)
-        in_url = re.search(r"[?&]sockettimeout=(\$\{[^}]*\}|[^&}]*)", url) if mysql else None
+        store = URL.search(url)
+        in_url = re.search(r"[?&]sockettimeout=(\$\{[^}]*\}|[^&}]*)", url) if store and store.group(1) in ("mysql", "mariadb") else None
         return bool(in_url and on(in_url.group(1))) or any(
             on(entries[0].value) for key, entries in self.config.entries.items()
             if re.search(properties + r"oracle\.jdbc\.readtimeout$", key)
@@ -1538,12 +1538,14 @@ class Scanner:
                 continue
             locks = m.write and dialect == "mysql"
             notes = "; the update/delete locks every row it reads until the transaction ends (InnoDB, default isolation)" if locks else ""
+            unsure = m.by_foreign_key and not dialect and "mysql" in self.stores.names
+            notes += "; if the table is in MySQL, InnoDB already created the index of the foreign key" if unsure else ""
             notes += "; an index helps only if the value searched is rare" if m.few_values else ""
             notes += "; @Index/unique is on the entity, but the migrations do not create it" if m.annotated else ""
             notes += f"; {m.others} more with the same filter" if m.others else ""
-            self.add("RES-DB-03", LOW if m.few_values and not locks else MEDIUM, m.file, m.line,
+            self.add("RES-DB-03", LOW if m.few_values and not locks or unsure else MEDIUM, m.file, m.line,
                      f"query filters by {target} and no index starts with it — it reads the whole table, and as the table grows it holds "
-                     f"the pool's connections{notes}", fix, MEDIUM)
+                     f"the pool's connections{notes}", fix, LOW if unsure else MEDIUM)
         if unread:
             self.warnings.append(f"indexes not verified: no readable DDL in the repository for {', '.join(unread)}")
 

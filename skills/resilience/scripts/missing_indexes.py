@@ -6,7 +6,7 @@ Queries: derived methods of Spring Data repositories, and SQL/JPQL in string lit
 
 It stays silent about what it cannot read: a column it does not find in the table, a query built with variables,
 criteria/QueryDSL. A queried table whose DDL is not in the repository, or runs inside PL/SQL, is listed as not verified.
-The syntax of every dialect is read in any project, except for what means something else in another one (`#` in MySQL).
+The syntax of every dialect is read in any project, except for strings, comments and names, which mean different things.
 An index counts when its first column is in the filter, or when it is partial and its columns and predicate hold the
 whole filter. Whether the query implies the predicate of a partial index is not checked.
 """
@@ -20,27 +20,45 @@ from error_paths import match_brace
 from stores import entity_source, is_entity, repo_key
 
 NAME = r"[\w.\"`\[\]]+"
-COMMENTS = re.compile(r"('(?:''|[^'])*')|--[^\n]*|/\*.*?\*/", re.S)
-MYSQL_COMMENTS = re.compile(r"('(?:''|\\.|[^'\\])*')|--[^\n]*|#[^\n]*|/\*.*?\*/", re.S)
+# Strings, quoted names and comments of each dialect. A quote after a backslash never opens a string (that keeps it linear).
+_STRING, _COMMENT = r"'(?:''|[^'])*'", r"--[^\n]*|/\*.*?\*/"
+TOKENS = {
+    "postgres": re.compile(r"(?P<string>%s)|%s" % (_STRING, _COMMENT), re.S),
+    "mysql": re.compile(r"(?P<string>(?<!\\)'(?:''|\\.|[^'\\])*'|(?<!\\)\"(?:\"\"|\\.|[^\"\\])*\")|(?P<name>`[^`\n]*`)|"
+                        # /*!80000 ... */ is run by MySQL: only its marks are taken out
+                        r"--[^\n]*|#[^\n]*|/\*!\d*|/\*.*?\*/|\*/", re.S),
+    "": re.compile(r"(?P<string>\bn?q'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|(?P<mark>[^\s\[{(<]).*?(?P=mark))'|" + _STRING + r")|"
+                   r"(?P<name>\"[^\"\n]*\"|`[^`\n]*`)|^[ \t]*(?P<line>rem|remark|prompt)\b|" + _COMMENT, re.S | re.M | re.I)}
+# What a name may have besides \w, as letters no one uses, so that every other pattern reads it as one word.
+ODD = dict(zip(map(ord, "$#- "), "\u01c0\u01c1\u01c2\u01c3"))
+PLAIN = {ord(v): chr(k) for k, v in ODD.items()}
+ODD_NAME = re.compile(r"(?<!\w)\$\w*\$|(?<=\w)([$#])(?!\$)")          # not the $body$ and $$ that delimit a function
+STATEMENT_END = re.compile(r";|^[ \t]*/[ \t\r]*$", re.M)
+STATEMENT = re.compile(r"\b(?:create|alter|insert|update|delete|select|merge|comment|declare|begin)\b", re.I)
 DDL = re.compile(
     r"\bcreate\s+(?:\w+\s+){0,2}?table\s+(?:if\s+not\s+exists\s+)?(?P<table>%(n)s)\s*(?=\()|"
-    r"\bcreate\s+(?:(?P<kind>\w+)\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(?:(?!on\s)(?P<index>%(n)s)\s+)?"
+    r"\bcreate\s+(?P<replace>or\s+replace\s+)?(?:(?P<kind>\w+)\s+)?index\s+(?:concurrently\s+)?(?:if\s+not\s+exists\s+)?(?:(?!on\s)(?P<index>%(n)s)\s+)?"
     r"(?:using\s+\w+\s+)?on\s+(?:only\s+)?(?P<on>%(n)s)\s*(?:using\s+\w+\s*)?(?=\()|"
-    r"\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?P<alter>%(n)s)\s+(?P<actions>(?:(?!\n[ \t]*/[ \t]*(?:\n|$))[^;])*)|"
-    r"\bdrop\s+index\s+(?:concurrently\s+)?(?:if\s+exists\s+)?(?P<dropindex>%(n)s)|"
+    r"\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?(?P<alter>%(n)s)\s+(?P<actions>(?:(?!\n[ \t]*/[ \t\r]*(?:\n|$))[^;])*)|"
+    r"\balter\s+index\s+(?:if\s+exists\s+)?(?P<alterindex>%(n)s)\s+(?P<state>invisible|unusable|visible|rebuild)\b|"
+    r"\bdrop\s+index\s+(?:concurrently\s+)?(?:if\s+exists\s+)?(?P<dropindex>%(n)s)(?:\s+on\s+(?P<dropon>%(n)s))?|"
     r"\bdrop\s+table\s+(?:if\s+exists\s+)?(?P<droptable>%(n)s)" % {"n": NAME}, re.I)
-# What a string that PL/SQL executes does to a table or an index.
+DYNAMIC = re.compile(r"\bexecute\s+immediate\b|\bprepare\s+[\w`]+\s+from\b", re.I)
+JOINED = re.compile(r"\s*\|\|\s*(?P<unknown>[\w.]+(?:\([^()]*\))?\s*\|\|\s*)*")
+# What a string that PL/SQL or a prepared statement executes does to a table or an index.
 DYNAMIC_DDL = re.compile(
     r"^\W*(?:(?:(?P<drop>drop)|create|alter)\s+(?:\w+\s+){0,3}?table\s+(?:if\s+(?:not\s+)?exists\s+)?(?P<table>%(n)s)|"
-    r"create\s+(?:\w+\s+)?index\s+(?:if\s+not\s+exists\s+)?%(n)s\s+on\s+(?P<on>%(n)s)|"
-    r"(?:drop|alter)\s+index\s+(?:if\s+exists\s+)?(?P<index>%(n)s))" % {"n": NAME}, re.I)
+    r"create\s+(?:\w+\s+){0,3}?index\s+(?:if\s+not\s+exists\s+)?%(n)s\s+on\s+(?P<on>%(n)s)|"
+    r"(?:drop|alter)\s+index\s+(?:if\s+exists\s+)?(?P<index>%(n)s)(?:\s+on\s+(?P<indexon>%(n)s))?)" % {"n": NAME}, re.I)
 # Oracle takes several clauses without a comma: `add (...) modify (...) add constraint ...`.
-ACTION = r",|(?=\b(?:(?:add|modify)\s*\(|add\s+constraint\b))"
+ACTION = r",|(?=\b(?:(?:add|modify|drop)\s*\(|(?:add|drop)\s+constraint\b))"
+DISABLED = re.compile(r"\b(invisible|unusable|disable)\b", re.I)
+RESTORES = {"visible": "invisible", "rebuild": "unusable", "enable": "disable"}
 NOT_FOR_FILTERS = ("fulltext", "spatial")
 TABLE_KEY = re.compile(
     r"^(?:constraint\s+(?P<name>%s)\s+)?(?:primary\s+key|unique(?:\s+(?:key|index))?|(?:(?P<kind>fulltext|spatial)\s+)?(?:key|index))"
     r"\s*(?P<key>(?!\()%s)?\s*(?:using\s+\w+\s*)?(?=\()" % (NAME, NAME), re.I)
-FOREIGN_KEY = re.compile(r"^(?:constraint\s+%s\s+)?foreign\s+key\s*(?:%s\s*)?\(\s*(%s)" % (NAME, NAME, NAME), re.I)
+FOREIGN_KEY = re.compile(r"^(?:constraint\s+(%s)\s+)?foreign\s+key\s*(?:%s\s*)?\(\s*((%s)[^)]*)" % (NAME, NAME, NAME), re.I)
 NOT_A_COLUMN = re.compile(r"^(?:constraint|check|exclude|like|period|partition)\b", re.I)
 # A filter an ordinary index can serve, at the start of the predicate: `col = ?`, `lower(col) = ?`, `col in (...)`.
 PREDICATE = re.compile(
@@ -71,15 +89,44 @@ class Table:
     columns: Set[str] = field(default_factory=set)
     indexes: List[Tuple[str, str]] = field(default_factory=list)            # (name, first column or expression)
     partial: List[Tuple[str, Set[str]]] = field(default_factory=list)       # (name, first column + words of the predicate)
-    foreign_keys: Dict[str, Tuple[str, int]] = field(default_factory=dict)  # column → where it is declared
+    foreign_keys: List[Tuple[str, str, str, int]] = field(default_factory=list)   # (constraint, first column, file, line)
+    disabled: Set[Tuple[str, str]] = field(default_factory=set)             # (index or constraint, invisible/unusable/disable)
     readable: bool = True                                                   # False: renamed, or altered outside .sql
 
     def covers(self, columns: List[str]) -> bool:
-        return any(first in columns for _, first in self.indexes) or any(set(columns) <= words for _, words in self.partial)
+        off = {name for name, _ in self.disabled}
+        return any(first in columns and name not in off for name, first in self.indexes) or \
+            any(set(columns) <= words and name not in off for name, words in self.partial)
+
+    def foreign_key_columns(self) -> Dict[str, Tuple[str, int]]:
+        """Column → where it is declared."""
+        off = {name for name, _ in self.disabled}
+        return {column: (file, line) for name, column, file, line in self.foreign_keys if name not in off}
 
     def drop(self, name: str) -> None:
         self.indexes = [i for i in self.indexes if i[0] != name]
         self.partial = [i for i in self.partial if i[0] != name]
+        self.disabled = {d for d in self.disabled if d[0] != name}
+
+    def drop_constraint(self, name: str) -> None:
+        """Of a foreign key only the constraint goes: InnoDB keeps the index it created."""
+        left = [fk for fk in self.foreign_keys if fk[0] != name]
+        if len(left) == len(self.foreign_keys):
+            self.drop(name)
+        self.foreign_keys = left
+
+    def drop_column(self, column: str) -> None:
+        self.columns.discard(column)
+        self.indexes = [i for i in self.indexes if re.sub(r"^\w+\((.*)\)$", r"\1", i[1]) != column]
+        self.partial = [i for i in self.partial if column not in i[1]]
+        self.foreign_keys = [fk for fk in self.foreign_keys if fk[1] != column]
+
+    def switch(self, name: str, state: str) -> None:
+        """An index or constraint that exists starts or stops working."""
+        if state in RESTORES:
+            self.disabled.discard((name, RESTORES[state]))
+        elif name in {n for n, _ in self.indexes} | {fk[0] for fk in self.foreign_keys}:
+            self.disabled.add((name, state))
 
 
 @dataclass
@@ -101,10 +148,11 @@ class Missing:
     annotated: bool = False                # the entity declares the index, and nothing creates it
     others: int = 0                        # other queries with the same filter
     write: bool = False                    # one of them is an update or a delete
+    by_foreign_key: bool = False           # InnoDB would have the index
 
 
 def ident(raw: str) -> str:
-    return raw.split(".")[-1].strip("\"`[]").lower()
+    return raw.split(".")[-1].strip("\"`[]").translate(PLAIN).lower()
 
 
 def snake(name: str) -> str:
@@ -135,56 +183,139 @@ def first_key(inside: str) -> str:
 # --------------------------------------------------------------------------- schema
 
 
-def _clean(sql: str, dialect: str, strings: bool = False) -> str:
-    """Without comments and, unless `strings`, without the content of strings; positions kept."""
-    def blank(m: Any) -> str:
-        if m.group(1):
-            return m.group(0) if strings else re.sub(r"[^\n']", " ", m.group(0))
-        return re.sub(r"[^\n]", " ", m.group(0))
-    return (MYSQL_COMMENTS if dialect == "mysql" else COMMENTS).sub(blank, sql)
+def _lex(sql: str, dialect: str) -> Tuple[str, List[Tuple[int, int, str]]]:
+    """(text without comments and without the content of strings, positions kept; (start, end, text) of each string)."""
+    tokens = TOKENS.get(dialect, TOKENS[""])
+    out: List[str] = []
+    strings: List[Tuple[int, int, str]] = []
+    pos = at = 0
+    inside = False                                    # in the middle of a statement
+    while True:
+        m = tokens.search(sql, at)
+        gap = sql[pos:m.start() if m else len(sql)]
+        if tokens is TOKENS[""]:
+            *ended, last = STATEMENT_END.split(gap)
+            inside = bool(STATEMENT.search(last)) or inside and not ended
+            if m and m.lastgroup == "line" and inside:
+                at = m.end()                          # a column named `remark`, not the SQL*Plus command
+                continue
+        out.append(gap if dialect == "postgres" else ODD_NAME.sub(lambda c: c.group(0).translate(ODD) if c.group(1) else c.group(0), gap))
+        if not m:
+            return "".join(out), strings
+        text, pos = m.group(0), m.end()
+        if m.lastgroup == "line":
+            newline = sql.find("\n", pos)
+            pos = newline if newline >= 0 else len(sql)
+            out.append(" " * (pos - m.start()))
+        elif m.lastgroup == "name":
+            out.append(text.translate(ODD))
+        elif m.lastgroup == "string":
+            strings.append((m.start(), pos, text))
+            out.append("'" + re.sub(r"[^\n]", " ", text[1:-1]) + "'")
+        else:
+            out.append(re.sub(r"[^\n]", " ", text))
+        at = pos
 
 
-def _dynamic_ddl(sql: str, dialect: str) -> List[Any]:
-    """DDL in strings of a file that has `execute immediate`. Whether and when it runs is not known."""
-    text = _clean(sql, dialect, strings=True)
-    if not re.search(r"\bexecute\s+immediate\b", _clean(sql, dialect), re.I):
+def _content(literal: str) -> str:
+    quoted = re.match(r"n?q'.", literal, re.I | re.S)
+    return literal[quoted.end():-2] if quoted else literal[1:-1].replace(literal[0] * 2, literal[0]).replace("\\" + literal[0], literal[0])
+
+
+def _dynamic_ddl(sql: str, strings: List[Tuple[int, int, str]], dialect: str) -> List[Tuple[int, Any]]:
+    """(position, DDL) in the strings of a file that executes strings. Whether and when it runs is not known."""
+    if not DYNAMIC.search(sql):
         return []
-    literals = (m for m in (MYSQL_COMMENTS if dialect == "mysql" else COMMENTS).finditer(text) if m.group(1))
-    return [(m.start(), ddl) for m in literals for ddl in [DYNAMIC_DDL.match(m.group(1))] if ddl]
+    found, end = [], -1
+    for start, stop, literal in strings:              # 'create index ' || name || ' on t' is one text
+        joined = JOINED.fullmatch(sql, end, start) if end >= 0 else None
+        if joined:
+            found[-1][1] += ("x" if joined.group("unknown") else "") + _content(literal)
+        else:
+            found.append([start, _content(literal)])
+        end = stop
+    return [(start, ddl) for start, text in found if re.match(r"\W*(?:create|alter|drop)\b", text, re.I)
+            for ddl in [DYNAMIC_DDL.match(_lex(text, dialect)[0])] if ddl]
 
 
-def _item(table: Table, item: str, file: str, line: int) -> None:
-    """One entry of `create table (...)`, or what comes after `add` in `alter table`."""
+def _item(table: Table, item: str, file: str, line: int, dialect: str, owner: str) -> None:
+    """One entry of `create table (...)`, or what comes after `add` in the `alter table` of `owner`."""
     item = item.strip()
     key = TABLE_KEY.match(item)
     if key:
         if (key.group("kind") or "").lower() in NOT_FOR_FILTERS:
             return
-        inside = item[key.end() + 1:match_brace(item, key.end(), "(", ")")]
-        table.indexes.append((ident(key.group("name") or key.group("key") or ""), first_key(inside)))
+        close = match_brace(item, key.end(), "(", ")")
+        name = ident(key.group("name") or key.group("key") or "")
+        off = DISABLED.search(item, close) if dialect != "postgres" else None
+        if name or not off:
+            table.indexes.append((name, first_key(item[key.end() + 1:close])))
+            if off:
+                table.switch(name, off.group(1).lower())
         return
     fk = FOREIGN_KEY.match(item)
     if fk:
-        table.foreign_keys[ident(fk.group(1))] = (file, line)
+        name = ident(fk.group(1)) if fk.group(1) else "_".join([owner] + [ident(c.strip()) for c in fk.group(2).split(",")] + ["fkey"])
+        _foreign_key(table, name, ident(fk.group(3)), item[fk.end():], file, line, dialect)
         return
     col = re.match(r"^(?:column\s+)?(?:if\s+not\s+exists\s+)?(%s)\s+\w" % NAME, item, re.I)
     if not col or NOT_A_COLUMN.match(item):
         return
     name = ident(col.group(1))
     table.columns.add(name)
-    if re.search(r"\bprimary\s+key\b|\bunique\b", item, re.I):
+    off = dialect != "postgres" and re.search(r"\bdisable\b", item[col.end(1):], re.I)
+    if re.search(r"\bprimary\s+key\b|\bunique\b", item, re.I) and not off:
         table.indexes.append(("", name))
     if re.search(r"\breferences\b", item, re.I):
-        table.foreign_keys[name] = (file, line)
+        named = re.search(r"\bconstraint\s+(%s)\s+references\b" % NAME, item, re.I)
+        _foreign_key(table, ident(named.group(1)) if named else f"{owner}_{name}_fkey", name, item[col.end(1):], file, line, dialect)
+
+
+def _foreign_key(table: Table, name: str, column: str, rest: str, file: str, line: int, dialect: str) -> None:
+    """Without a name, the one Postgres gives."""
+    table.foreign_keys.append((name, column, file, line))
+    if dialect == "mysql":
+        table.indexes.append((name, column))          # InnoDB creates it
+    elif dialect != "postgres" and re.search(r"\bdisable\b", rest, re.I):
+        table.switch(name, "disable")
+
+
+def _alter(table: Table, owner: str, action: str, file: str, line: int, dialect: str) -> None:
+    """One action of `alter table`."""
+    several = re.match(r"^\s*(add(?:\s+column)?|modify|drop|set\s+unused)\s*(?=\()", action, re.I)
+    if several:
+        for item in split_top(action[several.end() + 1:match_brace(action, several.end(), "(", ")")]):
+            if several.group(1).lower().startswith(("add", "modify")):
+                _item(table, item, file, line, dialect, owner)
+            else:
+                table.drop_column(ident(item.strip()))
+        return
+    state = re.match(r"^\s*(?:alter\s+index|modify\s+constraint)\s+(?P<name>%s)\s[^,]*?\b(?P<state>visible|invisible|enable|disable)\b|"
+                     r"^\s*(?P<state2>enable|disable)\s+(?:(?:no)?validate\s+)?constraint\s+(?P<name2>%s)" % (NAME, NAME), action, re.I)
+    added = re.match(r"^\s*(?:add|modify)\s+(.*)$", action, re.I | re.S)
+    dropped = re.match(r"^\s*drop\s+(constraint|foreign\s+key|index|key)\s+(?:if\s+exists\s+)?(%s)" % NAME, action, re.I)
+    column = re.match(r"^\s*(?:drop|set\s+unused)\s+(?:column\s+)?(?:if\s+exists\s+)?(%s)" % NAME, action, re.I)
+    if state:
+        table.switch(ident(state.group("name") or state.group("name2")), (state.group("state") or state.group("state2")).lower())
+    elif added:
+        _item(table, added.group(1), file, line, dialect, owner)
+    elif dropped and dropped.group(1).lower() in ("index", "key"):
+        table.drop(ident(dropped.group(2)))
+    elif dropped:
+        table.drop_constraint(ident(dropped.group(2)))
+    elif column:
+        table.drop_column(ident(column.group(1)))
+    elif re.match(r"^\s*rename\b", action, re.I):
+        table.readable = False
 
 
 def _not_verified(tables: Dict[str, Table], gone: Set[str], ddl: Any) -> None:
-    """The tables a DDL inside PL/SQL names are no longer readable."""
-    if ddl.group("index"):
+    """The tables a DDL inside a string names are no longer readable."""
+    if ddl.group("index") and not ddl.group("indexon"):
         for table in tables.values():
             table.readable &= ident(ddl.group("index")) not in {name for name, _ in table.indexes}
         return
-    name = ident(ddl.group("table") or ddl.group("on"))
+    name = ident(ddl.group("table") or ddl.group("on") or ddl.group("indexon"))
     tables.setdefault(name, Table()).readable = False
     if ddl.group("drop"):
         gone.add(name)
@@ -196,8 +327,8 @@ def read_schema(files: List[Tuple[str, str]], dialect: str = "") -> Dict[str, Ta
     gone: Set[str] = set()                 # inside PL/SQL: a plain `create table` afterwards starts from zero
     natural = lambda f: [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.findall(r"\d+|\D+", f[0])]  # noqa: E731
     for file, raw in sorted(files, key=natural):
-        sql = _clean(raw, dialect)
-        dynamic = _dynamic_ddl(raw, dialect)
+        sql, strings = _lex(raw, dialect)
+        dynamic = _dynamic_ddl(sql, strings, dialect)
         for m in DDL.finditer(sql):
             while dynamic and dynamic[0][0] < m.start():
                 _not_verified(tables, gone, dynamic.pop(0)[1])
@@ -206,38 +337,37 @@ def read_schema(files: List[Tuple[str, str]], dialect: str = "") -> Dict[str, Ta
                 if ident(m.group("table")) in gone:
                     gone.remove(ident(m.group("table")))
                     tables.pop(ident(m.group("table")), None)
-                table = tables.setdefault(ident(m.group("table")), Table())
+                owner = ident(m.group("table"))
+                table = tables.setdefault(owner, Table())
                 at = m.end() + 1
                 for item in split_top(sql[at:match_brace(sql, m.end(), "(", ")")]):
-                    _item(table, item, file, sql.count("\n", 0, at + len(item) - len(item.lstrip())) + 1)
+                    _item(table, item, file, sql.count("\n", 0, at + len(item) - len(item.lstrip())) + 1, dialect, owner)
                     at += len(item) + 1
             elif m.group("on"):
                 if (m.group("kind") or "").lower() in NOT_FOR_FILTERS:
                     continue
                 close = match_brace(sql, m.end(), "(", ")")
                 table, name, first = tables.setdefault(ident(m.group("on")), Table()), ident(m.group("index") or ""), first_key(sql[m.end() + 1:close])
+                if m.group("replace"):
+                    table.drop(name)
                 table.indexes.append((name, first))
+                rest = STATEMENT_END.split(sql[close + 1:sql.find(";", close) + 1 or len(sql)], maxsplit=1)[0]
+                off = DISABLED.search(rest) if dialect != "postgres" else None
+                if off:
+                    table.switch(name, off.group(1).lower())
                 predicate = re.match(r"[^;]*?\bwhere\b([^;]*)", sql[close + 1:], re.I)
                 if predicate:
                     table.partial.append((name, {first} | set(re.findall(r"\w+", predicate.group(1).lower()))))
             elif m.group("alter"):
                 table = tables.setdefault(ident(m.group("alter")), Table())
                 for action in split_top(m.group("actions"), ACTION):
-                    several = re.match(r"^\s*(?:add|modify)\s*(?=\()", action, re.I)
-                    modified = re.match(r"^\s*modify\s+(.*)$", action, re.I | re.S)
-                    added = re.match(r"^\s*add\s+(.*)$", action, re.I | re.S)
-                    dropped = re.match(r"^\s*drop\s+(?:constraint|index|key)\s+(?:if\s+exists\s+)?(%s)" % NAME, action, re.I)
-                    if several:
-                        for item in split_top(action[several.end() + 1:match_brace(action, several.end(), "(", ")")]):
-                            _item(table, item, file, line)
-                    elif added or modified:
-                        _item(table, (added or modified).group(1), file, line)
-                    elif dropped:
-                        table.drop(ident(dropped.group(1)))
-                    elif re.match(r"^\s*rename\b", action, re.I):
-                        table.readable = False
-            elif m.group("dropindex"):
+                    _alter(table, ident(m.group("alter")), action, file, line, dialect)
+            elif m.group("alterindex"):
                 for table in tables.values():
+                    table.switch(ident(m.group("alterindex")), m.group("state").lower())
+            elif m.group("dropindex"):
+                on = m.group("dropon")
+                for table in [t for t in [tables.get(ident(on))] if t] if on else tables.values():
                     table.drop(ident(m.group("dropindex")))
             else:
                 tables.pop(ident(m.group("droptable")), None)
@@ -375,7 +505,6 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
 
     `clean`: file → text without comments. `repos`: the relational ones, repo_key → (file, name) of the entity. `elsewhere`: tables changed by a changelog that is not .sql."""
     tables = read_schema(sql_files, dialect)
-    indexes_foreign_keys = dialect == "mysql"         # InnoDB creates the index
     entities: Dict[Tuple[str, str], Entity] = {}      # by (file, name): a document may have the name of a JPA entity
     for src in sources:
         for name in re.findall(r"\b(?:class|record)\s+(\w+)", src.masked):
@@ -403,8 +532,7 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
             unread.add(table_name)
             return
         bare = [re.sub(r"^\w+\((.*)\)$", r"\1", c) for c in columns]
-        if any(c not in table.columns for c in bare) or table.covers(columns) or \
-                indexes_foreign_keys and any(c in table.foreign_keys for c in columns):
+        if any(c not in table.columns for c in bare) or table.covers(columns):
             return
         key = (table_name, tuple(sorted(columns)))
         if key in found:
@@ -413,7 +541,7 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
             return
         declared = any(e.table == table_name and e.schema.covers(columns) for e in entities.values())
         found[key] = Missing(table_name, columns, src.rel, src.line_at(pos), all(FEW_VALUES.search(c) for c in bare), annotated=declared,
-                             write=write)
+                             write=write, by_foreign_key=any(c in table.foreign_key_columns() for c in columns))
 
     def named(name: str, src: Any) -> Tuple[Optional[Entity], bool]:
         """(entity a JPQL query in `src` calls `name`, whether more than one fits)."""
@@ -450,10 +578,9 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
                 else:
                     check(ident(name), [re.sub(r"[\"`]", "", c).lower() for c in columns], src, pos, write)
     out = list(found.values())
-    if not indexes_foreign_keys:
-        reported = {(m.table, c) for m in out for c in m.columns}
-        for name, table in tables.items():
-            for column, (file, line) in table.foreign_keys.items():
-                if table.readable and not table.covers([column]) and (name, column) not in reported:
-                    out.append(Missing(name, [column], file, line, False, foreign_key=True))
+    reported = {(m.table, c) for m in out for c in m.columns}
+    for name, table in tables.items():
+        for column, (file, line) in table.foreign_key_columns().items():
+            if dialect != "mysql" and table.readable and not table.covers([column]) and (name, column) not in reported:
+                out.append(Missing(name, [column], file, line, False, foreign_key=True))
     return out, sorted(unread)

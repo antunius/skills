@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from typing import Dict, List, Tuple
@@ -470,6 +471,7 @@ class TestDialects(Fixture):
                 self.assertEqual([(f.severity, f.confidence) for f in found], [(severity, confidence)])
                 self.assertEqual(found[0].message.split(" — ")[0], "foreign key without an index: child (t_id)")
                 self.assertEqual("locks the child table" in found[0].message, dialect == "oracle")
+                self.assertEqual("(MySQL creates this index by itself)" in found[0].message, dialect == "")
         self.conf("b.url: %s\n" % self.URLS["mysql"])
         self.url(self.URLS["oracle"])
         self.assertEqual([(f.severity, f.confidence) for f in self.found() if f.id == "RES-DB-03"], [("low", "low")])
@@ -503,6 +505,131 @@ class TestDialects(Fixture):
                 fix = self.index_findings(url, self.BASE, 'class D { void a() { jdbc.query("select * from t where email = ?", e); } }')[0].fix
                 self.assertEqual([d for d, text in advice.items() if text in fix], [dialect])
 
+    CHILD_FK = "create table child (id int primary key, p_id int, x int, constraint fk foreign key (p_id) references p (id));\n"
+
+    def foreign_keys(self, dialect: str, ddl: str) -> List[str]:
+        child = missing_indexes.read_schema([("V1.sql", ddl)], dialect)["child"]
+        return sorted(c for c in child.foreign_key_columns() if not child.covers([c]))
+
+    def test_dropped_foreign_key(self):
+        inline = "create table child (id int primary key, p_id int%s references p (id));\n"
+        for ddl, left in (
+                ("", ["p_id"]), ("alter table child drop constraint fk;", []), ("alter table child drop constraint if exists fk cascade;", []),
+                ("alter table child drop foreign key fk;", []), ("alter table child drop constraint other;", ["p_id"]),
+                ("alter table child drop column p_id;", []), ("alter table child drop column if exists p_id cascade;", []),
+                ("alter table child drop p_id;", []), ("alter table child drop (p_id, x);", []), ("alter table child drop column x;", ["p_id"]),
+                ("alter table child drop constraint a drop constraint fk;", []),
+                ("alter table child drop constraint fk; alter table child add constraint fk foreign key (x) references p (id);", ["x"]),
+                ("alter table child add constraint fk2 foreign key (p_id) references q (id); alter table child drop constraint fk;", ["p_id"])):
+            for dialect in ("postgres", "oracle", ""):
+                with self.subTest(ddl=ddl, dialect=dialect):
+                    self.assertEqual(self.foreign_keys(dialect, self.CHILD_FK + ddl), left)
+        self.assertEqual(self.foreign_keys("oracle", inline % " constraint fk" + "alter table child drop constraint fk;"), [])
+        self.assertEqual(self.foreign_keys("postgres", inline % "" + "alter table child drop constraint child_p_id_fkey;"), [])
+        self.assertEqual(self.index_findings(self.URLS["postgres"], self.CHILD_FK + "alter table child drop constraint fk;"), [])
+        # MySQL keeps the index it created for the constraint
+        child = missing_indexes.read_schema([("V1.sql", self.CHILD_FK + "alter table child drop foreign key fk;")], "mysql")["child"]
+        self.assertTrue(child.covers(["p_id"]))
+
+    def test_dropped_column(self):
+        table = self.table("postgres", "create index i on t (email); create index l on t (lower(email)); alter table t drop column email;")
+        self.assertEqual((table.columns, table.covers(["email"]), table.covers(["lower(email)"]), table.covers(["id"])),
+                         ({"id"}, False, False, True))
+
+    def test_statements_people_write(self):
+        index = "create index i on t (email);"
+        for dialect, ddl, covered in (
+                ("mysql", 'insert into t values (1, "#fff"); ' + index, True), ("mysql", 'insert into t values (1, "don\'t"); ' + index, True),
+                ("mysql", 'insert into t values (1, "a\\"--b"); ' + index, True),
+                ("mysql", "create index i on t (email); create table o (email int); create index i on o (email); drop index i on o;", True),
+                ("mysql", index + " drop index i on t;", False), ("", index + " drop index i;", False),
+                ("oracle", "create index t$email on t (email);", True), ("oracle", "create index t_email# on t (email);", True),
+                ("oracle", 'create index "idx-e mail" on t (email);', True), ("mysql", "create index `idx-email` on t (email);", True),
+                ("mysql", "alter table t add key `idx email` (email);", True), ("oracle", "alter table t add constraint u$1 unique (email);", True),
+                ("mysql", "create or replace index i on t (email);", True), ("mysql", "create or replace unique index i on t (email);", True),
+                ("mysql", index + " create or replace index i on t (id);", False),
+                ("mysql", "DELIMITER $$\nalter table t add index i (email)$$\nDELIMITER ;", True),
+                ("oracle", "REM don't run twice\n%s\ncomment on table t is 'x';" % index, True),
+                ("oracle", "set define off\nREMARK it's\nprompt Creating customer's index\n%s\ncomment on table t is 'x';" % index, True),
+                ("oracle", "alter table t add x int\n/\nprompt it's\n%s\ncomment on table t is 'x';" % index, True),
+                ("oracle", "alter table t add x number\r\n/\r\ncreate index i on t (email)\r\n/\r\n", True)):
+            with self.subTest(dialect=dialect, ddl=ddl):
+                table = self.table(dialect, ddl)
+                self.assertEqual((table.covers(["email"]), table.readable), (covered, True))
+        for literal in ("q'[it's]'", "Q'{it's}'", "q'(it's)'", "q'<it's>'", "nq'!it's!'", "q'\"it's\"'"):
+            with self.subTest(literal=literal):
+                self.assertTrue(self.table("oracle", "insert into t values (1, %s);\n%s\ninsert into t values (2, 'x');" % (literal, index)).covers(["email"]))
+        columns = lambda dialect, ddl: missing_indexes.read_schema([("V1.sql", ddl)], dialect)["t"].columns  # noqa: E731
+        self.assertEqual(columns("mysql", 'create table t (id int, color varchar(9) default "#fff", email int);'), {"id", "color", "email"})
+        self.assertEqual(columns("mysql", self.BASE + "alter table t add column (c int, d int);"), {"id", "email", "c", "d"})
+        self.assertEqual(columns("oracle", "create table t (id int,\n remark varchar2(9),\n prompt varchar2(9),\n emp# number);"),
+                         {"id", "remark", "prompt", "emp#"})
+        self.assertEqual(columns("oracle", self.BASE + "alter table t add\nremark varchar2(9);"), {"id", "email", "remark"})
+        self.assertEqual(columns("postgres", 'create table "t" ("id" int, "email" text);'), {"id", "email"})
+
+    def test_more_dynamic_ddl(self):
+        for dialect, ddl, readable in (
+                ("mysql", "set @s = (select if(count(*)=0, 'alter table t add index i (email)', 'select 1') from x); prepare st from @s;", False),
+                ("mysql", 'set @s = "create index `i-1` on t (email)"; prepare st from @s; execute st;', False),
+                ("mysql", "create table o (id int, key i (id)); alter table t add key i (id); set @s = 'drop index i on o'; prepare st from @s;", True),
+                ("mysql", "insert into log values ('alter table t add index i (email)');", True),
+                ("oracle", "begin execute immediate 'create index i ' ||\n 'on t (email)'; end;", False),
+                ("oracle", "begin execute immediate 'create index '||'i'||' on t (email)'; end;", False),
+                ("oracle", "begin execute immediate 'create index '||v_name||' on t ('||v_col||')'; end;", False),
+                ("oracle", "begin execute immediate 'create index i$1 on t (email)'; end;", False),
+                ("oracle", "begin execute immediate 'alter table '||v||' add x number'; end;", True),
+                ("oracle", "begin execute immediate 'drop table t'; end;\n/\ndrop table t;\ncreate table t (id int);", True)):
+            with self.subTest(ddl=ddl):
+                self.assertEqual(self.table(dialect, ddl).readable, readable)
+
+    def test_plain_drop_after_a_dynamic_one(self):
+        """The table created afterwards is not thrown away by a second `create table if not exists`."""
+        ddl = ("begin execute immediate 'drop table t'; end;\n/\ndrop table t;\nalter table t add email int;\n"
+               "create table if not exists t (id int primary key);")
+        self.assertEqual(missing_indexes.read_schema([("V1.sql", ddl)], "oracle")["t"].columns, {"id", "email"})
+
+    def test_index_that_exists_and_does_not_serve(self):
+        index = "create index i on t (email);"
+        for dialect, ddl, covered in (
+                ("mysql", "create index i on t (email) invisible;", False), ("oracle", "create index i on t (email) tablespace x invisible;", False),
+                ("oracle", "create index i on t (email)\n/\ncreate index j on t (id) invisible\n/\n", True),
+                ("mysql", "alter table t add key i (email) invisible;", False), ("mysql", "alter table t add key (email) invisible;", False),
+                ("mysql", "alter table t add key i (email) /*!80000 INVISIBLE */;", False),
+                ("mysql", index + "alter table t alter index i invisible;", False),
+                ("mysql", index + "alter table t alter index i invisible; alter table t alter index i visible;", True),
+                ("oracle", index + "alter index app.i unusable;", False), ("oracle", index + "alter index i invisible;", False),
+                ("oracle", index + "alter index i unusable; alter index i rebuild online;", True),
+                ("oracle", index + "alter index i invisible; alter index i visible;", True),
+                ("oracle", index + "alter index i invisible; alter index i rebuild;", False),
+                ("oracle", index + "alter index i unusable; drop index i;" + index, True),
+                ("oracle", "alter table t add constraint u unique (email) disable;", False),
+                ("oracle", "alter table t add constraint u unique (email) disable; alter table t enable constraint u;", True),
+                ("oracle", "alter table t add constraint u unique (email); alter table t disable constraint u;", False),
+                ("oracle", "alter table t add constraint u unique (email); alter table t modify constraint u disable;", False),
+                ("oracle", "alter table t modify (email unique disable);", False)):
+            with self.subTest(dialect=dialect, ddl=ddl):
+                self.assertEqual(self.table(dialect, ddl).covers(["email"]), covered)
+
+    def test_unclosed_quote_is_linear(self):
+        for quote in "'\"":
+            start = time.perf_counter()
+            missing_indexes.read_schema([("V1.sql", quote + ("\\" + quote) * 20000)], "mysql")
+            self.assertLess(time.perf_counter() - start, 2)
+
+    def test_foreign_key_filter_with_mysql_and_another(self):
+        code = 'class D { void a() { jdbc.query("select * from child where %s = ?", e); } }'
+        for other, url, column, expected in (
+                (self.URLS["mysql"], self.URLS["oracle"], "p_id", ("low", "low")), (self.URLS["mysql"], self.URLS["oracle"], "x", ("medium", "medium")),
+                (self.URLS["postgres"], self.URLS["oracle"], "p_id", ("medium", "medium")), ("${X}", "${DB_URL}", "p_id", ("medium", "medium"))):
+            with self.subTest(other=other, column=column):
+                self.clear()
+                self.conf("b.url: %s\n" % other)
+                self.url(url)
+                self.file("db/V1__a.sql", self.CHILD_FK)
+                self.java("D.java", code % column)
+                found = [f for f in self.found() if f.id == "RES-DB-03" and f.message.startswith("query")]
+                self.assertEqual([(f.severity, f.confidence) for f in found], [expected])
+
     def test_statement_timeout_by_dialect(self):
         ds, read = "spring.datasource.", "hikari.data-source-properties.oracle.jdbc.ReadTimeout="
         mysql, oracle, postgres = (ds + "url=" + self.URLS[d] for d in ("mysql", "oracle", "postgres"))
@@ -513,7 +640,8 @@ class TestDialects(Fixture):
                 (ds + "url=${DB_URL:jdbc:mysql://h/x?socketTimeout=0}", False),
                 (mysql + "\n" + ds + "hikari.data-source-properties.socketTimeout=5000", True),
                 (mysql + "\n" + ds + "hikari.data-source-properties.socketTimeout=0", False),
-                (postgres + "?socketTimeout=5", False),
+                (mysql + "?socketTimeout=${T}", True), ("%surl=jdbc:aws-wrapper:mysql://h/x?socketTimeout=5000" % ds, True),
+                (postgres + "?socketTimeout=5", False), (postgres + "\n" + ds + "hikari.data-source-properties.socketTimeout=5", False),
                 (oracle, False), (oracle + "\n" + ds + read + "5000", True), (oracle + "\n" + ds + read + "0", False),
                 (oracle + "\n" + ds + "hikari.data-source-properties[oracle.jdbc.ReadTimeout]=5000", True),
                 (ds + "url=${DB_URL}", False)):
