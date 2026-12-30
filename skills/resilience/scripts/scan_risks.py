@@ -294,6 +294,7 @@ class ConfigEntry:
     value: Any
     file: str
     line: int
+    profile: str = ""     # of the file name and of the section, as in on-profile: "prod", "dev | local"; "" = always
 
 
 class Config:
@@ -303,8 +304,8 @@ class Config:
         self.entries: Dict[str, List[ConfigEntry]] = {}
         self.files: List[str] = []
 
-    def add(self, key: str, value: Any, file: str, line: int) -> None:
-        self.entries.setdefault(key, []).append(ConfigEntry(value, file, line))
+    def add(self, key: str, value: Any, file: str, line: int, profile: str = "") -> None:
+        self.entries.setdefault(key, []).append(ConfigEntry(value, file, line, profile))
 
     def get(self, key: str) -> Optional[ConfigEntry]:
         vals = self.entries.get(key)
@@ -340,18 +341,33 @@ def _yaml_line(lines: List[str], key: str) -> int:
     return 1
 
 
+def _profile(name: str, section: Dict[str, Any]) -> str:
+    """Profiles of a file and of one of its sections, `spring.profiles` of Spring Boot 2 included."""
+    of_file = re.match(r"application-([\w.-]+)\.\w+$", os.path.basename(name))
+    own = [value_str(v) for k, v in section.items() if re.match(r"spring\.(?:config\.activate\.onprofile|profiles)(?:\.\d+)?$", k)]
+    either = [p.strip(" ()") for p in re.split(r"[|,]", ",".join(own)) if p.strip(" ()")] or [""]
+    return " | ".join(" & ".join(p for p in (of_file.group(1) if of_file else "", one) if p) for one in either)
+
+
 def parse_config_text(text: str, name: str, config: Config) -> Optional[str]:
     """Reads a configuration file into `config`. Returns an error message or None."""
     lines = text.splitlines()
     if name.endswith(".properties"):
+        sections: List[List[Tuple[str, str, int]]] = [[]]
         for i, raw in enumerate(lines, 1):
             s = raw.strip()
+            if s in ("#---", "!---"):
+                sections.append([])
             if not s or s[0] in "#!":
                 continue
             m = re.match(r"^([^=:\s]+)\s*[=:]\s*(.*)$", s)
             if m:
                 key = ".".join(norm_key(p) for p in m.group(1).split("."))
-                config.add(key, m.group(2).strip(), name, i)
+                sections[-1].append((key, m.group(2).strip(), i))
+        for section in sections:
+            profile = _profile(name, {key: value for key, value, _ in section})
+            for key, value, i in section:
+                config.add(key, value, name, i, profile)
         return None
     try:
         docs = res_yaml.load_all(text)
@@ -360,8 +376,10 @@ def parse_config_text(text: str, name: str, config: Config) -> Optional[str]:
     for doc in docs:
         if not isinstance(doc, dict):
             continue
-        for key, value in flatten(doc).items():
-            config.add(key, value, name, _yaml_line(lines, key))
+        flat = flatten(doc)
+        profile = _profile(name, flat)
+        for key, value in flat.items():
+            config.add(key, value, name, _yaml_line(lines, key), profile)
     return None
 
 
@@ -474,7 +492,7 @@ def extract_methods(text: str, kotlin: bool = False) -> List[Method]:
         paren = masked.index("(", m.start(1))
         close = match_brace(masked, paren, "(", ")")
         if not kotlin:
-            prev = masked[:m.start(1)].rstrip()
+            prev = masked[max(0, m.start(1) - 500):m.start(1)].rstrip()      # only its last word matters
             prev_word = re.search(r"(\w+)\s*$", prev)
             if name in KEYWORDS or prev.endswith(".") or (prev_word and prev_word.group(1) in ("new", "record")):
                 pos = m.end()

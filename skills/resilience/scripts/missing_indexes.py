@@ -506,10 +506,17 @@ def interfaces(src: Any) -> Iterator[Tuple[str, int, int]]:
 
 def derived_methods(src: Any, start: int, end: int) -> Iterator[Tuple[str, int, str]]:
     """(criteria, position, what comes before it in the declaration) of each `findBy...` of the interface body."""
+    if src.kotlin:                                    # its annotations come before its own `fun`
+        funs = [(start, start)] + [m.span() for m in re.compile(r"\bfun\b").finditer(src.masked, start, end)]
+        at = 0
     for d in DERIVED.finditer(src.masked, start, end):
-        before = src.masked[start:d.start()]
-        own = re.split(r"\bfun\b", before)[-2:-1] if src.kotlin else re.split(r"[;}]", before)[-1:]
-        yield d.group(1), d.start(), own[0] if own else ""
+        if src.kotlin:
+            while at + 1 < len(funs) and funs[at + 1][1] <= d.start():
+                at += 1
+            yield d.group(1), d.start(), src.masked[funs[at - 1][1]:funs[at][0]] if at else ""
+        else:
+            own = max(start, src.masked.rfind(";", start, d.start()) + 1, src.masked.rfind("}", start, d.start()) + 1)
+            yield d.group(1), d.start(), src.masked[own:d.start()]
 
 
 # --------------------------------------------------------------------------- comparison

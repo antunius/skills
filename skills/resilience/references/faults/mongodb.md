@@ -19,7 +19,7 @@ db.orders.createIndex({ customerId: 1, createdAt: -1 });
 
 **How to verify:** `db.orders.find({…}).explain("executionStats")` on the collection with volume: `COLLSCAN` with `totalDocsExamined` much higher than `nReturned` before, `IXSCAN` with the two close after; same load, before/after p99.
 
-Not verified by the scan: when nothing in the repository creates an index, they are probably managed outside, and the filters go to a warning instead of a finding; so do the ones an index with a variable collection or field may serve. Not read: `@Aggregation`, the `Filters` of the driver, Querydsl, indexes created by Liquibase or by a shell script that is not `.js`.
+Not verified by the scan: when nothing in the repository creates an index, they are probably managed outside, and the filters go to a warning instead of a finding; so do the ones that may be served by an index whose collection or fields the scan cannot read (a loop, `db.runCommand({ createIndexes: … })`, `ops::ensureIndex`). Not read: `@Aggregation`, the `Filters` of the driver, Querydsl, a `BulkOperations` kept in a variable, the condition of a partial index, indexes created by Liquibase or by a shell script that is not `.js`.
 
 ## Index that nobody creates
 
@@ -63,7 +63,7 @@ spring:
 
 **How to verify:** with the `timeout` toxic active, the call fails in about the configured time, not later; routes that do not use MongoDB stay at the baseline.
 
-A URI that is only `${MONGO_URI}` hides the options: the scan warns instead of pointing it out. Check the value in each environment.
+The scan looks at the address of every profile, except the ones of a developer's machine (`dev`, `local`, `test`, `docker`, `compose`). When one has a timeout and another does not, or one is hidden (`${MONGO_URI}`), it warns and names the files instead of pointing it out: check the value in each environment.
 
 ## Summary
 

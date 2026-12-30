@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import takewhile
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
@@ -248,15 +249,37 @@ def _entity(src: Any, interface: str, sources: List[Any]) -> Tuple[Optional[Any]
 
 
 def _package(src: Any) -> str:
-    m = re.search(r"\bpackage\s+([\w.]+)", src.masked)
+    return _package_of(src.masked)
+
+
+@lru_cache(maxsize=8192)
+def _package_of(masked: str) -> str:
+    m = re.search(r"\bpackage\s+([\w.]+)", masked)
     return m.group(1) if m else ""
+
+
+_DECLARED: Tuple[List[Any], int, Dict[str, List[Any]]] = ([], 0, {})      # of the last list of files looked at
+
+
+def _files_declaring(name: str, sources: List[Any]) -> List[Any]:
+    """The files that declare something with this name; a table, because a project asks for thousands of names."""
+    global _DECLARED
+    if len(sources) < 50:
+        return [s for s in sources if name in s.masked]
+    if _DECLARED[0] is not sources or _DECLARED[1] != len(sources):
+        table: Dict[str, List[Any]] = {}
+        for src in sources:
+            for declared in set(re.findall(r"\b(?:class|record|interface|object|enum)(?=\s+(\w+))", src.masked)):
+                table.setdefault(declared, []).append(src)
+        _DECLARED = (sources, len(sources), table)
+    return _DECLARED[2].get(name, [])
 
 
 def _declaring(src: Any, name: str, sources: List[Any], kind: str) -> Optional[Any]:
     """As the compiler does: qualified name or explicit import, same package, wildcard import; then the only one there is."""
     qualifier, _, simple = name.rpartition(".")
     declared = re.compile(r"\b(?:%s)\s+%s\b" % (kind, re.escape(simple)))
-    found = [s for s in sources if simple in s.masked and declared.search(s.masked)]
+    found = [s for s in _files_declaring(simple, sources) if declared.search(s.masked)]
     if not found:
         return None
     if not qualifier:
