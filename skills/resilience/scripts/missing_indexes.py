@@ -23,7 +23,7 @@ NAME = r"[\w.\"`\[\]]+"
 # Strings, quoted names and comments of each dialect. A quote after a backslash never opens a string (that keeps it linear).
 _STRING, _COMMENT = r"'(?:''|[^'])*'", r"--[^\n]*|/\*.*?\*/"
 TOKENS = {
-    "postgres": re.compile(r"(?P<string>%s)|%s" % (_STRING, _COMMENT), re.S),
+    "postgres": re.compile(r"(?P<string>%s)|(?P<name>\"[^\"\n]*\")|%s" % (_STRING, _COMMENT), re.S),
     "mysql": re.compile(r"(?P<string>(?<!\\)'(?:''|\\.|[^'\\])*'|(?<!\\)\"(?:\"\"|\\.|[^\"\\])*\")|(?P<name>`[^`\n]*`)|"
                         # /*!80000 ... */ is run by MySQL: only its marks are taken out
                         r"--[^\n]*|#[^\n]*|/\*!\d*|/\*.*?\*/|\*/", re.S),
@@ -199,7 +199,7 @@ def _lex(sql: str, dialect: str) -> Tuple[str, List[Tuple[int, int, str]]]:
             if m and m.lastgroup == "line" and inside:
                 at = m.end()                          # a column named `remark`, not the SQL*Plus command
                 continue
-        out.append(gap if dialect == "postgres" else ODD_NAME.sub(lambda c: c.group(0).translate(ODD) if c.group(1) else c.group(0), gap))
+        out.append(ODD_NAME.sub(lambda c: c.group(0).translate(ODD) if c.group(1) else c.group(0), gap))
         if not m:
             return "".join(out), strings
         text, pos = m.group(0), m.end()

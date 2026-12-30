@@ -417,6 +417,14 @@ class TestDialects(Fixture):
     def table(self, dialect: str, ddl: str) -> missing_indexes.Table:
         return missing_indexes.read_schema([("V1.sql", self.BASE + ddl)], dialect)["t"]
 
+    def test_quoted_and_dollar_names_in_postgres(self):
+        table = "create table t (id int primary key, email varchar(50));"
+        for ddl in ('create index "idx-email" on t (email);', "create index t$email on t (email);",
+                    "do $body$ begin end $body$; create index i on t (email);", "do $$ begin end $$; create index i on t (email);"):
+            with self.subTest(ddl=ddl):
+                read = missing_indexes.read_schema([("V1.sql", table + ddl)], "postgres")
+                self.assertTrue(read["t"].covers(["email"]))
+
     def test_index_by_dialect(self):
         for dialect, ddl, covered in (
                 ("mysql", "# create index i on t (email);", False),
