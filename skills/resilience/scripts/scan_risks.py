@@ -31,6 +31,7 @@ import error_paths as ep  # noqa: E402
 import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
 import rules_mongo  # noqa: E402
+import rules_redis  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
 from stores import RELATIONAL, URL, Stores, recognize, repo_key, repository_entity, repository_store, resolved  # noqa: E402
 
@@ -87,6 +88,11 @@ FIX = {
     "mongo-timeout": "timeoutMS (driver 5.2+) or socketTimeoutMS in the URI, above the slowest legitimate query — "
                      "references/faults/mongodb.md (No operation timeout)",
     "redis": "spring.data.redis.timeout (and connect-timeout) — references/java-spring.md §2",
+    "redis-block": "SCAN with a COUNT, or a set with the names of the keys; UNLINK or FLUSHDB ASYNC to delete — "
+                   "references/faults/cache.md (Command that stops everybody)",
+    "redis-ttl": "spring.cache.redis.time-to-live or entryTtl for the cache, a Duration in set(key, value, duration) — "
+                 "references/faults/cache.md (Data that never expires)",
+    "redis-lock": "setIfAbsent(key, value, duration), one command — references/faults/cache.md (Lock without expiration)",
     "saga": "Saga: persisted state per step, idempotent compensation and resumption — templates/patterns/saga/; "
             "references/faults/consistency.md (Failure in the middle of a flow; per-step decision); "
             "references/java-spring.md §5.1",
@@ -1583,7 +1589,7 @@ class Scanner:
 
     def r_stores(self) -> None:
         """The rules of each NoSQL store, in a module of its own."""
-        for module in (rules_mongo,):
+        for module in (rules_mongo, rules_redis):
             hits, warnings = module.find(self)
             for h in hits:
                 self.add(h.rule, h.severity, h.file, h.line, h.message, h.fix, h.confidence)

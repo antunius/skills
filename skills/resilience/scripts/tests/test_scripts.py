@@ -37,6 +37,7 @@ ALL_RULES = {
     "RES-MSG-02", "RES-MSG-03", "RES-BIZ-01", "RES-BIZ-02", "RES-BIZ-03", "RES-LIFE-01", "RES-LIFE-02",
     "RES-DB-01", "RES-DB-02", "RES-DB-03", "RES-CACHE-01", "RES-KAFKA-01", "RES-JOB-01",
     "RES-MONGO-01", "RES-MONGO-02", "RES-MONGO-03",
+    "RES-REDIS-01", "RES-REDIS-02", "RES-REDIS-03",
 }
 
 
@@ -190,6 +191,10 @@ class TestScanSampleRepo(unittest.TestCase):
         self.assertRule("RES-DB-03", "CustomerRepository.java", "medium")
         self.assertRule("RES-DB-03", "V1__store.sql", "low")
         self.assertRule("RES-CACHE-01", "application.yml", "medium")
+        self.assertRule("RES-REDIS-01", "ProductCache.java", "high")
+        self.assertRule("RES-REDIS-02", "application.yml", "medium")
+        self.assertRule("RES-REDIS-02", "ProductCache.java", "low")
+        self.assertRule("RES-REDIS-03", "ProductCache.java", "medium")
 
     def test_src_test_is_ignored_by_default(self):
         self.assertFalse(any("src/test" in f.file for f in self.findings))

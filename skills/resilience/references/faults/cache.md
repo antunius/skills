@@ -121,6 +121,62 @@ load: {method: GET, path: /products/42, requests: 2000, concurrency: 200}
 
 **How to verify:** route p99 with the latency active ≈ baseline (L1 absorbing it); commands per second on Redis drop.
 
+## Command that stops everybody
+
+**Symptom:** every route that uses Redis gets slow at the same time, for tens of milliseconds to seconds, often at a fixed hour or when an admin route is called; `SLOWLOG GET` shows `KEYS`, `FLUSHALL` or `FLUSHDB`. The scan points it out as `RES-REDIS-01`.
+
+**How to inject:** volume, not latency. Fill a Redis with a production-like number of keys (`redis-cli EVAL "for i=1,2000000 do redis.call('SET','fill:'..i,i) end" 0`, only in the experiment's container), run the normal load and call the route that uses the command in the middle of it.
+
+**What breaks without protection:** Redis runs one command at a time, and `KEYS` goes through every key of the database, whatever the pattern: the other clients wait, their timeouts expire and the retries arrive together. `FLUSHALL`/`FLUSHDB` without `ASYNC` also free the memory on the spot, and then every read goes to the origin (see "Stampede").
+
+**Correct pattern:** `SCAN` with a `COUNT`, which gives the turn to the others between pages; `UNLINK` to delete; when the application needs the list often, a set with the names of the keys. To empty a database, `FLUSHDB ASYNC`.
+```java
+try (Cursor<String> keys = redis.scan(ScanOptions.scanOptions().match("product:*").count(500).build())) {
+    keys.forEachRemaining(redis::unlink);
+}
+```
+
+**Common mistake when applying it:** treating `SCAN` as a photograph (it may repeat a key, and may miss one created meanwhile); a huge `COUNT`, which is `KEYS` again; forgetting that `@CacheEvict(allEntries = true)` uses `KEYS` by default (`RedisCacheWriter` with `BatchStrategies.scan(1000)` changes it; the scan does not report this one).
+
+**How to verify:** same volume and load: p99 of the other routes without a spike while the cleaning runs, and no `KEYS` in `SLOWLOG GET`.
+
+## Data that never expires
+
+**Symptom:** the memory of Redis only grows (`INFO memory`); then `OOM command not allowed when used memory > 'maxmemory'` on writes, or keys that disappear before their time, according to `maxmemory-policy`. `redis-cli TTL <key>` answers `-1`. The scan points it out as `RES-REDIS-02`.
+
+**How to inject:** `redis-cli CONFIG SET maxmemory 50mb` in the experiment's container and load with many different ids.
+
+**What breaks without protection:** Spring's `RedisCacheManager` gives no expiration by default, so each id ever read stays there, with the value of that day. With `noeviction` the writes fail, locks and sessions in the same Redis included; with `allkeys-lru` those are evicted too.
+
+**Correct pattern:** an expiration on everything that can be computed again:
+```yaml
+spring.cache.redis.time-to-live: 10m
+```
+With a `RedisCacheConfiguration` or `RedisCacheManager` of your own the property does not apply: use `entryTtl(...)`. In manual code, `opsForValue().set(key, value, Duration.ofMinutes(10))`. Many keys written together → add jitter (see "Synchronized TTL").
+
+**Common mistake when applying it:** `set(key, value, 600)`: the number is an **offset** in the value (`SETRANGE`), not a duration; `set` over a key that had an expiration, which removes it; `expire` in a separate call, lost when the process dies between the two.
+
+**How to verify:** after the load, `redis-cli TTL` on a sample of the keys never answers `-1`; `used_memory` becomes stable.
+
+Data that is permanent on purpose (a configuration, a counter) needs no expiration: the finding about `set` is low for that reason. When the repository does not say which provider keeps `@Cacheable`, the scan gives a warning instead of a finding.
+
+## Lock without expiration
+
+**Symptom:** a job or a refresh that never runs again after a deploy or a crash, until somebody deletes a key by hand; `TTL` of the lock answers `-1`. The scan points it out as `RES-REDIS-03`.
+
+**How to inject:** `docker kill` on the instance while it holds the lock, then start it again.
+
+**What breaks without protection:** `setIfAbsent(key, value)` followed by `delete` in a `finally`: a process that is killed does not run the `finally`. An `expire` in the next line leaves the same gap, only smaller.
+
+**Correct pattern:** both in one command, with a value that only the owner knows, and a delete that compares it (Lua script):
+```java
+Boolean mine = redis.opsForValue().setIfAbsent("lock:" + id, token, Duration.ofSeconds(10));
+```
+
+**Common mistake when applying it:** an expiration shorter than the slowest run (two owners); deleting without comparing the value, which removes the lock of the next owner; using it to protect money: for that, a unique constraint, a claim per row or a lease with a token (`coordination.md`).
+
+**How to verify:** after the `docker kill`, another instance gets the lock within the expiration.
+
 ## Summary
 
 | Failure | Injector | Pattern | Common mistake |
@@ -130,3 +186,8 @@ load: {method: GET, path: /products/42, requests: 2000, concurrency: 200}
 | Stale data | update from outside, write × read race | always a TTL + evict after commit | business decision with cached data |
 | Synchronized TTL | warm-up + wait for the TTL | TTL with jitter (`TtlFunction`) | insignificant jitter |
 | Hot key | load on one key + latency | L1 Caffeine, replicated key, read from replica | long L1 without invalidation |
+| Command that stops everybody | many keys + the route that calls it | `SCAN` + `UNLINK`, `FLUSHDB ASYNC` | huge `COUNT` |
+| Data that never expires | small `maxmemory` + many ids | `time-to-live`, `entryTtl`, `set` with a `Duration` | a number as the third argument of `set` |
+| Lock without expiration | `docker kill` on the owner | `setIfAbsent` with a duration | `expire` in a separate call |
+
+Sources: Redis ([KEYS](https://redis.io/docs/latest/commands/keys/), [FLUSHALL](https://redis.io/docs/latest/commands/flushall/)); Spring Data Redis ([cache](https://docs.spring.io/spring-data/redis/reference/redis/redis-cache.html), [ValueOperations](https://github.com/spring-projects/spring-data-redis/blob/main/src/main/java/org/springframework/data/redis/core/ValueOperations.java)); Spring Boot ([caching](https://docs.spring.io/spring-boot/reference/io/caching.html)).

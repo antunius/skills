@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import missing_indexes  # noqa: E402
 import rules_mongo  # noqa: E402
+import rules_redis  # noqa: E402
 import scan_risks  # noqa: E402
 import stores  # noqa: E402
 
@@ -1182,6 +1183,210 @@ class TestMongo(Fixture):
                 start = time.perf_counter()
                 rules_mongo.find(scanner)
                 self.assertLess(time.perf_counter() - start, 1.5)
+
+
+class TestRedis(Fixture):
+    TTL = "spring.cache.redis.time-to-live=10m\n"
+    TYPE = "spring.cache.type=redis\n"
+    CACHED = "@Cacheable(\"products\") Product get(long id) { return null; }"
+
+    def redis(self, body: str, fields: str = "private final StringRedisTemplate redis;", conf: str = "", name: str = "Dao.java") -> List[Tuple[str, str]]:
+        """(rule, severity) of what the scan finds in one class."""
+        self.clear()
+        self.conf(conf, "application.properties")
+        if name.endswith(".kt"):
+            self.java(name, "class Dao(%s) {\n%s\n}" % (fields, body))
+        else:
+            self.java(name, "class Dao {\n%s\n%s\n}" % (fields, body))
+        return self.hits()
+
+    def hits(self) -> List[Tuple[str, str]]:
+        return sorted((f.id[-8:], f.severity) for f in self.found() if f.id.startswith("RES-REDIS"))
+
+    def kotlin(self, body: str, fields: str = "private val redis: StringRedisTemplate", conf: str = "") -> List[Tuple[str, str]]:
+        return self.redis(body, fields, conf, "Dao.kt")
+
+    def test_keys_and_flush(self):
+        for label, body in (
+                ("template", "void a() { redis.keys(\"a*\"); }"),
+                ("this", "void a() { for (String k : this.redis.keys(\"a*\")) { } }"),
+                ("argument", "void a() { redis.delete(redis\n  .keys(\"a*\")); }"),
+                ("jedis", "void a(JedisPool pool) { try (Jedis jedis = pool.getResource()) { jedis.keys(\"a*\"); } }"),
+                ("jedis in var", "void a(JedisPool pool) { try (var jedis = pool.getResource()) { jedis.keys(\"a*\"); } }"),
+                ("connection", "void a(RedisConnection connection) { connection.flushAll(); }"),
+                ("chain", "void a() { redis.getConnectionFactory().getConnection().serverCommands().flushDb(); }"),
+                ("server commands", "void a() { x.serverCommands().flushDb(); }"),
+                ("callback", "void a() { redis.execute((RedisCallback<Object>) c -> { c.flushAll(); return null; }); }"),
+                ("callback without a cast", "void a() { redis.execute(c -> c.keyCommands().keys(p)); }"),
+                ("lettuce", "void a(StatefulRedisConnection<String, String> c) { c.sync().flushall(); }"),
+                ("generic template", "void a(RedisTemplate<String, Object> t) { t.keys(\"a*\"); }")):
+            with self.subTest(label):
+                self.assertEqual(self.redis(body), [("REDIS-01", "high")])
+        for label, body in (("template", "fun a() = redis.keys(\"a*\")"), ("connection", "fun a() { redis.connectionFactory!!.connection.serverCommands().flushDb() }"),
+                            ("callback", "fun a() { redis.execute { c -> c.flushAll() } }")):
+            with self.subTest("kotlin " + label):
+                self.assertEqual(self.kotlin(body), [("REDIS-01", "high")])
+
+    def test_keys_that_are_not_the_command(self):
+        for label, body in (
+                ("hash", "void a() { redis.opsForHash().keys(\"h\"); }"),
+                ("hash operations", "void a(HashOperations<String, String, String> h) { h.keys(\"h\"); }"),
+                ("map", "void a(Map<String, String> map) { map.keys(); }"),
+                ("concurrent map", "ConcurrentHashMap<String, String> m; void a() { m.keys(); m.keys(\"a\"); }"),
+                ("scan", "void a() { redis.scan(options); }"),
+                ("comment", "void a() { // redis.keys(\"a*\")\n /* redis.keys(\"a*\") */ String s = \"redis.keys(x)\"; }"),
+                ("the name says it, the type does not", "void a(KeyStore redisTemplate) { redisTemplate.keys(\"a\"); }"),
+                ("another variable with the name", "void a(Registry redis) { redis.keys(\"a\"); }"),
+                ("lambda parameter with the name", "void a() { all.forEach(redis -> redis.keys(\"a\")); }"),
+                ("asynchronous", "void a(RedisConnection c) { c.serverCommands().flushDb(FlushOption.ASYNC); }"),
+                ("other flush", "void a(Memcached c) { c.flushAll(); }")):
+            with self.subTest(label):
+                self.assertEqual(self.redis(body), [])
+        self.assertEqual(self.kotlin("fun a() { redis.opsForHash<String, String>().keys(\"h\") }"), [])
+        self.assertEqual(self.kotlin("fun a(m: Map<String, String>) { m.keys(\"h\") }"), [])
+
+    def test_test_code_never_fires(self):
+        for path in ("src/test/java/x/A.java", "src/integrationTest/java/x/A.java", "src/main/java/x/DaoIT.java"):
+            with self.subTest(path):
+                self.clear()
+                self.java("App.java", "class App { StringRedisTemplate redis; }")
+                self.file(path, "class A { StringRedisTemplate redis; void a() { redis.keys(\"*\"); redis.opsForValue().set(k, v); } }")
+                self.assertEqual(self.hits(), [])
+
+    def test_cache_without_expiration(self):
+        manager = "@Bean %s cacheManager(RedisConnectionFactory f) { return RedisCacheManager.builder(f)%s.build(); }"
+        config = "RedisCacheConfiguration.defaultCacheConfig()"
+        fires, silent = [("REDIS-02", "medium")], []
+        for label, body, conf, expected in (
+                ("type", self.CACHED + self.CACHED, self.TYPE, fires),
+                ("type with a default", self.CACHED, "spring.cache.type=${CACHE:redis}\n", fires),
+                ("manager", self.CACHED + manager % ("RedisCacheManager", ""), "", fires),
+                ("manager with a configuration", self.CACHED + manager % ("CacheManager", ".cacheDefaults(%s.disableCachingNullValues())" % config), "", fires),
+                ("zero is no expiration", self.CACHED, self.TYPE + "spring.cache.redis.time-to-live=0\n", fires),
+                ("property", self.CACHED, self.TYPE + self.TTL, silent),
+                ("camel case", self.CACHED, self.TYPE + "spring.cache.redis.timeToLive=600000\n", silent),
+                ("hidden value", self.CACHED, self.TYPE + "spring.cache.redis.time-to-live=${CACHE_TTL}\n", silent),
+                ("entryTtl", self.CACHED + manager % ("CacheManager", ".cacheDefaults(%s.entryTtl(Duration.ofMinutes(5)))" % config), "", silent),
+                ("configuration bean", self.CACHED + "@Bean RedisCacheConfiguration c() { return %s.entryTtl(ttl); }" % config, self.TYPE, silent),
+                ("customizer", self.CACHED + "@Bean RedisCacheManagerBuilderCustomizer c() { return b -> b.withCacheConfiguration(\"products\", %s.entryTtl(ttl)); }" % config,
+                 self.TYPE, silent),
+                ("caffeine", self.CACHED + "@Bean CacheManager m() { return new CaffeineCacheManager(); }", "", silent),
+                ("caffeine by type", self.CACHED, "spring.cache.type=caffeine\n", silent),
+                ("caffeine and redis", self.CACHED + manager % ("CacheManager", "") + "@Bean CacheManager m() { return new CaffeineCacheManager(); }", "", silent),
+                ("nothing cached", "", self.TYPE, silent),
+                ("commented", "// " + self.CACHED, self.TYPE, silent)):
+            with self.subTest(label):
+                self.assertEqual(self.redis(body, conf=conf), expected)
+                self.assertFalse([w for w in self.warnings() if "Redis" in w])
+        self.assertEqual(self.kotlin("@Cacheable(\"products\") fun get(id: Long): Product? = null", conf=self.TYPE), fires)
+        self.assertEqual(self.kotlin("@Cacheable(\"products\") fun get(id: Long): Product? = null", conf=self.TYPE + self.TTL), silent)
+
+    def test_cache_profiles(self):
+        self.redis(self.CACHED, conf=self.TYPE)
+        self.conf(self.TTL, "application-dev.properties")
+        self.assertEqual(self.hits(), [("REDIS-02", "medium")])
+        self.conf(self.TTL, "application-prod.properties")
+        self.assertEqual(self.hits(), [])
+        self.redis(self.CACHED, conf="spring.cache.type=caffeine\n")
+        self.conf(self.TYPE, "application-dev.properties")
+        self.assertEqual(self.hits(), [])
+
+    def test_cache_provider_not_visible(self):
+        self.assertEqual(self.redis(self.CACHED), [])
+        self.assertTrue(any("not verified" in w and "Redis" in w for w in self.warnings()))
+        self.redis(self.CACHED, conf=self.TTL)
+        self.assertFalse(any("Redis" in w for w in self.warnings()))
+
+    def test_value_without_expiration(self):
+        fires, silent = [("REDIS-02", "low")], []
+        ops = "private final ValueOperations<String, String> ops;"
+        for label, body, expected in (
+                ("set", "void a() { redis.opsForValue().set(k, v); }", fires),
+                ("call as a value", "void a() { redis.opsForValue().set(key(id), json(of(id, x))); }", fires),
+                ("variable", "void a() { ValueOperations<String, String> ops = redis.opsForValue(); ops.set(k, v); }", fires),
+                ("var", "void a() { var ops = redis.opsForValue(); ops.set(k, v); }", fires),
+                ("field", ops + "void a() { ops.set(k, v); }", fires),
+                ("bound", "void a() { redis.boundValueOps(k).set(v); }", fires),
+                ("offset", "void a() { redis.opsForValue().set(k, v, 60L); }", fires),
+                ("expire of another key", "void a() { redis.opsForValue().set(\"config:\" + id, v); redis.expire(\"cart:\" + id, ttl); }", fires),
+                ("Duration", "void a() { redis.opsForValue().set(k, v, Duration.ofMinutes(5)); }", silent),
+                ("TimeUnit", "void a() { redis.opsForValue().set(k, v, 5, MINUTES); }", silent),
+                ("variable duration", "void a() { redis.opsForValue().set(k, v, ttl); }", silent),
+                ("bound with a duration", "void a() { redis.boundValueOps(k).set(v, ttl); }", silent),
+                ("expire", "void a() { redis.opsForValue().set(k, v); redis.expire(k, ttl); }", silent),
+                ("expireAt in another method", "void a() { redis.opsForValue().set(k, v); } void b() { redis.expireAt(k, at); }", silent),
+                ("expire with the same prefix", "void a() { redis.opsForValue().set(\"cart:\" + id, v); redis.expire(\"cart:\" + cart.id(), ttl); }", silent),
+                ("bound expire", "void a() { var b = redis.boundValueOps(k); b.set(v); b.expire(ttl); }", silent),
+                ("session callback", "void a() { redis.execute(new SessionCallback<Object>() { public Object execute(RedisOperations o) { "
+                                     "o.multi(); o.opsForValue().set(k, v); o.expire(k, ttl); return o.exec(); } }); }", silent),
+                ("script", "RedisScript<Long> touch; void a() { redis.opsForValue().set(k, v); redis.execute(touch, List.of(k)); }", silent),
+                ("helper in the class", "void a() { redis.opsForValue().set(k, v); limit(k); } void limit(String key) { redis.expire(key, ttl); }", silent),
+                ("map", "void a(Cache<String, String> c) { c.set(k, v); }", silent),
+                ("hash", "void a() { redis.opsForHash().put(k, f, v); }", silent),
+                ("setIfPresent", "void a() { redis.opsForValue().setIfPresent(k, v); }", silent),
+                ("other set of the name", ops + "void a(Settings ops) { ops.set(k, v); }", silent)):
+            with self.subTest(label):
+                self.assertEqual(self.redis(body), expected)
+        self.assertEqual(self.kotlin("fun a() { redis.opsForValue().set(k, v) }"), fires)
+        self.assertEqual(self.kotlin("fun a() { val ops = redis.opsForValue()\n ops.set(k, v) }"), fires)
+        self.assertEqual(self.kotlin("fun a() { redis.opsForValue().set(k, v, ttl) }"), silent)
+        self.assertEqual(self.kotlin("fun a() { redis.opsForValue().set(k, v) { it.expire(ttl) } }"), silent)
+
+    def test_helper_of_another_class_sets_the_expiration(self):
+        self.redis("Ttl ttl; void a() { redis.opsForValue().set(k, v); ttl.limit(k); }")
+        self.assertEqual(self.hits(), [("REDIS-02", "low")])
+        self.java("Ttl.java", "class Ttl { StringRedisTemplate redis; void limit(String key) { redis.expire(key, day); } }")
+        self.assertEqual(self.hits(), [])
+
+    def test_lock_without_expiration(self):
+        fires, silent = [("REDIS-03", "medium")], []
+        for label, body, expected in (
+                ("no duration", "void a() { if (redis.opsForValue().setIfAbsent(k, v)) { } }", fires),
+                ("Boolean.TRUE", "void a() { if (Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(k, v))) { } }", fires),
+                ("expire afterwards", "void a() { if (redis.opsForValue().setIfAbsent(k, v)) { redis.expire(k, ttl); } }", fires),
+                ("bound", "void a() { redis.boundValueOps(k).setIfAbsent(v); }", fires),
+                ("Duration", "void a() { redis.opsForValue().setIfAbsent(k, v, Duration.ofSeconds(5)); }", silent),
+                ("TimeUnit", "void a() { redis.opsForValue().setIfAbsent(k, v, 5, TimeUnit.SECONDS); }", silent),
+                ("bound with a duration", "void a() { redis.boundValueOps(k).setIfAbsent(v, ttl); }", silent),
+                ("transaction", "void a(RedisOperations<String, String> o) { o.multi(); o.opsForValue().setIfAbsent(k, v); o.expire(k, ttl); o.exec(); }", silent),
+                ("another type", "void a(Registry r) { r.setIfAbsent(k, v); }", silent)):
+            with self.subTest(label):
+                self.assertEqual(self.redis(body), expected)
+        self.assertEqual(self.kotlin("fun a() { if (redis.opsForValue().setIfAbsent(k, v) == true) { work() } }"), fires)
+        self.assertEqual(self.kotlin("fun a() { redis.opsForValue().setIfAbsent(k, v, ttl) }"), silent)
+
+    def test_without_redis(self):
+        self.assertEqual(self.redis("void a(Cache ops) { ops.keys(\"a\"); ops.setIfAbsent(k, v); }" + self.CACHED, fields=""), [])
+        self.assertEqual(self.warnings(), [])
+
+    def test_redis_messages_identify_the_risk(self):
+        body = "void a() { redis.keys(p); redis.opsForValue().set(k, v%s); redis.opsForValue().setIfAbsent(k, v); }" + self.CACHED
+        heads = []
+        for extra in ("", ", 60"):
+            self.redis(body % extra, conf=self.TYPE)
+            heads.append(sorted(f.message.split(" — ")[0] for f in self.found() if "REDIS" in f.id))
+        self.assertEqual(heads[0], heads[1])
+        self.assertEqual(len(set(heads[0])), 4)
+        self.assertFalse([h for h in heads[0] if re.search(r"\d", h)])
+
+    def test_redis_time_is_linear(self):
+        def seconds(code: str) -> float:
+            scanner = scan_risks.Scanner(self.tmp)
+            scanner.stores = stores.Stores(["redis"], "")
+            text = "class Dao { StringRedisTemplate redis; " + code + " }"
+            scanner.sources = [scan_risks.SourceFile("Dao.java", "Dao.java", text, False, scan_risks.mask_source(text))]
+            scanner.clean = {"Dao.java": scan_risks.without_comments(text)}
+            start = time.perf_counter()
+            rules_redis.find(scanner)
+            return time.perf_counter() - start
+        n = 8000
+        for label, code in (("calls", "redis.keys(" * n), ("nested", "redis.keys(" * n + ")" * n), ("dots", "redis." * n), ("spaces", "redis" + " " * n * 4 + "x"),
+                            ("generic", "Map<" * n), ("generic with names", "Map<A, " * n), ("words", "A a " * n), ("chain", "redis" + ".keys(a)" * n),
+                            ("braces", "{" * n), ("mixed", "({[" * n), ("lambda", "(a) -> " * n), ("quote", "redis.keys(\"" + "a" * n * 4),
+                            ("sets", "void a() { redis.opsForValue().set(\"a\" + b, c); redis.expire(\"d\" + b, e); }\n" * (n // 8)),
+                            ("keys", "".join("void a() { redis.opsForValue().set(\"a%d:\" + b, c); redis.expire(\"b%d:\" + b, e); }\n" % (i, i) for i in range(n // 2)))):
+            with self.subTest(label):
+                self.assertLess(seconds(code), 1.5)
 
 
 if __name__ == "__main__":

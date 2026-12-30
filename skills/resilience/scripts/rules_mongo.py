@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from missing_indexes import FEW_VALUES, Entity, Table, derived_filters, derived_methods, interfaces, snake
-from stores import Hit, annotations, document_store, entity_source, repo_key, resolved
+from stores import Hit, annotations, document_store, entity_source, local_only, repo_key, resolved
 
 Span = Tuple[int, int]
 Branches = Optional[List[Tuple[str, ...]]]            # fields of each Or branch; None: not known
@@ -43,7 +43,6 @@ CREATE = re.compile(r"\b(ensureIndex|createIndex|createIndexes|dropIndex)\b(?=\s
 INDEX_NAME = re.compile(r"\bnamed?\s*[:(]\s*[\"']([^\"'\n]+)[\"']")
 ASSIGNED = re.compile(r"(?<![\w$])(\w+)\s*(?::\s*[\w.<>?]+\s*)?=(?!=)")
 DATABASE = {"getSiblingDB", "getDB", "getMongo", "connect"}
-LOCAL = {"dev", "development", "local", "localhost", "test", "tests", "docker", "compose", "docker-compose"}
 
 USABLE = {"is", "isEqualTo", "in", "inValues", "gt", "gte", "lt", "lte", "all", "isNull", "isNullValue"}
 UNUSABLE = {"ne", "nin", "exists", "size", "type", "mod", "near", "nearSphere", "within", "intersects", "maxDistance", "minDistance", "bits",
@@ -1096,11 +1095,6 @@ def _naming(scanner: Any) -> str:
     return code
 
 
-def _local(entry: Any) -> bool:
-    """Only for a developer's machine or a test. `!dev` is not."""
-    return bool(entry.profile) and all(LOCAL & set(re.split(r"[\s&]+", one)) for one in entry.profile.split("|"))
-
-
 def _auto_index(scanner: Any) -> Optional[bool]:
     """Whether Spring creates the annotated indexes; None when it depends on the profile or on a variable."""
     if any(re.search(r"\bautoIndexCreation\s*\(\s*\)\s*(?::\s*Boolean\s*)?(?:=|\{\s*return)\s*true\b|"
@@ -1209,14 +1203,14 @@ def _timeout(scanner: Any) -> Tuple[List[Hit], List[str]]:
     for key, entries in scanner.config.entries.items():
         for e in entries:
             uri = resolved(e.value)
-            if not _local(e) and (re.fullmatch(r"spring\.(?:data\.)?mongodb\.uri", key) or MONGO_URI.match(uri or "")):
+            if not local_only(e) and (re.fullmatch(r"spring\.(?:data\.)?mongodb\.uri", key) or MONGO_URI.match(uri or "")):
                 where.append((_limited(uri) if uri else None, e.file, e.line))
     if not where:
         where = [(_limited(m.group(1)), s.rel, s.line_at(m.start())) for s in scanner.sources
                  for m in re.finditer(r"\"(%s[^\"\n]*)\"" % MONGO_URI.pattern, scanner.clean[s.rel])]
     if not where:
         where = [(False, e.file, e.line) for key, entries in scanner.config.entries.items() for e in entries
-                 if re.match(r"spring\.(?:data\.)?mongodb\.(?:host|port|additionalhosts)\b", key) and not _local(e)]
+                 if re.match(r"spring\.(?:data\.)?mongodb\.(?:host|port|additionalhosts)\b", key) and not local_only(e)]
     if not where:
         return [], ["MongoDB timeout not verified: the address of the database is not in the repository; check that it has timeoutMS or socketTimeoutMS"]
     limits = {limited for limited, _, _ in where}

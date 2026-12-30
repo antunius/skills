@@ -59,6 +59,8 @@ OTHER_MAPPING = re.compile(r"\borg\.springframework\.data\.(?:cassandra|couchbas
 BEFORE_CLASS = re.compile(r"(?:@[\w.:]+|(?<![\w-])(?:public|protected|private|internal|final|abstract|open|data|static|sealed|non-sealed|"
                           r"strictfp|inner|value))$")
 
+LOCAL = {"dev", "development", "local", "localhost", "test", "tests", "docker", "compose", "docker-compose"}
+
 
 @dataclass
 class Stores:
@@ -87,6 +89,11 @@ def resolved(value: Any) -> Optional[str]:
         return text
     _, has_default, default = text[2:-1].partition(":")
     return resolved(default) if has_default else None
+
+
+def local_only(entry: Any) -> bool:
+    """A configuration only for a developer's machine or a test. `!dev` is not."""
+    return bool(entry.profile) and all(LOCAL & set(re.split(r"[\s&]+", one)) for one in entry.profile.split("|"))
 
 
 # --------------------------------------------------------------------------- stores in use
