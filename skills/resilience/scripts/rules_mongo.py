@@ -1155,8 +1155,8 @@ def _indexes(scanner: Any, reader: Reader) -> Tuple[List[Hit], List[str]]:
             outside.add(target)
         else:
             key = (label, tuple(sorted(columns)))
-            first = found.get(key)
-            found[key] = (first[0], first[1], first[2] + 1) if first else ((src, columns), pos, 0)
+            first = found.get(key)                    # the smallest order: the message does not depend on which query comes first
+            found[key] = ((first[0][0], min(first[0][1], columns)), first[1], first[2] + 1) if first else ((src, columns), pos, 0)
     for (label, _), ((src, columns), pos, others) in found.items():
         few = all(FEW_VALUES.search(snake(c.split(".")[-1])) for c in columns)
         notes = "; an index helps only if the value searched is rare" if few else ""

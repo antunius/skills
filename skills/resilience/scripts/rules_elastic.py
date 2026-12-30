@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Set, Tuple
 from error_paths import match_brace
 from missing_indexes import derived_methods, interfaces
 from rules_redis import NAME, TEST_FILE, Code
-from stores import Hit, _parents, annotations, document_store, entity_source, repo_key
+from stores import Hit, annotations, document_store, entity_source, parents, repo_key
 
 Key = Tuple[str, str]                                 # (file, name) of a class
 Doc = NamedTuple("Doc", [("stored", Dict[str, str]), ("properties", Dict[str, str])])      # name of the field → its type
@@ -74,7 +74,7 @@ def find(scanner: Any) -> Tuple[List[Hit], List[str]]:
 
 def _reactive(src: Any, interface: str, sources: List[Any], depth: int = 0) -> bool:
     """Whether the repository is reactive, by itself or by a base interface of the project."""
-    for name, _ in _parents(src, interface) if depth < 5 else ():
+    for name, _ in parents(src, interface) if depth < 5 else ():
         own = entity_source(src, name, sources, "interface")
         if _reactive(own, name.split(".")[-1], sources, depth + 1) if own else REACTIVE.fullmatch(name):
             return True

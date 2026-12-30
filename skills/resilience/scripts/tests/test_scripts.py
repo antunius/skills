@@ -307,6 +307,9 @@ class TestScanFixtures(unittest.TestCase):
     def found(self) -> List[scan_risks.Finding]:
         return scan_risks.scan(self.tmp)[0]
 
+    def warnings(self) -> List[str]:
+        return scan_risks.scan(self.tmp)[1]
+
     def retried(self, body: str, extra: str = "") -> List[str]:
         self.java("G.java", """class G {
             @Retry(name = "g")
@@ -988,6 +991,63 @@ class B {}""")
             with self.subTest(ddl=ddl, query=query):
                 self.assertEqual(self.filters(self.DDL + ddl, query), [])
 
+    JOINS = DDL + """create index o on orders (customer_id);
+        create table order_items (id bigint primary key, order_id bigint references orders(id), sku text, quantity int);
+        create index i1 on order_items (order_id); create index i2 on order_items (sku);
+        create table customers (id bigint primary key, email text unique, tier text);
+        """
+
+    def joined(self, query: str, native: bool = False) -> List[Tuple[str, str]]:
+        self.java("OrderItem.java", """@Entity @Table(name = "order_items") class OrderItem { @Id private Long id; @ManyToOne private Order order;
+            private String sku; private int quantity; }""")
+        self.java("Customer.java", '@Entity @Table(name = "customers") class Customer { @Id private Long id; private String email; private String tier; }')
+        with mock.patch.object(type(self), "ENTITY", self.ENTITY.replace(
+                "private Instant", '@OneToMany(mappedBy = "order") private List<OrderItem> items; private Instant')):
+            return self.filters(self.JOINS, '@Query(value = "%s", nativeQuery = %s) List<Order> q(String a);' % (query, str(native).lower()))
+
+    def test_index_of_another_table_serves_the_join(self):
+        """The query enters by one indexed column and reaches the other tables by their keys."""
+        for query in (
+                "select o.* from orders o join order_items i on i.order_id = o.id where i.sku = ? and o.email = ?",
+                "select o.* from orders o, order_items i where i.order_id = o.id and i.sku = ? and o.email = ?",
+                "select o.* from orders o join order_items i on i.order_id = o.id and i.sku = ? where o.email = ?",
+                "select o.* from orders o join order_items i on i.order_id = o.id where sku = ? and o.email = ?",
+                "select o.* from customers c left join orders o on o.customer_id = c.id where c.email = ? and o.email = 'X'",
+                "select o.* from orders o where o.customer_id = ? and exists (select 1 from order_items i where i.order_id = o.id and i.quantity > 5)",
+                "select o.* from orders o where o.customer_id = ? and exists (select 1 from order_items i where o.id = i.order_id and i.quantity > 5)",
+                "select o.* from orders o where o.customer_id = ? and exists (select 1 from order_items where order_id = o.id and quantity > 5)",
+                "with t as (select id from orders where code = ?) select o.* from t join orders o on o.id = t.id where o.email = ?",
+                "select o.* from (select id from orders where code = ?) t join orders o on o.id = t.id where o.email = ?"):
+            with self.subTest(query=query):
+                self.assertEqual(self.joined(query, native=True), [])
+        for query in ("select o from Order o where o.customer.id = :a and not exists (select 1 from OrderItem i where i.order.id = o.id and i.quantity > 5)",
+                      "select o from Order o join o.items i where i.sku = :a and o.email = :b",
+                      "select o from Order o join fetch o.customer c where c.email = :a and o.email = :b",
+                      "select o from Order o where o.customer.email = :a and o.email = :b"):
+            with self.subTest(query=query):
+                self.assertEqual(self.joined(query), [])
+                self.assertEqual(self.warnings(), [])
+
+    def test_index_missing_in_a_join(self):
+        for query, native, expected in (
+                ("select o.* from orders o join order_items i on i.order_id = o.id where i.quantity > 5 and o.email = ?", True,
+                 ["order_items (quantity)", "orders (email)"]),
+                ("select o.* from orders o join order_items i on i.order_id = o.id where o.email = ?", True, ["orders (email)"]),
+                ("select o.* from orders o where o.code = ? and exists (select 1 from order_items i where i.quantity > 5)", True, ["order_items (quantity)"]),
+                ("select o from Order o join fetch o.items where o.email = :a", False, ["orders (email)"]),
+                ("select o from Order o left join fetch o.items i where o.email = :a", False, ["orders (email)"]),
+                ("select o from Order o join o.items i where i.quantity > 5", False, ["order_items (quantity)"]),
+                ("select o from Order o join o.customer c where c.tier = :a", False, ["customers (tier)"])):
+            with self.subTest(query=query):
+                self.assertEqual(sorted(f[0] for f in self.joined(query, native)), expected)
+                self.assertEqual(self.warnings(), [])
+
+    def test_index_message_does_not_depend_on_the_order_of_the_methods(self):
+        names = [self.filters(self.DDL, *queries)[0][0] for queries in (
+            ("Order findByEmailAndCreatedAt(String e, Instant i);", "Order findByCreatedAtAndEmail(Instant i, String e);"),
+            ("Order findByCreatedAtAndEmail(Instant i, String e);", "Order findByEmailAndCreatedAt(String e, Instant i);"))]
+        self.assertEqual(names[0], names[1])
+
     def test_index_second_column_and_unrelated_partial_do_not_serve(self):
         for ddl in ("create index i on orders (status, email);", "create index i on orders (code) where status = 'DUE';",
                     "-- create index i on orders (email);", "create index i on orders (email); drop index i;"):
@@ -1087,6 +1147,7 @@ class B {}""")
 
 class QuietServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128                             # 5 in Python 3.9: fewer than the calls the tests open at once
 
     def handle_error(self, request, client_address):  # connections cut by the client do not matter
         pass

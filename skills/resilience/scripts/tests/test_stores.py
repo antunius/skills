@@ -738,6 +738,15 @@ class TestMongo(Fixture):
         """(severity, target) of each finding of the rule."""
         return [(f.severity, re.search(r"orders? \(([^)]*)\)", f.message).group(1)) for f in self.found() if f.id == rule]
 
+    def test_message_does_not_depend_on_the_order_of_the_methods(self):
+        targets = []
+        for repo in ("Order findByEmailAndName(String e, String n); Order findByNameAndEmail(String n, String e);",
+                     "Order findByNameAndEmail(String n, String e); Order findByEmailAndName(String e, String n);"):
+            self.project(repo=repo)
+            targets.append(self.mongo())
+        self.assertEqual(targets[0], targets[1])
+        self.assertEqual(len(targets[0]), 1)
+
     def assertReported(self, expected: str) -> None:
         self.assertEqual(self.mongo(), [("medium", expected)] if expected else [])
 

@@ -5,7 +5,8 @@ Hibernate creates the schema (ddl-auto create/create-drop/update): with Flyway o
 Queries: derived methods of Spring Data repositories, and SQL/JPQL in string literals (@Query, JdbcTemplate).
 
 It stays silent about what it cannot read: a column it does not find in the table, a query built with variables,
-criteria/QueryDSL. A queried table whose DDL is not in the repository, or runs inside PL/SQL, is listed as not verified.
+criteria/QueryDSL. In a join, one table with an index that serves is enough: the others are reached by their keys, and a join to a
+subquery is not judged. A queried table whose DDL is not in the repository, or runs inside PL/SQL, is listed as not verified.
 The syntax of every dialect is read in any project, except for strings, comments and names, which mean different things.
 An index counts when its first column is in the filter, or when it is partial and its columns and predicate hold the
 whole filter. Whether the query implies the predicate of a partial index is not checked.
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from error_paths import match_brace
 from stores import entity_source, is_entity, repo_key
@@ -65,7 +66,8 @@ PREDICATE = re.compile(
     r"^(?:(lower|upper)\s*\(\s*)?([A-Za-z_\"`][\w.\"`]*)\s*(\))?\s*(=|<=|>=|<(?!>)|>|in\b|between\b|like\b|is\s+null\b)\s*(.*)$",
     re.I | re.S)
 CLAUSE_END = re.compile(r"\b(?:group\s+by|order\s+by|having|limit|offset|fetch|for\s+(?:no\s+key\s+)?(?:update|share)|returning|window)\b", re.I)
-SOURCE = re.compile(r"(?:\bfrom|\bjoin|^\s*update|,)\s+(?:only\s+)?([A-Za-z_\"`][\w.\"`]*)(?:\s+(?:as\s+)?(\w+))?", re.I)
+JOIN_ON = re.compile(r"\bon\b(.*?)(?=\bjoin\b|\bleft\b|\bright\b|\binner\b|$)", re.I | re.S)
+SOURCE = re.compile(r"(?:\bfrom|\bjoin(?:\s+fetch)?|^\s*update|,)\s+(?:only\s+)?([A-Za-z_\"`][\w.\"`]*)(?:\s+(?:as\s+)?(\w+))?", re.I)
 NOT_AN_ALIAS = {"where", "set", "join", "inner", "left", "right", "full", "cross", "on", "using", "order", "group", "limit", "for"}
 LITERAL = r'(?:"""(?:.|\n)*?"""|"(?:\\.|[^"\\\n])*")'
 LITERALS = re.compile(r"%s(?:\s*\+\s*%s)*" % (LITERAL, LITERAL))
@@ -81,7 +83,7 @@ FEW_VALUES = re.compile(r"(?:^|_)(?:status|state|type|kind|active|enabled|delete
 ANNOTATIONS = r"((?:@[\w.:]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*)*)"
 JAVA_FIELD = re.compile(ANNOTATIONS + r"(?:(?:private|protected|public|final)\s+)*([A-Z]\w*(?:<[^;=]*?>)?|long|int|boolean|short|double)"
                                       r"\s+(\w+)\s*(?:=[^;]*)?;")
-KOTLIN_FIELD = re.compile(ANNOTATIONS + r"(?:(?:private|protected|override|lateinit|open)\s+)*va[lr]\s+(\w+)\s*:\s*(\w+)")
+KOTLIN_FIELD = re.compile(ANNOTATIONS + r"(?:(?:private|protected|override|lateinit|open)\s+)*va[lr]\s+(\w+)\s*:\s*(\w+(?:<[\w\s.<>?*]*>)?)")
 
 
 @dataclass
@@ -136,6 +138,7 @@ class Entity:
     associations: Set[str]
     schema: Table                          # what the annotations declare
     naming: Callable[[str], str] = field(default=lambda name: snake(name))      # column of a property without a given name
+    targets: Dict[str, str] = field(default_factory=dict)                        # association, collections included → class at the other end
 
 
 @dataclass
@@ -391,6 +394,8 @@ def read_entity(src: Any, name: str, code: str) -> Optional[Entity]:
     entity = Entity(ident(named.group(1)) if named else snake(name), {}, set(), Table())
     for m in (KOTLIN_FIELD if src.kotlin else JAVA_FIELD).finditer(body):
         notes, prop = m.group(1), m.group(2) if src.kotlin else m.group(3)
+        if re.search(r"@(?:\w+:)?(?:One|Many)To(?:One|Many)\b", notes):
+            entity.targets[prop] = (re.findall(r"[A-Z]\w*", m.group(3) if src.kotlin else m.group(2)) or [""])[-1]
         linked = bool(re.search(r"@(?:\w+:)?(?:ManyToOne|OneToOne|JoinColumn)\b", notes))
         if re.search(r"@(?:\w+:)?(?:OneToMany|ManyToMany|Transient|ElementCollection)\b|mappedBy", notes):
             continue
@@ -440,20 +445,28 @@ def derived_filters(entity: Entity, criteria: str) -> Iterator[List[str]]:
         yield columns
 
 
-def sql_filters(sql: str) -> Iterator[Tuple[str, List[str], bool]]:
-    """(table or entity, columns, whether it is an update or a delete) of each Or branch of each select/update/delete, subqueries included."""
+class Branch(NamedTuple):
+    """One Or branch of a statement. The query needs an index in one table only: it reaches the others by their keys."""
+    filters: Dict[str, List[str]]          # table, entity or association (`Order>items`) → columns
+    helps: List[Tuple[str, str]]           # (one of `tables`, or "" when not known; column): serves the query, but is not a filter to report
+    tables: List[str]
+    write: bool                            # an update or a delete
+
+
+def sql_filters(sql: str) -> Iterator[Branch]:
+    """Of each select/update/delete, subqueries included."""
     sql = re.sub(r"'(%?)(?:''|[^'])*'", r"'\1'", re.sub(r"--[^\n]*", " ", sql))
     ctes = {ident(n) for n in re.findall(r"(\w+)\s+as\s+(?:not\s+)?(?:materialized\s+)?\(", sql, re.I)} \
         if re.match(r"\s*with\b", sql, re.I) else set()
-    pending = [sql]
+    pending = [(sql, False)]
     while pending:
-        text = pending.pop()
+        text, nested = pending.pop()
         while True:   # each subquery is a statement of its own
             sub = re.search(r"\(\s*(?=(?:select|update|delete)\b)", text, re.I)
             if not sub:
                 break
             end = match_brace(text, sub.start(), "(", ")")
-            pending.append(text[sub.end():end])
+            pending.append((text[sub.end():end], True))
             text = text[:sub.start()] + " \0 " + text[end + 1:]
         for statement in re.split(r"\bunion(?:\s+all)?\b|\bintersect\b|\bexcept\b", text, flags=re.I):
             head, *rest = re.split(r"\bwhere\b", statement, maxsplit=1, flags=re.I)
@@ -464,26 +477,42 @@ def sql_filters(sql: str) -> Iterator[Tuple[str, List[str], bool]]:
             # the commas of a select list or of a set are not tables
             listed = head[origin.start():] if origin else (re.match(r"\s*update\s+[^,]*?(?=\bset\b)", head, re.I) or [""])[0]
             names: Dict[str, str] = {}
-            for m in SOURCE.finditer(re.sub(r"\bon\b.*?(?=\bjoin\b|\bleft\b|\binner\b|$)", " ", listed, flags=re.I | re.S)):
+            for m in SOURCE.finditer(JOIN_ON.sub(" ", listed)):
                 alias = (m.group(2) or "").lower()
-                names[alias if alias and alias not in NOT_AN_ALIAS else ident(m.group(1))] = m.group(1)
-            only = next(iter(names.values())) if len(names) == 1 and "\0" not in listed else None
+                parent, _, path = m.group(1).partition(".")           # `o.items` of JPQL, or `public.orders`
+                names[alias if alias and alias not in NOT_AN_ALIAS else ident(m.group(1))] = \
+                    f"{names[parent.lower()]}>{path}" if parent.lower() in names else m.group(1)
+            if "\0" in listed and names or len(names) > 1 and any(ident(t) in ctes for t in names.values()):
+                continue                                              # joined to a subquery, which may be where the query enters
+            only = next(iter(names.values())) if len(names) == 1 else None
+
+            def read(part: str) -> Optional[Tuple[str, str, bool]]:
+                """(table, column, whether it is a filter to report) of a predicate an index can serve."""
+                p = PREDICATE.match(part.strip())
+                if not p or bool(p.group(1)) != bool(p.group(3)) or re.match(r"like", p.group(4), re.I) and "%" in p.group(5)[:3]:
+                    return None                                       # or a pattern that starts with %
+                owner, _, column = p.group(2).partition(".")
+                if not column or owner.lower() not in names:
+                    owner, column = "", p.group(2)
+                other = re.match(r"([A-Za-z_]\w*)\.([\w.]+)", p.group(5))
+                if other:                                             # a join; inside a subquery, one side comes from outside
+                    if not nested or p.group(4) != "=" or owner and other.group(1).lower() in names:
+                        return None
+                    if other.group(1).lower() in names:
+                        owner, column = other.groups()
+                table = names.get(owner.lower()) if owner else only
+                return table or "", f"{p.group(1).lower()}({column})" if p.group(1) else column, bool(table) and not other
+
+            joined = [read(part) for on in JOIN_ON.findall(listed) for part in split_top(on, r"\band\b")]
             where = re.sub(r"\bbetween\s+\S+\s+and\s+", "between ", CLAUSE_END.split(rest[0], maxsplit=1)[0], flags=re.I)
-            for branch in split_top(where, r"\bor\b"):
-                found: Dict[str, List[str]] = {}
-                for part in split_top(branch, r"\band\b"):
-                    p = PREDICATE.match(part.strip())
-                    if not p or bool(p.group(1)) != bool(p.group(3)):
-                        continue
-                    if re.match(r"[A-Za-z_]\w*\.\w+", p.group(5)) or re.match(r"like", p.group(4), re.I) and "%" in p.group(5)[:3]:
-                        continue   # join condition, or a pattern that starts with %
-                    owner, _, column = p.group(2).partition(".")
-                    if not column or owner.lower() not in names:
-                        owner, column = "", p.group(2)
-                    table = names.get(owner.lower()) if owner else only
-                    if table and ident(table) not in ctes:
-                        found.setdefault(table, []).append(f"{p.group(1).lower()}({column})" if p.group(1) else column)
-                yield from ((table, columns, write) for table, columns in found.items())
+            for text_of in split_top(where, r"\bor\b"):
+                branch = Branch({}, [f[:2] for f in joined if f], list(names.values()), write)
+                for f in map(read, split_top(text_of, r"\band\b")):
+                    if f and f[2] and ident(f[0]) not in ctes:
+                        branch.filters.setdefault(f[0], []).append(f[1])
+                    elif f:
+                        branch.helps.append(f[:2])
+                yield branch
 
 
 def literal_statements(code: str) -> Iterator[Tuple[int, str]]:
@@ -564,7 +593,7 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
     found: Dict[Tuple[str, Tuple[str, ...]], Missing] = {}
     unread: Set[str] = set()
 
-    def check(table_name: str, columns: List[str], src: Any, pos: int, write: bool = False) -> None:
+    def check(table_name: str, columns: List[str], src: Any, pos: int, write: bool = False, enters_elsewhere: bool = False) -> None:
         columns = list(dict.fromkeys(columns))
         table = tables.get(table_name)
         if not columns:
@@ -573,12 +602,13 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
             unread.add(table_name)
             return
         bare = [re.sub(r"^\w+\((.*)\)$", r"\1", c) for c in columns]
-        if any(c not in table.columns for c in bare) or table.covers(columns):
+        if any(c not in table.columns for c in bare) or table.covers(columns) or enters_elsewhere:
             return
         key = (table_name, tuple(sorted(columns)))
         if key in found:
             found[key].others += 1
             found[key].write |= write
+            found[key].columns = min(found[key].columns, columns)     # the message does not depend on which query comes first
             return
         declared = any(e.table == table_name and e.schema.covers(columns) for e in entities.values())
         found[key] = Missing(table_name, columns, src.rel, src.line_at(pos), all(FEW_VALUES.search(c) for c in bare), annotated=declared,
@@ -592,6 +622,25 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
         owner = entity_source(src, name, [s for s in sources if s.rel in files])
         return entities[owner.rel, name] if owner else None, owner is None
 
+    def physical(name: str, columns: List[str], src: Any) -> Optional[Tuple[str, List[str]]]:
+        """(table, columns) in the database; None when an entity, an association or a property is not known."""
+        name, *path = name.split(">")
+        entity, ambiguous = named(name, src)
+        for step in ".".join(path).split(".") if path else ():
+            entity, ambiguous = named(entity.targets.get(step, ""), src) if entity else (None, True)
+        if ambiguous or path and not entity:
+            return None
+        if not entity:
+            return ident(name), [re.sub(r"[\"`]", "", c).lower() for c in columns]
+        out = [re.sub(r"[\w.]+(?=\)|$)", lambda c: property_column(entity, c.group(0)), c, count=1) if "(" not in c else
+               re.sub(r"\(([\w.]+)\)", lambda c: "(%s)" % property_column(entity, c.group(1)), c) for c in columns]
+        return (entity.table, out) if all(c and "()" not in c for c in out) else None
+
+    def lacks_index(name: str, columns: List[str]) -> bool:
+        table = tables.get(name)
+        return bool(table and table.readable and not table.covers(columns) and
+                    all(re.sub(r"^\w+\((.*)\)$", r"\1", c) in table.columns for c in columns))
+
     for src in sources:
         code = clean[src.rel]
         for interface, start, end in interfaces(src):
@@ -602,16 +651,15 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
                 for columns in derived_filters(entity, criteria):      # deleteBy too: it selects, then deletes by id
                     check(entity.table, columns, src, pos)
         for pos, sql in literal_statements(code):
-            for name, columns, write in sql_filters(sql):
-                entity, ambiguous = named(name, src)
-                if ambiguous:
-                    continue
-                if entity:
-                    columns = [re.sub(r"[\w.]+(?=\)|$)", lambda c: property_column(entity, c.group(0)), c, count=1) if "(" not in c else
-                               re.sub(r"\(([\w.]+)\)", lambda c: "(%s)" % property_column(entity, c.group(1)), c) for c in columns]
-                    check(entity.table, [c for c in columns if c and "()" not in c], src, pos, write)
-                else:
-                    check(ident(name), [re.sub(r"[\"`]", "", c).lower() for c in columns], src, pos, write)
+            for branch in sql_filters(sql):
+                filters = [physical(name, columns, src) for name, columns in branch.filters.items()]
+                helps = [physical(name, [column], src) for owner, column in branch.helps for name in ([owner] if owner else branch.tables)]
+                # with more than one table, what is not known about one may be the index that serves the query
+                enters = any(h and h[0] in tables and tables[h[0]].covers(h[1]) for h in helps) or \
+                    len(branch.tables) > 1 and not all(f and lacks_index(*f) for f in filters)
+                for f in filters:
+                    if f:
+                        check(f[0], f[1], src, pos, branch.write, enters)
     out = list(found.values())
     reported = {(m.table, c) for m in out for c in m.columns}
     for name, table in tables.items():

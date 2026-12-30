@@ -160,7 +160,7 @@ With a `RedisCacheConfiguration` or `RedisCacheManager` of your own the property
 
 Data that is permanent on purpose (a configuration, a counter) needs no expiration: the finding about `set` is low for that reason. When the repository does not say which provider keeps `@Cacheable`, the scan gives a warning instead of a finding.
 
-Not verified by the scan: the rule about `@Cacheable` is decided once for the folder scanned, so one module with an expiration silences the others (run it on each service), and one cache with `entryTtl` silences the caches without it. `time-to-live` together with a `RedisCacheManager` of your own is not detected either, although the property has no effect there.
+Not verified by the scan: the rule about `@Cacheable` is decided once for the folder scanned, so one module with an expiration silences the others (run it on each service), and one cache with `entryTtl` silences the caches without it. `time-to-live` together with a `RedisCacheManager` of your own is not detected either, although the property has no effect there. Not read: a template inherited from another class or returned by a method, a cast receiver, Kotlin scope functions (`redis.apply { }`, Jedis inside `use { }`) and `ops[key] = value`, the callback of `redis.<T>execute(c -> …)`, method references, Lua scripts, and the writes of Jedis, Lettuce and Redisson.
 
 ## Lock without expiration
 

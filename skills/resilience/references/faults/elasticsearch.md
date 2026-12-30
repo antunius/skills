@@ -83,7 +83,7 @@ if (response.errors()) {
     }
 }
 ```
-A project that has only the client of OpenSearch is not recognized by the scan: look for its `bulk` calls by hand.
+A project that has only the client of OpenSearch is not recognized by the scan: look for its `bulk` calls by hand. Not read in any rule: the JSON of `@Query`, `TermQuery.of(…)`, the query builders of the old client, a `Criteria` kept in a variable, a bulk response kept in a field of the class, and `ReactiveElasticsearchClient`.
 
 With the id taken from the business (not generated), sending it again is safe. `bulkIndex` and `bulkUpdate` of `ElasticsearchOperations` already throw `BulkFailureException`, with the documents that failed. `BulkIngester` gives the response to the `BulkListener`: check `errors()` in `afterBulk`.
 

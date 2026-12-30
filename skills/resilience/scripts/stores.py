@@ -250,7 +250,7 @@ def document_store(src: Any, name: str) -> str:
 
 
 def _entity(src: Any, interface: str, sources: List[Any]) -> Tuple[Optional[Any], str]:
-    names = [n for _, args in _parents(src, interface) for n in [re.match(r"\s*([\w.]*)", args).group(1)] if n]
+    names = [n for _, args in parents(src, interface) for n in [re.match(r"\s*([\w.]*)", args).group(1)] if n]
     owner, name = next(((o, n) for n in names for o in [entity_source(src, n, sources)] if o), (None, names[0] if names else ""))
     return owner, name.split(".")[-1]
 
@@ -302,7 +302,7 @@ def _declaring(src: Any, name: str, sources: List[Any], kind: str) -> Optional[A
             or (found[0] if len(found) == 1 else None))
 
 
-def _parents(src: Any, interface: str) -> List[Tuple[str, str]]:
+def parents(src: Any, interface: str) -> List[Tuple[str, str]]:
     """(name, type arguments) of what the interface extends. Kotlin may have no body to mark the end."""
     m = re.search(r"\binterface\s+%s\b\s*" % re.escape(interface), src.masked)
     out: List[Tuple[str, str]] = []
@@ -325,7 +325,7 @@ def _parents(src: Any, interface: str) -> List[Tuple[str, str]]:
 def _store_of_parents(src: Any, interface: str, sources: List[Any], seen: Set[str]) -> Optional[str]:
     """None when no parent says it."""
     seen.add(repo_key(src, interface))
-    for name, _ in _parents(src, interface):
+    for name, _ in parents(src, interface):
         own, simple = _declaring(src, name, sources, "interface"), name.split(".")[-1]
         if own is None:
             store = next((kind for rx, kind in PARENT if rx.search(simple)), None)
