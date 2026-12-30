@@ -1017,12 +1017,24 @@ class B {}""")
                 "select o.* from orders o where o.customer_id = ? and exists (select 1 from order_items i where o.id = i.order_id and i.quantity > 5)",
                 "select o.* from orders o where o.customer_id = ? and exists (select 1 from order_items where order_id = o.id and quantity > 5)",
                 "with t as (select id from orders where code = ?) select o.* from t join orders o on o.id = t.id where o.email = ?",
-                "select o.* from (select id from orders where code = ?) t join orders o on o.id = t.id where o.email = ?"):
+                "with recursive t(id) as (select id from orders where code = ?) select o.* from orders o join t on t.id = o.id where o.email = ?",
+                "select o.* from (select id from orders where code = ?) t join orders o on o.id = t.id where o.email = ?",
+                "select o.* from unnest(?) as t(id) join orders o on o.id = t.id where o.email = ?",
+                "select * from search_orders(?) where email = ?",
+                "select o.* from orders o join customers c on c.id = o.customer_id where (c.email = ? or c.id = 3) and o.email = ?",
+                "select o.* from orders o join customers c on (c.id = o.customer_id and c.email = ?) where o.email = ?",
+                "select o.* from orders o where (o.code = ? or o.customer_id = 3) and o.email = ?",
+                "select o.* from orders o join customers c on c.id = o.customer_id where ? = c.email and o.email = ?",
+                "update order_items i set quantity = 0 from orders o join customers c on c.id = o.customer_id where o.id = i.order_id and i.sku = ? and c.tier = 'X'",
+                "delete from orders o using customers c, order_items i where c.id = o.customer_id and i.order_id = o.id and c.email = ? and o.email = ?"):
             with self.subTest(query=query):
                 self.assertEqual(self.joined(query, native=True), [])
         for query in ("select o from Order o where o.customer.id = :a and not exists (select 1 from OrderItem i where i.order.id = o.id and i.quantity > 5)",
                       "select o from Order o join o.items i where i.sku = :a and o.email = :b",
                       "select o from Order o join fetch o.customer c where c.email = :a and o.email = :b",
+                      "select o from Order o join o.customer c where c = :a and o.email = :b",
+                      "select o from Order o where o.code = :a and exists (select 1 from o.items i where i.sku = :b)",
+                      "select o from #{#entityName} o join o.items i where i.sku = :a",
                       "select o from Order o where o.customer.email = :a and o.email = :b"):
             with self.subTest(query=query):
                 self.assertEqual(self.joined(query), [])
@@ -1034,6 +1046,17 @@ class B {}""")
                  ["order_items (quantity)", "orders (email)"]),
                 ("select o.* from orders o join order_items i on i.order_id = o.id where o.email = ?", True, ["orders (email)"]),
                 ("select o.* from orders o where o.code = ? and exists (select 1 from order_items i where i.quantity > 5)", True, ["order_items (quantity)"]),
+                # an optional table is not where the query enters
+                ("select o.* from orders o left join order_items i on i.order_id = o.id where i.id is null and o.email = ?", True, ["orders (email)"]),
+                ("select o.* from orders o left join order_items i on i.order_id = o.id and i.sku = 'X' where o.email = ?", True, ["orders (email)"]),
+                ("select o.* from orders o left outer join customers c on c.id = o.customer_id where o.email = ? and c.email is null", True, ["orders (email)"]),
+                ("select o.* from orders o left join order_items i on i.order_id = o.id and i.id = (select max(x.id) from order_items x "
+                 "where x.order_id = o.id) where o.email = ?", True, ["orders (email)"]),
+                # both sides of the `or` need an index
+                ("select o.* from orders o where (o.code = ? or o.status = 'A') and o.email = ?", True, ["orders (email)"]),
+                ("select o from Order o left join o.items i where i.id is null and o.email = :a", False, ["orders (email)"]),
+                ("select o from Order o where o.customer.tier = :a and o.email = :b", False, ["customers (tier)", "orders (email)"]),
+                ("select o from Order o where o.code = :a and exists (select 1 from o.items i where i.quantity > 5)", False, ["order_items (quantity)"]),
                 ("select o from Order o join fetch o.items where o.email = :a", False, ["orders (email)"]),
                 ("select o from Order o left join fetch o.items i where o.email = :a", False, ["orders (email)"]),
                 ("select o from Order o join o.items i where i.quantity > 5", False, ["order_items (quantity)"]),

@@ -5,8 +5,8 @@ Hibernate creates the schema (ddl-auto create/create-drop/update): with Flyway o
 Queries: derived methods of Spring Data repositories, and SQL/JPQL in string literals (@Query, JdbcTemplate).
 
 It stays silent about what it cannot read: a column it does not find in the table, a query built with variables,
-criteria/QueryDSL. In a join, one table with an index that serves is enough: the others are reached by their keys, and a join to a
-subquery is not judged. A queried table whose DDL is not in the repository, or runs inside PL/SQL, is listed as not verified.
+criteria/QueryDSL. In a join, one table with an index that serves is enough: the others are reached by their keys, unless that
+table is the optional side of a `left join`. A join to a subquery, to a CTE or to a function is not judged. A queried table whose DDL is not in the repository, or runs inside PL/SQL, is listed as not verified.
 The syntax of every dialect is read in any project, except for strings, comments and names, which mean different things.
 An index counts when its first column is in the filter, or when it is partial and its columns and predicate hold the
 whole filter. Whether the query implies the predicate of a partial index is not checked.
@@ -66,8 +66,12 @@ PREDICATE = re.compile(
     r"^(?:(lower|upper)\s*\(\s*)?([A-Za-z_\"`][\w.\"`]*)\s*(\))?\s*(=|<=|>=|<(?!>)|>|in\b|between\b|like\b|is\s+null\b)\s*(.*)$",
     re.I | re.S)
 CLAUSE_END = re.compile(r"\b(?:group\s+by|order\s+by|having|limit|offset|fetch|for\s+(?:no\s+key\s+)?(?:update|share)|returning|window)\b", re.I)
-JOIN_ON = re.compile(r"\bon\b(.*?)(?=\bjoin\b|\bleft\b|\bright\b|\binner\b|$)", re.I | re.S)
-SOURCE = re.compile(r"(?:\bfrom|\bjoin(?:\s+fetch)?|^\s*update|,)\s+(?:only\s+)?([A-Za-z_\"`][\w.\"`]*)(?:\s+(?:as\s+)?(\w+))?", re.I)
+JOIN_ON = re.compile(r"\bon\b(.*?)(?=\b(?:join|left|right|full|inner|cross)\b|$)", re.I | re.S)
+OPTIONAL = re.compile(r"\b(?:left|full)\s+(?:outer\s+)?$", re.I)          # before a join: the query cannot enter by that table
+FUNCTION = re.compile(r"(?:\bfrom|\bjoin|,)\s+[\w.]+\s*\(", re.I)         # a function used as a table: `from unnest(?)`
+GIVEN_FIRST = re.compile(r"^(?:\?\d*|:\w+|'[^']*'|\d+)\s*=\s*([A-Za-z_][\w.]*)$")
+SOURCE = re.compile(r"(?:\bfrom|\busing|\bjoin(?:\s+fetch)?|^\s*update|,)\s+(?:only\s+)?([A-Za-z_\"`][\w.\"`]*)(?:\s+(?:as\s+)?(\w+))?", re.I)
+UNKNOWN = "_entity_"                     # #{#entityName}: the entity of the repository, not resolved
 NOT_AN_ALIAS = {"where", "set", "join", "inner", "left", "right", "full", "cross", "on", "using", "order", "group", "limit", "for"}
 LITERAL = r'(?:"""(?:.|\n)*?"""|"(?:\\.|[^"\\\n])*")'
 LITERALS = re.compile(r"%s(?:\s*\+\s*%s)*" % (LITERAL, LITERAL))
@@ -448,15 +452,18 @@ def derived_filters(entity: Entity, criteria: str) -> Iterator[List[str]]:
 class Branch(NamedTuple):
     """One Or branch of a statement. The query needs an index in one table only: it reaches the others by their keys."""
     filters: Dict[str, List[str]]          # table, entity or association (`Order>items`) → columns
-    helps: List[Tuple[str, str]]           # (one of `tables`, or "" when not known; column): serves the query, but is not a filter to report
+    # Conditions that may serve the query, but are not filters to report. Each is a list of alternatives (`a or b`), and an alternative is a
+    # list of (one of `tables`, or "" when not known; column, or "" for the primary key).
+    helps: List[List[List[Tuple[str, str]]]]
     tables: List[str]
     write: bool                            # an update or a delete
 
 
 def sql_filters(sql: str) -> Iterator[Branch]:
     """Of each select/update/delete, subqueries included."""
-    sql = re.sub(r"'(%?)(?:''|[^'])*'", r"'\1'", re.sub(r"--[^\n]*", " ", sql))
-    ctes = {ident(n) for n in re.findall(r"(\w+)\s+as\s+(?:not\s+)?(?:materialized\s+)?\(", sql, re.I)} \
+    sql = re.sub(r"'(%?)(?:''|[^'])*'", r"'\1'", re.sub(r"--[^\n]*", " ", sql)).replace("#{#entityName}", UNKNOWN)
+    outer = {m.group(2).lower(): m.group(1) for m in SOURCE.finditer(sql) if m.group(2) and "." not in m.group(1)}
+    ctes = {ident(n) for n in re.findall(r"(\w+)\s*(?:\([\w\s,]*\)\s*)?\bas\s+(?:not\s+)?(?:materialized\s+)?\(", sql, re.I)} \
         if re.match(r"\s*with\b", sql, re.I) else set()
     pending = [(sql, False)]
     while pending:
@@ -475,25 +482,39 @@ def sql_filters(sql: str) -> Iterator[Branch]:
             origin = re.search(r"\bfrom\b", head, re.I)
             write = bool(re.search(r"(?:^|\0)\s*(?:update|delete)\b", head, re.I))      # \0: after the CTEs
             # the commas of a select list or of a set are not tables
-            listed = head[origin.start():] if origin else (re.match(r"\s*update\s+[^,]*?(?=\bset\b)", head, re.I) or [""])[0]
+            listed = (re.match(r"\s*update\s+[^,]*?(?=\bset\b)", head, re.I) or [""])[0] + (head[origin.start():] if origin else "")
+            sources = JOIN_ON.sub(" ", listed)
             names: Dict[str, str] = {}
-            for m in SOURCE.finditer(JOIN_ON.sub(" ", listed)):
+            aliases: Set[str] = set()
+            optional: Set[str] = set()
+            for m in SOURCE.finditer(sources):
                 alias = (m.group(2) or "").lower()
                 parent, _, path = m.group(1).partition(".")           # `o.items` of JPQL, or `public.orders`
-                names[alias if alias and alias not in NOT_AN_ALIAS else ident(m.group(1))] = \
-                    f"{names[parent.lower()]}>{path}" if parent.lower() in names else m.group(1)
-            if "\0" in listed and names or len(names) > 1 and any(ident(t) in ctes for t in names.values()):
+                above = names.get(parent.lower()) or nested and outer.get(parent.lower())
+                if alias and alias not in NOT_AN_ALIAS:
+                    aliases.add(alias)
+                else:
+                    alias = ident(m.group(1))
+                names[alias] = f"{above}>{path}" if path and above else m.group(1)
+                if OPTIONAL.search(sources, max(0, m.start() - 20), m.start()):
+                    optional.add(alias)
+            if ("\0" in sources or FUNCTION.search(sources)) and names or len(names) > 1 and any(ident(t) in ctes for t in names.values()):
                 continue                                              # joined to a subquery, which may be where the query enters
             only = next(iter(names.values())) if len(names) == 1 else None
 
             def read(part: str) -> Optional[Tuple[str, str, bool]]:
                 """(table, column, whether it is a filter to report) of a predicate an index can serve."""
-                p = PREDICATE.match(part.strip())
+                part = GIVEN_FIRST.sub(r"\1 = ?", part.strip())
+                p = PREDICATE.match(part)
                 if not p or bool(p.group(1)) != bool(p.group(3)) or re.match(r"like", p.group(4), re.I) and "%" in p.group(5)[:3]:
                     return None                                       # or a pattern that starts with %
                 owner, _, column = p.group(2).partition(".")
                 if not column or owner.lower() not in names:
                     owner, column = "", p.group(2)
+                elif p.group(4).lower().startswith("is") and owner.lower() in optional:
+                    return None                                       # the rows of the other table with nothing on this side
+                if p.group(2).lower() in aliases and p.group(4).lower() in ("=", "in"):
+                    return names[p.group(2).lower()], "", False       # `c = :customer`: by the primary key
                 other = re.match(r"([A-Za-z_]\w*)\.([\w.]+)", p.group(5))
                 if other:                                             # a join; inside a subquery, one side comes from outside
                     if not nested or p.group(4) != "=" or owner and other.group(1).lower() in names:
@@ -501,17 +522,33 @@ def sql_filters(sql: str) -> Iterator[Branch]:
                     if other.group(1).lower() in names:
                         owner, column = other.groups()
                 table = names.get(owner.lower()) if owner else only
+                while table and owner and column.count(".") > column.lower().endswith(".id"):      # `o.customer.email` is a join too
+                    step, _, column = column.partition(".")
+                    table += ">" + step
                 return table or "", f"{p.group(1).lower()}({column})" if p.group(1) else column, bool(table) and not other
 
-            joined = [read(part) for on in JOIN_ON.findall(listed) for part in split_top(on, r"\band\b")]
+            def group(part: str) -> List[List[Tuple[str, str]]]:
+                """The alternatives of `(a or b and c)`, or of a single predicate."""
+                part = part.strip()
+                if part[:1] == "(" and match_brace(part, 0, "(", ")") == len(part) - 1:
+                    return [[f[:2] for f in map(read, split_top(one, r"\band\b")) if f] for one in split_top(part[1:-1], r"\bor\b")]
+                f = read(part)
+                return [[f[:2]]] if f else []
+
+            joined, lower = [], listed.lower()
+            for on in JOIN_ON.finditer(listed):
+                join = lower.rfind("join", 0, on.start())
+                if join >= 0 and not OPTIONAL.search(listed, max(0, join - 20), join):
+                    joined += [group(part) for part in split_top(on.group(1), r"\band\b")]
             where = re.sub(r"\bbetween\s+\S+\s+and\s+", "between ", CLAUSE_END.split(rest[0], maxsplit=1)[0], flags=re.I)
             for text_of in split_top(where, r"\bor\b"):
-                branch = Branch({}, [f[:2] for f in joined if f], list(names.values()), write)
-                for f in map(read, split_top(text_of, r"\band\b")):
+                branch = Branch({}, list(joined), list(names.values()), write)
+                for part in split_top(text_of, r"\band\b"):
+                    f = read(part)
                     if f and f[2] and ident(f[0]) not in ctes:
                         branch.filters.setdefault(f[0], []).append(f[1])
-                    elif f:
-                        branch.helps.append(f[:2])
+                    else:
+                        branch.helps.append(group(part))
                 yield branch
 
 
@@ -628,13 +665,17 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
         entity, ambiguous = named(name, src)
         for step in ".".join(path).split(".") if path else ():
             entity, ambiguous = named(entity.targets.get(step, ""), src) if entity else (None, True)
-        if ambiguous or path and not entity:
+        if ambiguous or path and not entity or name == UNKNOWN:
             return None
         if not entity:
             return ident(name), [re.sub(r"[\"`]", "", c).lower() for c in columns]
         out = [re.sub(r"[\w.]+(?=\)|$)", lambda c: property_column(entity, c.group(0)), c, count=1) if "(" not in c else
                re.sub(r"\(([\w.]+)\)", lambda c: "(%s)" % property_column(entity, c.group(1)), c) for c in columns]
         return (entity.table, out) if all(c and "()" not in c for c in out) else None
+
+    def serves(owner: str, column: str, among: List[str], src: Any) -> bool:
+        places = [physical(name, [column], src) for name in ([owner] if owner else among)] if column else []
+        return not column or any(p and p[0] in tables and tables[p[0]].covers(p[1]) for p in places)
 
     def lacks_index(name: str, columns: List[str]) -> bool:
         table = tables.get(name)
@@ -653,10 +694,9 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tup
         for pos, sql in literal_statements(code):
             for branch in sql_filters(sql):
                 filters = [physical(name, columns, src) for name, columns in branch.filters.items()]
-                helps = [physical(name, [column], src) for owner, column in branch.helps for name in ([owner] if owner else branch.tables)]
                 # with more than one table, what is not known about one may be the index that serves the query
-                enters = any(h and h[0] in tables and tables[h[0]].covers(h[1]) for h in helps) or \
-                    len(branch.tables) > 1 and not all(f and lacks_index(*f) for f in filters)
+                enters = any(h and all(any(serves(*p, branch.tables, src) for p in one) for one in h) for h in branch.helps) or \
+                    len({*branch.tables, *branch.filters}) > 1 and not all(f and lacks_index(*f) for f in filters)
                 for f in filters:
                     if f:
                         check(f[0], f[1], src, pos, branch.write, enters)
