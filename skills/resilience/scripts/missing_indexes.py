@@ -504,16 +504,34 @@ def interfaces(src: Any) -> Iterator[Tuple[str, int, int]]:
         yield m.group(1), m.end(), match_brace(src.masked, m.end() - 1)
 
 
+# What follows the parameters of a method that has a body: `throws X {`; in Kotlin `: Type {` or `: Type =`.
+BODY = {False: re.compile(r"\s*(?:throws\b[\w.,\s]{1,200})?\{"),
+        True: re.compile(r"\s*(?::(?:(?!\b(?:fun|val|var|class|object|companion|interface|override|suspend)\b)[\w\s.<>,?*]){1,200})?[={]")}
+
+
 def derived_methods(src: Any, start: int, end: int) -> Iterator[Tuple[str, int, str]]:
-    """(criteria, position, what comes before it in the declaration) of each `findBy...` of the interface body."""
+    """(criteria, position, what comes before it in the declaration) of each `findBy...` of the interface body.
+
+    A method with a body derives no query, and neither do the calls inside it."""
+    declared, at = [], start                          # the text of the interface outside the inner blocks
+    brace = src.masked.find("{", start, end)
+    while brace >= 0:
+        close = min(match_brace(src.masked, brace), end)
+        declared += [src.masked[at:brace + 1], " " * (close - brace - 1)]
+        at, brace = close, src.masked.find("{", max(close, brace + 1), end)
+    text = "".join(declared) + src.masked[at:end]
     if src.kotlin:                                    # its annotations come before its own `fun`
         funs = [(start, start)] + [m.span() for m in re.compile(r"\bfun\b").finditer(src.masked, start, end)]
         at = 0
     for d in DERIVED.finditer(src.masked, start, end):
+        opener = d.end() - 1 - start
+        if text[opener:opener + 1] != "(" or BODY[src.kotlin].match(text, match_brace(text, opener, "(", ")") + 1):
+            continue
         if src.kotlin:
             while at + 1 < len(funs) and funs[at + 1][1] <= d.start():
                 at += 1
-            yield d.group(1), d.start(), src.masked[funs[at - 1][1]:funs[at][0]] if at else ""
+            if at and "(" not in src.masked[funs[at][1]:d.start()]:      # else it is a call, as in `fun a() = findByB(x)`
+                yield d.group(1), d.start(), src.masked[funs[at - 1][1]:funs[at][0]]
         else:
             own = max(start, src.masked.rfind(";", start, d.start()) + 1, src.masked.rfind("}", start, d.start()) + 1)
             yield d.group(1), d.start(), src.masked[own:d.start()]
