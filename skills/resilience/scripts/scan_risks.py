@@ -4,7 +4,8 @@
     python scan_risks.py <repo> [--format text|json|markdown] [--output FILE]
                                 [--fail-on high|medium|low] [--include-tests] [--flows | --failure-points]
 
-Reads .java/.kt files, application*.{yml,yaml,properties} and the .sql files (tables and indexes). The configuration is flattened into dotted keys
+Reads .java/.kt files, application*.{yml,yaml,properties}, the .sql files (tables and indexes) and the Maven/Gradle build
+files (which data stores the project uses). The configuration is flattened into dotted keys
 with relaxed binding (lowercase, without '-' or '_'), so `connect-timeout`, `connectTimeout` and
 `connect_timeout` are the same key. Methods are extracted approximately (annotations + signature +
 brace matching; `fun` in Kotlin). Ignores target/, build/, .git/, node_modules/ and, by default, src/test.
@@ -30,11 +31,13 @@ import error_paths as ep  # noqa: E402
 import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
+from stores import RELATIONAL, Stores, recognize, repository_store  # noqa: E402
 
 HIGH, MEDIUM, LOW = "high", "medium", "low"
 SEVERITY_RANK = {LOW: 1, MEDIUM: 2, HIGH: 3}
 SKIP_DIRS = {"target", "build", ".git", "node_modules", ".gradle", ".idea", "out", ".mvn"}
 CONFIG_FILE = re.compile(r"^application[\w.-]*\.(ya?ml|properties)$")
+BUILD_FILE = re.compile(r"^(?:pom\.xml|build\.gradle(?:\.kts)?|.+\.versions\.toml)$")
 
 FIX = {
     "timeout": "Timeout per client — references/java-spring.md §2; references/patterns.md (Timeout)",
@@ -562,6 +565,9 @@ class Scanner:
         self.config = Config()
         self.sql_files: List[Tuple[str, str]] = []
         self.changelog_tables: Set[str] = set()     # tables a Liquibase changelog in XML/YAML/JSON changes
+        self.build_files: List[Tuple[str, str]] = []
+        self.stores = Stores([], "")
+        self.repo_stores: Dict[str, str] = {}       # repository interface → store ("" when not recognized)
         self.warnings: List[str] = []
         self.findings: List[Finding] = []
 
@@ -581,6 +587,8 @@ class Scanner:
                 err = parse_config_text(_read(path), rel, self.config)
                 if err:
                     self.warnings.append(err)
+            elif BUILD_FILE.match(fn):
+                self.build_files.append((rel, _read(path)))
             elif fn.endswith(".sql"):
                 self.sql_files.append((rel, _read(path)))
             elif fn.endswith((".xml", ".yml", ".yaml", ".json")):
@@ -601,8 +609,15 @@ class Scanner:
         for src in self.sources:
             for e in find_entities(src):
                 self.entities[e.name] = e
-            self.repos.update(find_repositories(src))
+            repos = find_repositories(src)
+            self.repos.update(repos)
+            self.repo_stores.update({name: repository_store(src, name, self.sources) for name in repos})
             self.locked.update(locked_finders(src))
+        self.stores = recognize(self.config, self.build_files, self.sources)
+        relational = [n for n in self.stores.names if n in RELATIONAL]
+        if len(relational) > 1 and not self.stores.dialect:
+            self.warnings.append(f"more than one relational database ({', '.join(relational)}): the scan does not know which table "
+                                 "belongs to which; if they are separate services, scan each folder on its own")
         for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_multi_store_flow, self.r_jobs,
                      self.r_listeners,
                      self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_indexes, self.r_cache,
@@ -1472,12 +1487,10 @@ class Scanner:
 
     def r_indexes(self) -> None:
         """A filter with no index reads the whole table: fast in tests, slow once the table grows."""
-        mongo = {m.group(1) for src in self.sources
-                 for m in re.finditer(r"interface\s+(\w+)\s*(?:extends|:)\s*[\w.]*Mongo\w*\s*<", src.masked)}
         ddl = value_str(getattr(self.config.get("spring.jpa.hibernate.ddlauto"), "value", "")).lower()
         found, unread = missing_indexes.find_missing(
             self.sources, {src.rel: without_comments(src.text) for src in self.sources},
-            {repo: entity for repo, entity in self.repos.items() if repo not in mongo}, self.sql_files,
+            {repo: entity for repo, entity in self.repos.items() if self.repo_stores[repo] == "relational"}, self.sql_files,
             self.changelog_tables, ddl in ("create", "create-drop", "update"),
             any(re.search(r"jdbc:(?:\w+:)?(?:mysql|mariadb)", value_str(e.value))
                 for entries in self.config.entries.values() for e in entries))
@@ -1539,15 +1552,16 @@ def summarize(findings: List[Finding]) -> Dict[str, int]:
     return {sev: sum(1 for f in findings if f.severity == sev) for sev in (HIGH, MEDIUM, LOW)}
 
 
-def render(findings: List[Finding], fmt: str, repo: str, warnings: List[str]) -> str:
+def render(findings: List[Finding], fmt: str, repo: str, warnings: List[str], stores: List[str]) -> str:
     summary = summarize(findings)
+    in_use = ", ".join(stores) or "none recognized"
     if fmt == "json":
-        return json.dumps({"repo": repo, "summary": summary, "warnings": warnings,
+        return json.dumps({"repo": repo, "summary": summary, "stores": stores, "warnings": warnings,
                            "findings": [asdict(f) for f in findings]}, ensure_ascii=False, indent=2) + "\n"
     if fmt == "markdown":
         out = [f"# Resilience risks — `{repo}`", "",
                f"**{len(findings)} finding(s):** {summary[HIGH]} high · {summary[MEDIUM]} medium · {summary[LOW]} low. "
-               "Every finding is a hypothesis: confirm it in the code before fixing.", ""]
+               "Every finding is a hypothesis: confirm it in the code before fixing.", "", f"**Data stores:** {in_use}", ""]
         titles = {HIGH: "High", MEDIUM: "Medium", LOW: "Low"}
         for sev in (HIGH, MEDIUM, LOW):
             group = [f for f in findings if f.severity == sev]
@@ -1566,6 +1580,7 @@ def render(findings: List[Finding], fmt: str, repo: str, warnings: List[str]) ->
         return "\n".join(out)
     lines = [f.text() for f in findings]
     lines += [f"WARNING  {w}" for w in warnings]
+    lines.append(f"stores: {in_use}")
     lines.append(f"{len(findings)} finding(s): {summary[HIGH]} high, {summary[MEDIUM]} medium, {summary[LOW]} low")
     return "\n".join(lines) + "\n"
 
@@ -1629,8 +1644,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         scanner.scan()
         findings, text = [], render_flows(scanner.flows(), args.format, args.repo)
     else:
-        findings, warnings = scan(args.repo, args.include_tests)
-        text = render(findings, args.format, args.repo, warnings)
+        scanner = Scanner(args.repo, args.include_tests)
+        findings = scanner.scan()
+        text = render(findings, args.format, args.repo, scanner.warnings, scanner.stores.names)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text)
