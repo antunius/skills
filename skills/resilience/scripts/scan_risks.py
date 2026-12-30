@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import error_paths as ep  # noqa: E402
 import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
+import rules_elastic  # noqa: E402
 import rules_mongo  # noqa: E402
 import rules_redis  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
@@ -93,6 +94,14 @@ FIX = {
     "redis-ttl": "spring.cache.redis.time-to-live or entryTtl for the cache, a Duration in set(key, value, duration) — "
                  "references/faults/cache.md (Data that never expires)",
     "redis-lock": "setIfAbsent(key, value, duration), one command — references/faults/cache.md (Lock without expiration)",
+    "es-wildcard": "An edge n-gram or a wildcard field for the search in the middle of the text, or match on the analyzed field — "
+                   "references/faults/elasticsearch.md (Leading wildcard)",
+    "es-text": "A keyword subfield (@MultiField) for the exact filter and the sort; match for the search in the text — "
+               "references/faults/elasticsearch.md (Exact filter on a text field)",
+    "es-refresh": "RefreshPolicy.NONE by default, and WAIT_UNTIL only where the caller has to read its own write — "
+                  "references/faults/elasticsearch.md (Refresh on every write)",
+    "es-bulk": "Read errors() and each item: retry the 429 ones, record the refused ones — "
+               "references/faults/elasticsearch.md (Bulk with partial failure)",
     "saga": "Saga: persisted state per step, idempotent compensation and resumption — templates/patterns/saga/; "
             "references/faults/consistency.md (Failure in the middle of a flow; per-step decision); "
             "references/java-spring.md §5.1",
@@ -1589,7 +1598,7 @@ class Scanner:
 
     def r_stores(self) -> None:
         """The rules of each NoSQL store, in a module of its own."""
-        for module in (rules_mongo, rules_redis):
+        for module in (rules_mongo, rules_redis, rules_elastic):
             hits, warnings = module.find(self)
             for h in hits:
                 self.add(h.rule, h.severity, h.file, h.line, h.message, h.fix, h.confidence)

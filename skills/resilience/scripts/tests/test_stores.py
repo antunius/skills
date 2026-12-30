@@ -19,6 +19,7 @@ from typing import Dict, List, Tuple
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import missing_indexes  # noqa: E402
+import rules_elastic  # noqa: E402
 import rules_mongo  # noqa: E402
 import rules_redis  # noqa: E402
 import scan_risks  # noqa: E402
@@ -1385,6 +1386,271 @@ class TestRedis(Fixture):
                             ("braces", "{" * n), ("mixed", "({[" * n), ("lambda", "(a) -> " * n), ("quote", "redis.keys(\"" + "a" * n * 4),
                             ("sets", "void a() { redis.opsForValue().set(\"a\" + b, c); redis.expire(\"d\" + b, e); }\n" * (n // 8)),
                             ("keys", "".join("void a() { redis.opsForValue().set(\"a%d:\" + b, c); redis.expire(\"b%d:\" + b, e); }\n" % (i, i) for i in range(n // 2)))):
+            with self.subTest(label):
+                self.assertLess(seconds(code), 1.5)
+
+
+class TestElastic(Fixture):
+    IMPORTS = "import co.elastic.clients.elasticsearch.*; import org.springframework.data.elasticsearch.annotations.*;\n"
+    TEXT = "@Field(type = FieldType.Text) private String status;"
+
+    def setUp(self):
+        super().setUp()
+        self.document(self.TEXT)
+
+    def document(self, fields: str, name: str = "Product", folder: str = "", notes: str = "") -> None:
+        self.java(folder + name + ".java", self.IMPORTS + '%s @Document(indexName = "p") class %s { %s }' % (notes, name, fields))
+
+    def repository(self, body: str = "", parent: str = "ElasticsearchRepository") -> None:
+        self.java("ProductRepository.java", "interface ProductRepository extends %s<Product, String> { %s }" % (parent, body))
+
+    def elastic(self, body: str, fields: str = "ElasticsearchClient client;", name: str = "Search.java") -> List[Tuple[str, str]]:
+        """(rule, severity) of what the scan finds with this class added."""
+        shape = "class Search(%s) {\n%s\n}" if name.endswith(".kt") else "class Search {\n%s\n%s\n}"
+        self.java(name, self.IMPORTS + shape % (fields, body))
+        return self.hits()
+
+    def kotlin(self, body: str, fields: str = "private val client: ElasticsearchClient") -> List[Tuple[str, str]]:
+        return self.elastic(body, fields, "Search.kt")
+
+    def hits(self) -> List[Tuple[str, str]]:
+        return sorted((f.id[-5:], f.severity) for f in self.found() if f.id.startswith("RES-ES"))
+
+    def test_leading_wildcard(self):
+        fires, silent = [("ES-01", "medium")], []
+        for label, query, expected in (
+                ("concatenation", 'q.wildcard(w -> w.field("name").value("*" + x))', fires),
+                ("wildcard()", 'q.wildcard(w -> w.field("name").wildcard("*abc*"))', fires),
+                ("question mark", 'q.wildcard(w -> w.field("name").value("?bc"))', fires),
+                ("format", 'q.wildcard(w -> w.field("name").value(String.format("*%s*", x)))', fires),
+                ("query string", 'q.queryString(s -> s.query("*abc"))', fires),
+                ("criteria", 'Criteria.where("name").contains(x)', fires),
+                ("new criteria", 'new Criteria("status").is(y).and("name").endsWith(x)', fires),
+                ("at the end", 'q.wildcard(w -> w.field("name").value("abc*"))', silent),
+                ("variable", 'q.wildcard(w -> w.field("name").value(x))', silent),
+                ("variable first", 'q.wildcard(w -> w.field("name").value(x + "*"))', silent),
+                ("everything", 'q.queryString(s -> s.query("*"))', silent),
+                ("everything in all fields", 'q.queryString(s -> s.query("*:*"))', silent),
+                ("any value", 'q.wildcard(w -> w.field("name").value("*"))', silent),
+                ("criteria at the start", 'Criteria.where("name").startsWith(x)', silent),
+                ("other contains", 'names.contains(x)', silent),
+                ("comment", 'x /* q.wildcard(w -> w.value("*a")) */', silent)):
+            with self.subTest(label):
+                self.assertEqual(self.elastic("void a() { b(%s); }" % query), expected)
+        self.java("Search.java", "class Search { }")
+        self.assertEqual(self.kotlin('fun a() { q.wildcard { it.field("name").value("*$x") } }'), fires)
+        self.assertEqual(self.kotlin('fun a() { q.wildcard { it.field("name").value("$x*") } }'), silent)
+
+    def test_leading_wildcard_in_a_derived_method(self):
+        fires, silent = [("ES-01", "medium")], []
+        for method, expected in (("findByNameContaining", fires), ("findByNameEndingWith", fires), ("countByStatusAndNameContainsIgnoreCase", fires),
+                                 ("findByNameIsContainingOrderByIdAsc", fires), ("findByNameStartingWith", silent), ("findByNameLike", silent),
+                                 ("findByNameNotContaining", silent), ("findByName", silent), ("findByCodeContaining", silent)):
+            with self.subTest(method):
+                self.document("String name; @Field(type = FieldType.Wildcard) String code;")
+                self.repository("List<Product> %s(String x);" % method)
+                self.assertEqual(self.hits(), expected)
+        self.repository('@Query("{}") List<Product> findByNameContaining(String x);')
+        self.assertEqual(self.hits(), silent)
+        self.repository("List<Product> findByNameContaining(String x);", "JpaRepository")
+        self.assertEqual(self.hits(), silent)
+        self.repository()
+        self.java("K.kt", "interface K : ElasticsearchRepository<Product, String> { fun findByNameContaining(x: String): List<Product> }")
+        self.assertEqual(self.hits(), fires)
+
+    def test_field_made_for_wildcards(self):
+        self.document("@Field(type = FieldType.Wildcard) String name;")
+        self.assertEqual(self.elastic('void a() { q.wildcard(w -> w.field("name").value("*" + x)); }'), [])
+
+    def test_exact_filter_on_text(self):
+        fires, silent = [("ES-02", "medium")], []
+        search = "void a() { client.search(s -> s.%s, Product.class); }"
+        term, sort = search % 'query(q -> q.term(t -> t.field("status").value(x)))', search % 'sort(o -> o.field(f -> f.field("status")))'
+        text, multi = "@Field(type = FieldType.Text%s) String status;", "@MultiField(mainField = @Field(type = FieldType.Text), otherFields = " \
+            '{ @InnerField(suffix = "keyword", type = FieldType.Keyword) }) String status;'
+        for label, fields, body, expected in (
+                ("term", self.TEXT, term, fires),
+                ("terms", self.TEXT, search % 'query(q -> q.terms(t -> t.field("status").terms(v)))', fires),
+                ("sort", self.TEXT, sort, fires),
+                ("Sort.by", self.TEXT, 'void a() { NativeQuery.builder().withSort(Sort.by("status")); operations.search(q, Product.class); }', fires),
+                ("stored name", '@Field(name = "st", type = FieldType.Text) String status;', term.replace("status", "st"), fires),
+                ("main field", multi, term, fires),
+                ("static import", "@Field(type = Text) @Nullable private Map<String, String> status = null;", term, fires),
+                ("property that has another name", '@Field(name = "st", type = FieldType.Text) String status;', term, silent),
+                ("subfield", multi, term.replace("status", "status.keyword"), silent),
+                ("keyword", "@Field(type = FieldType.Keyword) String status;", term, silent),
+                ("no annotation", "String status;", term, silent),
+                ("no type", "@Field String status;", term, silent),
+                ("auto", "@Field(type = FieldType.Auto) String status;", term, silent),
+                ("fielddata", text % ", fielddata = true", sort, silent),
+                ("keyword analyzer", text % ', analyzer = "keyword"', term, silent),
+                ("inner class", "class Item { %s } Item item;" % self.TEXT, term, silent),
+                ("match", self.TEXT, term.replace(".term(", ".match("), silent),
+                ("another class in the call", self.TEXT, term.replace("Product.class", "Map.class") + " Product p;", silent)):
+            with self.subTest(label):
+                self.document(fields)
+                self.assertEqual(self.elastic(body), expected)
+        self.document(self.TEXT, notes='@Mapping(mappingPath = "p.json")')
+        self.assertEqual(self.elastic(term), silent)
+        self.java("Search.java", "class Search { }")
+        self.java("Product.java", "")
+        kotlin = 'fun a() { client.search({ s -> s.query { q -> q.term { it.field("status").value(x) } } }, Product::class.java) }'
+        for kind, expected in (("Text", fires), ("Keyword", silent)):
+            self.java("Product.kt", self.IMPORTS + '@Document(indexName = "p")\ndata class Product(@field:Field(type = FieldType.%s) val status: String)' % kind)
+            self.assertEqual(self.kotlin(kotlin), expected)
+
+    def test_sort_by_a_text_field_in_a_repository(self):
+        fires, silent = [("ES-02", "medium")], []
+        self.document(self.TEXT + "@Field(type = FieldType.Keyword) String description;")
+        for method, expected in (("findAllByOrderByStatusAsc", fires), ("findByIdOrderByDescriptionDescStatusAsc", fires),
+                                 ("findByIdOrderByDescriptionDesc", silent), ("findByStatus", silent)):
+            with self.subTest(method):
+                self.repository("List<Product> %s(String x);" % method)
+                self.assertEqual(self.hits(), expected)
+        self.repository()
+        self.assertEqual(self.elastic('void a() { repo.findAll(Sort.by("status")); }', "ProductRepository repo;"), fires)
+        self.assertEqual(self.elastic('void a() { repo.findAll(PageRequest.of(0, 9, Sort.by(Sort.Order.desc("description")))); }', "ProductRepository repo;"), silent)
+        self.assertEqual(self.elastic('void a() { repo.findAll(Sort.by("status")); }', "CustomerRepository repo; Product p;"), silent)
+
+    def test_same_names_in_two_packages(self):
+        """The document and the repository of the file, not another one with the name."""
+        self.clear()
+        self.java("a/Product.java", "package a; " + self.IMPORTS + '@Document(indexName = "p") class Product { %s }' % self.TEXT)
+        self.java("b/Product.java", "package b; " + self.IMPORTS + '@Document(indexName = "q") class Product { @Field(type = FieldType.Keyword) String status; }')
+        self.java("a/Items.java", "package a; interface Items extends ElasticsearchRepository<Product, String> { }")
+        self.java("b/Items.java", "package b; interface Items extends JpaRepository<Product, String> { }")
+        search = "package %s; " + self.IMPORTS + "class S { Items items; ElasticsearchClient c; void a() { items.save(p); " \
+            'c.search(s -> s.query(q -> q.term(t -> t.field("status").value(x))), Product.class); } }'
+        self.java("b/S.java", search % "b")
+        self.assertEqual(self.hits(), [])
+        self.java("a/S.java", search % "a")
+        self.assertEqual(self.hits(), [("ES-02", "medium"), ("ES-03", "low")])
+
+    def test_forced_refresh(self):
+        fires, silent = [("ES-03", "medium")], []
+        for label, body, expected in (
+                ("policy", "RefreshPolicy refreshPolicy() { return RefreshPolicy.IMMEDIATE; }", fires),
+                ("request", "void a() { client.index(i -> i.index(n).refresh(Refresh.True)); }", fires),
+                ("wait", "RefreshPolicy refreshPolicy() { return RefreshPolicy.WAIT_UNTIL; }", silent),
+                ("none", "RefreshPolicy refreshPolicy() { return RefreshPolicy.NONE; }", silent),
+                ("wait in a request", "void a() { client.index(i -> i.index(n).refresh(Refresh.WaitFor)); }", silent),
+                ("comparison", "boolean a() { return policy == RefreshPolicy.IMMEDIATE; }", silent),
+                ("comment", "// RefreshPolicy.IMMEDIATE", silent)):
+            with self.subTest(label):
+                self.assertEqual(self.elastic(body), expected)
+        self.java("Search.java", "class Search { }")
+        self.assertEqual(self.kotlin("override fun refreshPolicy() = RefreshPolicy.IMMEDIATE"), fires)
+        self.assertEqual(self.kotlin("override fun refreshPolicy() = RefreshPolicy.NONE"), silent)
+
+    def test_implicit_refresh(self):
+        fires, repo = [("ES-03", "low")], "ProductRepository repo;"
+        self.repository()
+        saves = "void a() { repo.save(p); } void b() { this.repo.saveAll(all); all.forEach(repo::save); }"
+        self.assertEqual(self.elastic(saves, repo), fires)
+        message = next(f.message for f in self.found() if f.id == "RES-ES-03")
+        self.assertIn("2 more", message.split(" — ", 1)[1])
+        self.assertNotIn("more", message.split(" — ")[0])
+        for label, body, fields in (
+                ("policy", saves + "void c(ElasticsearchTemplate t) { t.setRefreshPolicy(RefreshPolicy.NONE); }", repo),
+                ("configuration", saves + "RefreshPolicy refreshPolicy() { return RefreshPolicy.WAIT_UNTIL; }", repo),
+                ("in the call", "void a() { repo.save(p, policy); }", repo),
+                ("another type", "void a() { repo.save(p); }", "OrderRepository repo;"),
+                ("read", "void a() { repo.findAll(); }", repo)):
+            with self.subTest(label):
+                self.assertEqual(self.elastic(body, fields), [])
+        self.java("Search.java", "class Search { }")
+        self.assertEqual(self.kotlin("fun a() { repo.save(p) }", "private val repo: ProductRepository"), fires)
+        self.assertEqual(self.kotlin("fun a() { repo.save(p, RefreshPolicy.NONE) }", "private val repo: ProductRepository"), [])
+
+    def test_reactive_repository_does_not_refresh(self):
+        """The template Spring Boot creates for it has RefreshPolicy.NONE."""
+        self.repository(parent="ReactiveElasticsearchRepository")
+        self.assertEqual(self.elastic("Mono<Product> a() { return repo.save(p); }", "ProductRepository repo;"), [])
+
+    def test_bulk_errors(self):
+        fires, silent = [("ES-04", "high")], []
+        for label, body, expected in (
+                ("discarded", "void a() { client.bulk(r); }", fires),
+                ("builder", "void a() { if (some) client.bulk(b -> b.operations(all)); }", fires),
+                ("lambda with a block", "void a() { pool.submit(() -> { this.client.bulk(r); }); }", fires),
+                ("variable", "void a() throws IOException { var x = client.bulk(r); }", fires),
+                ("only the time", "void a() { BulkResponse x = client.bulk(r); log.info(\"{}\", x.took()); }", fires),
+                ("read in another method", "void a() { var x = client.bulk(r); } void b(BulkResponse x) { x.errors(); }", fires),
+                ("errors", "void a() { var x = client.bulk(r); if (x.errors()) { fail(); } }", silent),
+                ("errors at once", "void a() { if (client.bulk(r).errors()) { fail(); } }", silent),
+                ("items", "void a() { BulkResponse x = client.bulk(r); x.items().forEach(this::check); }", silent),
+                ("declared before", "void a() { BulkResponse x; x = client.bulk(r); check(x); }", silent),
+                ("assigned inside the condition", "void a() { BulkResponse x; if ((x = client.bulk(r)).errors()) { fail(); } }", silent),
+                ("field", "BulkResponse last; void a() { last = client.bulk(r); }", silent),
+                ("returned", "BulkResponse a() { return client.bulk(r); }", silent),
+                ("returned later", "BulkResponse a() { var x = client.bulk(r); return x; }", silent),
+                ("argument", "void a() { check(client.bulk(r)); }", silent),
+                ("lambda", "void a() { retry(() -> client.bulk(r)); }", silent),
+                ("cast", "void a() { x = (BulkResponse) client.bulk(r); }", silent),
+                ("comment", "void a() { /* client.bulk(r); */ }", silent)):
+            with self.subTest(label):
+                self.assertEqual(self.elastic(body), expected)
+        for label, fields, body, expected in (
+                ("async", "ElasticsearchAsyncClient client;", "void a() { client.bulk(r); }", fires),
+                ("opensearch", "OpenSearchClient client;", "void a() { client.bulk(r); }", fires),
+                ("async handled", "ElasticsearchAsyncClient client;", "void a() { client.bulk(r).whenComplete((x, e) -> check(x)); }", silent),
+                ("async handled later", "ElasticsearchAsyncClient client;", "void a() { var f = client.bulk(r); f.thenAccept(this::check); }", silent),
+                ("operations", "ElasticsearchOperations client;", "void a() { client.bulkIndex(q, Product.class); }", silent),
+                ("ingester", "BulkIngester<Void> client;", "void a() { client.add(o); client.bulk(r); }", silent),
+                ("service of the project", "CatalogService client;", "void a() { client.bulk(r); }", silent),
+                ("two types", "ElasticsearchClient client;", "void a(CatalogService client) { client.bulk(r); }", silent)):
+            with self.subTest(label):
+                self.assertEqual(self.elastic(body, fields), expected)
+
+    def test_bulk_errors_in_kotlin(self):
+        fires, silent = [("ES-04", "high")], []
+        self.java("Search.java", "class Search { }")
+        for label, body, expected in (
+                ("discarded", "fun a() {\n client.bulk(r)\n log.info(\"done\")\n}", fires),
+                ("last of the function", "fun a(r: BulkRequest) { client.bulk(r) }", fires),
+                ("inside an if", "fun a() {\n if (some) {\n client.bulk(r)\n }\n}", fires),
+                ("inside a for", "fun a() { for (r in all) { client.bulk(r) } }", fires),
+                ("variable", "fun a() {\n val x = client.bulk(r)\n log.info(\"done\")\n}", fires),
+                ("errors", "fun a() {\n val x = client.bulk(r)\n if (x.errors()) fail()\n}", silent),
+                ("chain in the next line", "fun a() {\n client.bulk(r)\n  .items().forEach { check(it) }\n}", silent),
+                ("expression", "fun a() = client.bulk(r)", silent),
+                ("expression in the next line", "fun a() =\n client.bulk(r)\n\n fun b() { }", silent),
+                ("value of a lambda", "fun a() { val x = runCatching { client.bulk(r) } }", silent),
+                ("value of an if", "fun a() { val x = if (some) { client.bulk(r) } else null }", silent)):
+            with self.subTest(label):
+                self.assertEqual(self.kotlin(body), expected)
+
+    def test_client_of_the_project_with_the_same_name(self):
+        self.java("ElasticsearchClient.java", "class ElasticsearchClient { void bulk(List<String> all) { } }")
+        self.assertEqual(self.elastic("void a() { client.bulk(r); }"), [])
+
+    def test_elastic_in_test_code(self):
+        for path in ("src/test/java/x/A.java", "src/integrationTest/java/x/A.java", "src/main/java/x/SearchIT.java"):
+            with self.subTest(path):
+                self.file(path, self.IMPORTS + "class A { ElasticsearchClient client; void a() { client.bulk(r); b(Refresh.True); } }")
+                self.assertEqual(self.hits(), [])
+
+    def test_without_elasticsearch(self):
+        self.clear()
+        self.java("A.java", 'class A { Client client; void a() { client.bulk(r); q.wildcard(w -> w.value("*a")); b(RefreshPolicy.IMMEDIATE); repo.save(p); } }')
+        self.assertEqual(self.hits(), [])
+
+    def test_elastic_time_is_linear(self):
+        def seconds(code: str) -> float:
+            scanner = scan_risks.Scanner(self.tmp)
+            scanner.stores = stores.Stores(["elasticsearch"], "")
+            text = self.IMPORTS + '@Document(indexName = "p") class Dao { ElasticsearchClient client; ' + code + " }"
+            scanner.sources = [scan_risks.SourceFile("Dao.java", "Dao.java", text, False, scan_risks.mask_source(text))]
+            scanner.clean = {"Dao.java": scan_risks.without_comments(text)}
+            start = time.process_time()          # the tests may run in parallel
+            rules_elastic.find(scanner)
+            return time.process_time() - start
+        n = 4000
+        for label, code in (("calls", "client.bulk(" * n), ("nested", "q.term(" * n + ")" * n), ("sorts", "q.sort(a -> " * n), ("spaces", "client" + " " * n * 4 + "x"),
+                            ("annotations", "@Field(" * n), ("multi", "@MultiField(mainField = @Field(" * n), ("fields", "@Field(type = FieldType.Text) String a;\n" * n),
+                            ("classes", "class A " * n), ("nested classes", "class A { " * n), ("words", "@Field a " * n), ("braces", "{" * n), ("mixed", "({[" * n),
+                            ("generic", "@Field Map<" * n), ("one variable", "void a() { " + "var x = client.bulk(r);\n" * n + "}"),
+                            ("methods", "void a() { var x = client.bulk(r); q.term(t -> t.field(\"a\")); q.wildcard(w -> w.value(\"*a\")); }\n" * (n // 4))):
             with self.subTest(label):
                 self.assertLess(seconds(code), 1.5)
 
