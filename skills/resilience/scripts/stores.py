@@ -2,21 +2,23 @@
 
 Evidence of a store, any of them: a JDBC/R2DBC URL or driver class in the configuration, the store's own Spring keys, its
 driver or starter in the build files, its types in the code. Test dependencies, commented-out code and versions that are
-only managed (dependencyManagement, constraints) are not evidence. A dependency inherited from a parent POM or added by a
-convention plugin outside the folder is not seen.
+only managed (dependencyManagement, constraints) are not evidence.
+Not seen: a dependency held in a variable, an artifactId or a scope that comes from a property or from a parent POM, and what a
+convention plugin adds.
 """
 from __future__ import annotations
 
 import os
 import re
 from dataclasses import dataclass
+from itertools import takewhile
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from error_paths import match_brace
 
 RELATIONAL = ("postgres", "mysql", "oracle")          # mariadb is reported as mysql
 
-URL = re.compile(r"\b(?:jdbc|r2dbc):(?:[\w-]+:)?(mysql|mariadb|postgres(?:ql)?|oracle):", re.I)
+URL = re.compile(r"\b(?:jdbc(?:-secretsmanager)?|r2dbcs?):(?:[\w-]+:)?(mysql|mariadb|postgres(?:ql)?|oracle):", re.I)
 DRIVER_CLASS = {"mysql": re.compile(r"\bcom\.mysql\.|\borg\.mariadb\."), "oracle": re.compile(r"\boracle\.jdbc\."),
                 "postgres": re.compile(r"\borg\.postgresql\.")}
 SPRING_KEY = re.compile(r"^spring\.(?:data\.)?(mongodb|redis|elasticsearch)(?:\.|$)")
@@ -45,6 +47,7 @@ TOML_COMMENT = re.compile(r"(\"(?:\\.|[^\"\\\n])*\"|'[^'\n]*')|#[^\n]*")
 GRADLE_NOT_USED = re.compile(r"\b(?:constraints|dependencyManagement|buildscript|pluginManagement|testing)\s*\{")
 GRADLE_DEPENDENCY = re.compile(r"(?:^|[{;])\s*([\"']?)(\w+)\1[ \t]*(?:(?P<paren>\()\s*)?"
                                r"(?=[\"'\[]|(?:group|name)\s*[:=]|(?:enforcedP|p)latform\b|[A-Za-z]\w*\.\w)", re.M)
+GRADLE_BLOCK = re.compile(r"\bdependencies\s*(?=\{)")
 GRADLE_TEST = re.compile(r"^test|[a-z]Test[A-Z]")
 
 # How the parent of a repository interface names its store; "" is a store this scan has no rules for.
@@ -88,7 +91,7 @@ def recognize(config: Any, build_files: List[Tuple[str, str]], sources: List[Any
                 kind = m.group(1).lower()
                 configured.add("mysql" if kind == "mariadb" else "postgres" if kind.startswith("postgres") else kind)
             configured.update(store for store, rx in DRIVER_CLASS.items() if rx.search(text))
-            if key == "spring.cache.type" and text.strip().lower() == "redis":
+            if key == "spring.cache.type" and (resolved(text) or "").lower() == "redis":
                 names.add("redis")
     names.update(store for artifact in _dependencies(build_files) for store, rx in ARTIFACT.items() if rx.fullmatch(artifact))
     names.update(store for src in sources for store, rx in TYPE.items() if rx.search(src.masked))
@@ -143,7 +146,7 @@ def _catalog(text: str) -> Iterator[Tuple[str, List[str]]]:
     sections = dict(zip(parts[1::2], parts[2::2]))
     accessor = lambda alias: re.sub(r"[-_]", ".", alias)  # noqa: E731
     libraries = {accessor(alias): _coordinates(value) for alias, value in
-                 re.findall(r"^[ \t]*[\"']?([\w.\-]+)[\"']?\s*=\s*(\{[^}]*\}|\"[^\"]*\"|'[^']*')", sections.get("libraries", ""), re.M)}
+                 re.findall(r"^[ \t]*[\"']?([\w.\-]+)[\"']?\s*=\s*(\{(?:[^{}]|\{[^{}]*\})*\}|\"[^\"]*\"|'[^']*')", sections.get("libraries", ""), re.M)}
     yield from libraries.items()
     for alias, items in re.findall(r"^[ \t]*[\"']?([\w.\-]+)[\"']?\s*=\s*\[([^\]]*)\]", sections.get("bundles", ""), re.M):
         yield "bundles." + accessor(alias), [a for item in re.findall(r"[\"']([^\"']+)[\"']", items) for a in libraries.get(accessor(item), [])]
@@ -155,14 +158,24 @@ def _gradle(text: str, catalogs: Dict[str, Dict[str, List[str]]]) -> Iterator[st
     while block:
         text = text[:block.start()] + "\n" + text[match_brace(text, block.end() - 1) + 1:]
         block = GRADLE_NOT_USED.search(text)
+    for block in GRADLE_BLOCK.finditer(text):         # outside it there are forced versions, plugins and publications
+        yield from _gradle_block(text[block.end():match_brace(text, block.end())], catalogs)
+
+
+def _gradle_block(text: str, catalogs: Dict[str, Dict[str, List[str]]]) -> Iterator[str]:
     for m in GRADLE_DEPENDENCY.finditer(text):
-        if GRADLE_TEST.search(m.group(2)):
-            continue
+        configuration = m.group(2)
         if m.group("paren"):
             args = text[m.end():match_brace(text, m.start("paren"), "(", ")")]
         else:                                         # Groovy without parentheses: goes on after a comma
             args = re.match(r"(?:[^\n;]*,[ \t]*\n)*[^\n;]*", text[m.end():]).group(0)
-        yield from _coordinates(args)
+        added = re.match(r"[\"'](\w+)[\"']\s*,\s*", args) if configuration == "add" else None
+        if added:                                     # add("runtimeOnly", "group:artifact:version")
+            configuration, args = added.group(1), args[added.end():]
+        if configuration == "exclude" or GRADLE_TEST.search(configuration):
+            continue
+        positional = re.match(r"[\"']([\w.\-]+)[\"']\s*,\s*[\"']([\w.\-]+)[\"']", args)
+        yield from _coordinates("'%s:%s'" % positional.groups() if positional else args)
         for name, accessor in re.findall(r"\b(\w+)\.([\w.]+)", re.sub(r"\"[^\"\n]*\"|'[^'\n]*'", " ", args)):
             yield from catalogs.get(name, {}).get(re.sub(r"\.(?:get|asProvider)\b.*", "", accessor), [])
 
@@ -170,20 +183,76 @@ def _gradle(text: str, catalogs: Dict[str, Dict[str, List[str]]]) -> Iterator[st
 # --------------------------------------------------------------------------- store of a repository
 
 
+def repo_key(src: Any, interface: str) -> str:
+    """Two packages may have a repository with the same name."""
+    return f"{src.rel}#{interface}"
+
+
 def repository_store(src: Any, interface: str, sources: List[Any]) -> str:
     """"relational", "mongodb", "redis", "elasticsearch" or "" (another store, or not known).
 
     By the interface it extends, base interfaces of the project included; a generic one, by the annotation on the entity."""
-    parents = _parents(src, interface)
-    store = _store_of_parents(parents, sources, {interface})
+    store = _store_of_parents(src, interface, sources, set())
     if store is None:
-        entities = [re.match(r"\s*([\w.]*)", args).group(1).split(".")[-1] for _, args in parents if args]
-        store = next((s for s in (_entity_store(src, e, sources) for e in entities if e) if s is not None), "")
+        owner, entity = _entity(src, interface, sources)
+        store = _entity_store(owner, entity) if owner else ""
     return store
 
 
+def repository_entity(src: Any, interface: str, sources: List[Any]) -> Tuple[str, str]:
+    """(file of the entity class or "" when it is not found, its simple name)."""
+    owner, entity = _entity(src, interface, sources)
+    return owner.rel if owner else "", entity
+
+
+def entity_source(src: Any, name: str, sources: List[Any]) -> Optional[Any]:
+    """The file that declares the class `src` calls `name`; None when it is outside the project or more than one fits."""
+    return _declaring(src, name, sources, "class|record")
+
+
+def annotations(src: Any, name: str) -> str:
+    """Annotations and modifiers of the class `name` declared in `src`."""
+    m = re.search(r"\b(?:class|record)\s+%s\b" % re.escape(name), src.masked)
+    return _before(src.masked, m.start()) if m else ""
+
+
+def is_entity(src: Any, name: str) -> bool:
+    return bool(re.search(r"@[\w.]*\bEntity\b", annotations(src, name)))
+
+
+def _entity(src: Any, interface: str, sources: List[Any]) -> Tuple[Optional[Any], str]:
+    names = [n for _, args in _parents(src, interface) for n in [re.match(r"\s*([\w.]*)", args).group(1)] if n]
+    owner, name = next(((o, n) for n in names for o in [entity_source(src, n, sources)] if o), (None, names[0] if names else ""))
+    return owner, name.split(".")[-1]
+
+
+def _package(src: Any) -> str:
+    m = re.search(r"\bpackage\s+([\w.]+)", src.masked)
+    return m.group(1) if m else ""
+
+
+def _declaring(src: Any, name: str, sources: List[Any], kind: str) -> Optional[Any]:
+    """As the compiler does: qualified name or explicit import, same package, wildcard import; then the only one there is."""
+    qualifier, _, simple = name.rpartition(".")
+    declared = re.compile(r"\b(?:%s)\s+%s\b" % (kind, re.escape(simple)))
+    found = [s for s in sources if simple in s.masked and declared.search(s.masked)]
+    if not found:
+        return None
+    if not qualifier:
+        explicit = re.search(r"\bimport\s+([\w.]+)\.%s\b(?!\s+as\b)" % re.escape(simple), src.masked)
+        qualifier = explicit.group(1) if explicit else ""
+    # in a folder with several services the same qualified name may repeat: the nearest file
+    shared = lambda s: len(list(takewhile(lambda p: p[0] == p[1], zip(s.rel.split("/"), src.rel.split("/")))))  # noqa: E731
+    nearest = lambda files: max(files, key=shared, default=None)  # noqa: E731
+    if qualifier:                                     # a nested class has the name of the outer one after the package
+        return nearest([s for s in found if f"{qualifier}.".startswith(f"{_package(s)}.")])
+    wildcards = re.findall(r"\bimport\s+([\w.]+)\.\*", src.masked)
+    return (nearest([s for s in found if _package(s) == _package(src)]) or nearest([s for s in found if _package(s) in wildcards])
+            or (found[0] if len(found) == 1 else None))
+
+
 def _parents(src: Any, interface: str) -> List[Tuple[str, str]]:
-    """(simple name, type arguments) of what the interface extends. Kotlin may have no body to mark the end."""
+    """(name, type arguments) of what the interface extends. Kotlin may have no body to mark the end."""
     m = re.search(r"\binterface\s+%s\b\s*" % re.escape(interface), src.masked)
     out: List[Tuple[str, str]] = []
     if not m:
@@ -197,37 +266,28 @@ def _parents(src: Any, interface: str) -> List[Tuple[str, str]]:
         if text[at:at + 1] == "<":
             close = match_brace(text, at, "<", ">")
             args, at = text[at + 1:close], close + 1
-        out.append((step.group(1).split(".")[-1], args))
+        out.append((step.group(1), args))
         step = re.compile(r"\s*,\s*([\w.]+)\s*").match(text, at)
     return out
 
 
-def _store_of_parents(parents: List[Tuple[str, str]], sources: List[Any], seen: Set[str]) -> Optional[str]:
+def _store_of_parents(src: Any, interface: str, sources: List[Any], seen: Set[str]) -> Optional[str]:
     """None when no parent says it."""
-    for name, _ in parents:
-        own = next((s for s in sources if name in s.masked and
-                    re.search(r"\binterface\s+%s\b" % re.escape(name), s.masked)), None)
+    seen.add(repo_key(src, interface))
+    for name, _ in _parents(src, interface):
+        own, simple = _declaring(src, name, sources, "interface"), name.split(".")[-1]
         if own is None:
-            store = next((kind for rx, kind in PARENT if rx.search(name)), None)
+            store = next((kind for rx, kind in PARENT if rx.search(simple)), None)
         else:
-            store = None if name in seen else _store_of_parents(_parents(own, name), sources, seen | {name})
+            store = None if repo_key(own, simple) in seen else _store_of_parents(own, simple, sources, seen)
         if store is not None:
             return store
     return None
 
 
-def _entity_store(src: Any, entity: str, sources: List[Any]) -> Optional[str]:
-    """None when the class is not in the project."""
-    declared = re.compile(r"\b(?:class|record)\s+%s\b" % re.escape(entity))
-    found = [(s, m) for s in sources if entity in s.masked for m in [declared.search(s.masked)] if m]
-    if not found:
-        return None
-    package = lambda s: (re.search(r"\bpackage\s+([\w.]+)", s.masked) or ["", ""])[1]  # noqa: E731
-    imported = re.search(r"\bimport\s+([\w.]+)\.%s\b" % re.escape(entity), src.masked)
-    home = imported.group(1) if imported else package(src)
-    owner, m = next((f for f in found if package(f[0]) == home), found[0])
-    notes = _annotations(owner.masked, m.start())
-    if re.search(r"@[\w.]*\bEntity\b", notes):
+def _entity_store(owner: Any, entity: str) -> str:
+    notes = annotations(owner, entity)
+    if is_entity(owner, entity):
         return "relational"
     if re.search(r"@[\w.]*\bRedisHash\b", notes):
         return "redis"
@@ -239,7 +299,7 @@ def _entity_store(src: Any, entity: str, sources: List[Any]) -> Optional[str]:
     return "relational"                               # Spring Data JDBC needs no annotation on the class
 
 
-def _annotations(masked: str, pos: int) -> str:
+def _before(masked: str, pos: int) -> str:
     """Annotations and modifiers right before the class at `pos`, and nothing of the class before it."""
     start = pos
     while True:

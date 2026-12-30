@@ -7,12 +7,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from typing import List
+from typing import Dict, List, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -75,6 +76,7 @@ class TestRecognize(Fixture):
     def test_from_url(self):
         for url, expected in (("jdbc:mysql://h/x", "mysql"), ("jdbc:mariadb://h/x", "mysql"), ("jdbc:oracle:thin:@h:1521/x", "oracle"),
                               ("jdbc:postgresql://h/x", "postgres"), ("jdbc:tc:mysql:8:///x", "mysql"),
+                              ("jdbc-secretsmanager:mysql://h/x", "mysql"), ("r2dbcs:postgresql://h/x", "postgres"),
                               ("${DB_URL:jdbc:oracle:thin:@h/x}", "oracle"), ("r2dbc:pool:postgresql://h/x", "postgres")):
             with self.subTest(url=url):
                 self.url(url)
@@ -89,7 +91,9 @@ class TestRecognize(Fixture):
                                ("spring.datasource.driver-class-name=oracle.jdbc.OracleDriver", ["oracle"]),
                                ("spring.data.mongodb.uri=${M}", ["mongodb"]), ("spring.mongodb.uri=${M}", ["mongodb"]),
                                ("spring.data.redis.host=h", ["redis"]), ("spring.redis.host=h", ["redis"]),
-                               ("spring.elasticsearch.uris=h", ["elasticsearch"])):
+                               ("spring.elasticsearch.uris=h", ["elasticsearch"]),
+                               ("spring.cache.type=redis", ["redis"]), ("spring.cache.type=${C:redis}", ["redis"]),
+                               ("spring.cache.type=${C:caffeine}", []), ("spring.cache.type=${C}", [])):
             with self.subTest(text=text):
                 self.conf(text + "\n", "application.properties")
                 self.assertEqual(self.stores().names, expected)
@@ -104,6 +108,10 @@ class TestRecognize(Fixture):
                     ("groovy list", {"build.gradle": f"dependencies {{\n  implementation 'g:other:1',\n    'g:{artifact}:1'\n}}"}),
                     ("groovy map", {"build.gradle": f"dependencies {{ runtimeOnly group: 'g', name: '{artifact}', version: '1' }}"}),
                     ("kotlin", {"service/build.gradle.kts": f"dependencies {{\n  implementation(\"g:{artifact}\")\n}}"}),
+                    ("kotlin positional", {"build.gradle.kts": f"dependencies {{\n  runtimeOnly(\"g\", \"{artifact}\")\n}}"}),
+                    ("kotlin add", {"build.gradle.kts": f"dependencies {{\n  add(\"runtimeOnly\", \"g:{artifact}:1\")\n}}"}),
+                    ("catalog nested", {"build.gradle.kts": "dependencies { runtimeOnly(libs.the.lib) }", "gradle/libs.versions.toml":
+                                        catalog % f'the-lib = {{ version = {{ strictly = "1" }}, module = "g:{artifact}" }}'}),
                     ("catalog module", {"build.gradle.kts": "dependencies { runtimeOnly(libs.the.lib) }",
                                         "gradle/libs.versions.toml": catalog % f'the-lib = {{ module = "g:{artifact}", version.ref = "x" }}'}),
                     ("catalog name", {"build.gradle": "dependencies {\n  runtimeOnly libs.the.lib\n}",
@@ -118,6 +126,25 @@ class TestRecognize(Fixture):
                     for path, text in files.items():
                         self.file(path, text)
                     self.assertEqual(self.stores(), stores.Stores([expected], expected if expected in stores.RELATIONAL else ""))
+
+    def test_artifacts(self):
+        for store, artifacts in {
+                "mysql": "mysql-connector-java mysql-connector-j mariadb-java-client aws-mysql-jdbc r2dbc-mysql r2dbc-mariadb",
+                "oracle": "ojdbc8 ojdbc11 ojdbc17 ojdbc11-production oracle-r2dbc",
+                "postgres": "postgresql r2dbc-postgresql",
+                "mongodb": "spring-boot-starter-data-mongodb spring-boot-starter-data-mongodb-reactive spring-boot-starter-mongodb "
+                           "spring-data-mongodb mongodb-driver-sync mongodb-driver-reactivestreams mongo-java-driver",
+                "redis": "spring-boot-starter-data-redis spring-boot-starter-data-redis-reactive spring-data-redis lettuce-core jedis "
+                         "redisson redisson-spring-boot-starter",
+                "elasticsearch": "spring-boot-starter-data-elasticsearch spring-boot-starter-elasticsearch spring-data-elasticsearch "
+                                 "elasticsearch elasticsearch-java elasticsearch-rest-client elasticsearch-rest5-client "
+                                 "elasticsearch-rest-high-level-client",
+                "": "h2 mysql flyway-mysql flyway-database-postgresql spring-boot-starter-data-mongodb-test spring-boot-starter-data-jpa "
+                    "embedded-redis micrometer-registry-elastic"}.items():
+            for artifact in artifacts.split():
+                with self.subTest(artifact=artifact):
+                    self.file("pom.xml", pom(dep(artifact)))
+                    self.assertEqual(self.stores().names, [store] if store else [])
 
     def test_test_scope_and_comments_do_not_count(self):
         mysql = dep("mysql-connector-j")
@@ -136,6 +163,19 @@ class TestRecognize(Fixture):
                 ("line comment", {"build.gradle.kts": "dependencies {\n  // runtimeOnly(\"g:mysql-connector-j:1\")\n}"}),
                 ("block comment", {"build.gradle": "dependencies {\n  /*\n  runtimeOnly 'g:mysql-connector-j:1'\n  */\n}"}),
                 ("constraint", {"build.gradle": "dependencies {\n  constraints {\n    implementation 'g:mysql-connector-j:1'\n  }\n}"}),
+                ("managed", {"build.gradle": "dependencyManagement {\n  dependencies {\n    dependency 'g:mysql-connector-j:1'\n  }\n}"}),
+                ("buildscript", {"build.gradle": "buildscript {\n  dependencies {\n    classpath 'g:mysql-connector-j:1'\n  }\n}"}),
+                ("plugins", {"build.gradle": "pluginManagement {\n  dependencies {\n    x 'g:jedis:1'\n  }\n}"}),
+                ("test suite", {"build.gradle.kts": "testing { suites { register(\"it\") {\n  dependencies {\n    implementation(\"g:jedis:1\")\n  }\n} } }"}),
+                ("force", {"build.gradle": "configurations.all {\n  resolutionStrategy {\n    force 'g:mysql-connector-j:1'\n  }\n}"}),
+                ("add to test", {"build.gradle.kts": "dependencies {\n  add(\"testImplementation\", \"g:mysql-connector-j:1\")\n}"}),
+                ("exclude positional", {"build.gradle.kts": "dependencies {\n  implementation(\"g:o:1\") {\n    exclude(\"g\", \"jedis\")\n  }\n}"}),
+                ("testcontainers in gradle", {"build.gradle": "dependencies {\n  implementation 'org.testcontainers:postgresql:1'\n"
+                                                              "  implementation group: 'org.testcontainers', name: 'postgresql'\n}"}),
+                ("testcontainers in catalog", {
+                    "build.gradle": "dependencies {\n  implementation libs.a\n  implementation libs.b\n}",
+                    "gradle/libs.versions.toml": '[libraries]\na = { module = "org.testcontainers:postgresql", version = "1" }\n'
+                                                 'b = { group = "org.testcontainers", name = "postgresql", version = "1" }\n'}),
                 ("exclude", {"build.gradle": "dependencies {\n  implementation('g:o:1') {\n    exclude group: 'g', module: 'jedis'\n  }\n}"}),
                 ("catalog unused", {"build.gradle": "dependencies { }", "gradle/libs.versions.toml": lib}),
                 ("catalog test", {"build.gradle.kts": "dependencies { testRuntimeOnly(libs.mysql) }", "gradle/libs.versions.toml": lib}),
@@ -181,6 +221,9 @@ class TestRecognize(Fixture):
 
 
 class TestRepositories(Fixture):
+    def by_name(self) -> Dict[str, str]:
+        return {key.split("#")[1]: store for key, store in self.scanner().repo_stores.items()}
+
     def test_each_repository_goes_to_its_store(self):
         self.file("db/V1__a.sql", "create table orders (id bigint primary key, email text);")
         self.java("Order.java", '@Entity @Table(name = "orders") class Order { @Id Long id; String email; }')
@@ -195,7 +238,7 @@ class TestRepositories(Fixture):
         self.assertEqual(self.warnings(), [])
         self.assertEqual([f.message.split(" and no index")[0] for f in self.found() if f.id == "RES-DB-03"],
                          ["query filters by orders (email)"])
-        self.assertEqual(self.scanner().repo_stores, {"OrderRepository": "relational", "Order2Repository": "mongodb",
+        self.assertEqual(self.by_name(), {"OrderRepository": "relational", "Order2Repository": "mongodb",
                                                       "ProductRepository": "elasticsearch", "SessionRepository": "redis"})
 
     def test_each_repository_in_kotlin(self):
@@ -212,8 +255,118 @@ class TestRepositories(Fixture):
             interface SessionRepository : CrudRepository<Session, String>
             interface PlainRepository : CrudRepository<Plain, Long>
             """)
-        self.assertEqual(self.scanner().repo_stores, {"OrderRepository": "relational", "ProductRepository": "elasticsearch",
+        self.assertEqual(self.by_name(), {"OrderRepository": "relational", "ProductRepository": "elasticsearch",
                                                       "SessionRepository": "redis", "PlainRepository": "relational"})
+
+    PRODUCTS = "create table products (id bigint primary key, name text, sku text unique);"
+    JPA = 'package %s;\n@Entity @Table(name = "products") class Product { @Id Long id; String name; String sku; }'
+
+    def indexed(self) -> List[Tuple[str, str]]:
+        """(file, filter) of each RES-DB-03, with no warning allowed."""
+        findings, warnings = scan_risks.scan(self.tmp)
+        self.assertEqual(warnings, [])
+        return [(f.file.replace("src/main/java/x/", ""), re.search(r"by (.*?) and no index", f.message).group(1))
+                for f in findings if f.id == "RES-DB-03"]
+
+    def test_same_entity_name_in_two_stores(self):
+        """Whatever the order in which the files are read."""
+        for document, parent in (('@Document(indexName = "products")', "ElasticsearchRepository"), ("@Document", "MongoRepository")):
+            for jpa, other in (("a", "b"), ("b", "a")):
+                for query in ("Product findByName(String n);", '@Query("select p from Product p where p.name = :n") Product q(String n);'):
+                    with self.subTest(parent=parent, jpa=jpa, query=query):
+                        self.clear()
+                        self.file("db/V1__a.sql", self.PRODUCTS)
+                        self.java(f"{jpa}/Product.java", self.JPA % f"com.x.{jpa}")
+                        self.java(f"{other}/Product.java", f"package com.x.{other};\n{document} class Product {{ @Id String id; String name; }}")
+                        self.java(f"{jpa}/ProductJpaRepository.java",
+                                  f"package com.x.{jpa};\ninterface ProductJpaRepository extends JpaRepository<Product, Long> {{ {query} }}")
+                        self.java(f"{other}/ProductSearchRepository.java", f"package com.x.{other};\ninterface ProductSearchRepository "
+                                                                           f"extends {parent}<Product, String> {{ Product findByName(String n); }}")
+                        self.assertEqual(self.indexed(), [(f"{jpa}/ProductJpaRepository.java", "products (name)")])
+
+    def test_same_repository_name_in_two_stores(self):
+        for jpa, other in (("a", "b"), ("b", "a")):
+            with self.subTest(jpa=jpa):
+                self.clear()
+                self.file("db/V1__a.sql", self.PRODUCTS)
+                self.java(f"{jpa}/Product.java", self.JPA % f"com.x.{jpa}")
+                self.java(f"{other}/Item.java", f'package com.x.{other};\n@Document(indexName = "products") class Item {{ @Id String id; String name; }}')
+                self.java(f"{jpa}/ProductRepository.java", f"package com.x.{jpa};\ninterface ProductRepository extends "
+                                                           "JpaRepository<Product, Long> { Product findByName(String n); }")
+                self.java(f"{other}/ProductRepository.java", f"package com.x.{other};\ninterface ProductRepository extends "
+                                                             "ElasticsearchRepository<Item, String> { Item findByName(String n); }")
+                self.assertEqual(self.indexed(), [(f"{jpa}/ProductRepository.java", "products (name)")])
+                scanner, base = self.scanner(), "src/main/java/x/"
+                self.assertEqual(scanner.repo_stores, {f"{base}{jpa}/ProductRepository.java#ProductRepository": "relational",
+                                                       f"{base}{other}/ProductRepository.java#ProductRepository": "elasticsearch"})
+                self.assertEqual(scanner.repo_entities, {
+                    f"{base}{jpa}/ProductRepository.java#ProductRepository": (f"{base}{jpa}/Product.java", "Product"),
+                    f"{base}{other}/ProductRepository.java#ProductRepository": (f"{base}{other}/Item.java", "Item")})
+
+    def test_jpql_with_the_document_imported(self):
+        """A service that writes to both: the name in JPQL is always the JPA entity."""
+        self.file("db/V1__a.sql", self.PRODUCTS)
+        self.java("a/Product.java", self.JPA % "com.x.a")
+        self.java("b/Product.java", "package com.x.b;\n@Document class Product { @Id String id; }")
+        self.java("Sync.java", """package com.x;
+            import com.x.b.Product;
+            class Sync { Object q(String n) { return em.createQuery("select p from Product p where p.name = :n"); } }""")
+        self.assertEqual(self.indexed(), [("Sync.java", "products (name)")])
+
+    def test_two_stores_in_one_kotlin_file(self):
+        """An interface without a body does not own the methods of the next one."""
+        self.file("db/V1__a.sql", self.PRODUCTS)
+        self.java("All.kt", """
+            @Entity @Table(name = "products") class Product(@Id val id: Long, val name: String)
+            @Document class Item(@Id val id: String, val name: String)
+            interface ProductRepository : JpaRepository<Product, Long>
+            interface ItemRepository : MongoRepository<Item, String> { fun findByName(n: String): Item }
+            """)
+        self.assertEqual(self.indexed(), [])
+
+    def test_entity_source(self):
+        self.java("a/Product.java", "package com.x.a;\nclass Product {}\nclass OnlyA {}")
+        self.java("b/Product.java", "package com.x.b;\nclass Product {}")
+        for code, name, expected in (
+                ("package z;", "com.x.b.Product", "b"), ("package z;\nimport com.x.b.Product;", "Product", "b"),
+                ("package com.x.b;", "Product", "b"), ("package com.x.b;\nimport com.x.a.*;", "Product", "b"),
+                ("package com.x.b;\nimport com.x.a.Product;", "Product", "a"), ("package z;\nimport com.x.b.*;", "Product", "b"),
+                ("package z;", "Product", None), ("package z;", "OnlyA", "a"), ("package z;\nimport org.lib.OnlyA;", "OnlyA", None),
+                ("package z;", "Missing", None)):
+            with self.subTest(code=code, name=name):
+                self.java("Use.java", code)
+                sources = self.scanner().sources
+                found = stores.entity_source(next(s for s in sources if s.rel.endswith("Use.java")), name, sources)
+                self.assertEqual(found and found.rel, expected and f"src/main/java/x/{expected}/Product.java")
+
+    def test_same_qualified_name_in_two_services(self):
+        for service in ("one", "two"):
+            self.file(f"{service}/Product.java", "package com.x;\nclass Product {}")
+            self.file(f"{service}/Use.java", "package com.x;")
+        sources = self.scanner().sources
+        for src in sources:
+            if src.rel.endswith("Use.java"):
+                self.assertEqual(stores.entity_source(src, "Product", sources).rel, src.rel.replace("Use", "Product"))
+
+    def test_ambiguous_jpql_entity(self):
+        """Two JPA entities with the same name and nothing that tells which one: silent."""
+        self.file("db/V1__a.sql", self.PRODUCTS)
+        self.java("a/Product.java", self.JPA % "com.x.a")
+        self.java("b/Product.java", self.JPA % "com.x.b")
+        query = 'class Sync { Object q(String n) { return em.createQuery("select p from Product p where p.name = :n"); } }'
+        self.java("Sync.java", "package com.x;\n" + query)
+        self.assertEqual(self.indexed(), [])
+        self.java("Sync.java", "package com.x;\nimport com.x.b.Product;\n" + query)
+        self.assertEqual(self.indexed(), [("Sync.java", "products (name)")])
+
+    def test_entity_of_a_generic_repository(self):
+        for head, entity in (("", "com.x.b.Product"), ("import com.x.b.*;", "Product"), ("import com.x.b.Product;", "Product")):
+            with self.subTest(head=head, entity=entity):
+                self.java("a/Product.java", self.JPA % "com.x.a")
+                self.java("b/Product.java", 'package com.x.b;\n@Document(indexName = "p") class Product {}')
+                self.java("ProductRepository.java",
+                          f"package com.x.r;\n{head}\ninterface ProductRepository extends CrudRepository<{entity}, String> {{}}")
+                self.assertEqual(self.by_name()["ProductRepository"], "elasticsearch")
 
     def test_generic_repository(self):
         """By the annotation on the entity, whatever its arguments; a base interface of the project is followed."""

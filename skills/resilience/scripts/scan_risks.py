@@ -31,7 +31,7 @@ import error_paths as ep  # noqa: E402
 import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
-from stores import RELATIONAL, Stores, recognize, repository_store  # noqa: E402
+from stores import RELATIONAL, Stores, recognize, repo_key, repository_entity, repository_store  # noqa: E402
 
 HIGH, MEDIUM, LOW = "high", "medium", "low"
 SEVERITY_RANK = {LOW: 1, MEDIUM: 2, HIGH: 3}
@@ -567,7 +567,8 @@ class Scanner:
         self.changelog_tables: Set[str] = set()     # tables a Liquibase changelog in XML/YAML/JSON changes
         self.build_files: List[Tuple[str, str]] = []
         self.stores = Stores([], "")
-        self.repo_stores: Dict[str, str] = {}       # repository interface → store ("" when not recognized)
+        self.repo_stores: Dict[str, str] = {}       # repo_key → store ("" when not recognized)
+        self.repo_entities: Dict[str, Tuple[str, str]] = {}   # repo_key → (file of the entity, "" when not found; its name)
         self.warnings: List[str] = []
         self.findings: List[Finding] = []
 
@@ -611,7 +612,9 @@ class Scanner:
                 self.entities[e.name] = e
             repos = find_repositories(src)
             self.repos.update(repos)
-            self.repo_stores.update({name: repository_store(src, name, self.sources) for name in repos})
+            for name in repos:
+                self.repo_stores[repo_key(src, name)] = repository_store(src, name, self.sources)
+                self.repo_entities[repo_key(src, name)] = repository_entity(src, name, self.sources)
             self.locked.update(locked_finders(src))
         self.stores = recognize(self.config, self.build_files, self.sources)
         relational = [n for n in self.stores.names if n in RELATIONAL]
@@ -1490,7 +1493,7 @@ class Scanner:
         ddl = value_str(getattr(self.config.get("spring.jpa.hibernate.ddlauto"), "value", "")).lower()
         found, unread = missing_indexes.find_missing(
             self.sources, {src.rel: without_comments(src.text) for src in self.sources},
-            {repo: entity for repo, entity in self.repos.items() if self.repo_stores[repo] == "relational"}, self.sql_files,
+            {key: entity for key, entity in self.repo_entities.items() if self.repo_stores[key] == "relational"}, self.sql_files,
             self.changelog_tables, ddl in ("create", "create-drop", "update"),
             any(re.search(r"jdbc:(?:\w+:)?(?:mysql|mariadb)", value_str(e.value))
                 for entries in self.config.entries.values() for e in entries))

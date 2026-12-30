@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from error_paths import match_brace
+from stores import entity_source, is_entity, repo_key
 
 NAME = r"[\w.\"`\[\]]+"
 COMMENTS = re.compile(r"('(?:''|[^'])*')|--[^\n]*|/\*.*?\*/", re.S)
@@ -312,19 +313,19 @@ def literal_statements(code: str) -> Iterator[Tuple[int, str]]:
 # --------------------------------------------------------------------------- comparison
 
 
-def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, str], sql_files: List[Tuple[str, str]],
+def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, Tuple[str, str]], sql_files: List[Tuple[str, str]],
                  elsewhere: Set[str], annotations_apply: bool, indexes_foreign_keys: bool) -> Tuple[List[Missing], List[str]]:
     """(filters without an index, queried tables whose schema is not readable).
 
-    `clean`: file → text without comments. `elsewhere`: tables changed by a changelog that is not .sql."""
+    `clean`: file → text without comments. `repos`: the relational ones, repo_key → (file, name) of the entity. `elsewhere`: tables changed by a changelog that is not .sql."""
     tables = read_schema(sql_files)
-    entities: Dict[str, Entity] = {}
+    entities: Dict[Tuple[str, str], Entity] = {}      # by (file, name): a document may have the name of a JPA entity
     for src in sources:
         for name in re.findall(r"\b(?:class|record)\s+(\w+)", src.masked):
-            if name in repos.values() or re.search(r"@Entity\b", src.masked):
+            if (src.rel, name) in repos.values() or is_entity(src, name):
                 entity = read_entity(src, name, clean[src.rel])
                 if entity:
-                    entities[name] = entity
+                    entities[src.rel, name] = entity
     if annotations_apply:
         for entity in entities.values():
             table = tables.setdefault(entity.table, Table())
@@ -355,10 +356,19 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, str
         declared = any(e.table == table_name and e.schema.covers(columns) for e in entities.values())
         found[key] = Missing(table_name, columns, src.rel, src.line_at(pos), all(FEW_VALUES.search(c) for c in bare), annotated=declared)
 
+    def named(name: str, src: Any) -> Tuple[Optional[Entity], bool]:
+        """(entity a JPQL query in `src` calls `name`, whether more than one fits)."""
+        files = [file for file, entity in entities if entity == name]
+        if len(files) < 2:
+            return entities[files[0], name] if files else None, False
+        owner = entity_source(src, name, [s for s in sources if s.rel in files])
+        return entities[owner.rel, name] if owner else None, owner is None
+
     for src in sources:
         code = clean[src.rel]
-        for m in re.finditer(r"\binterface\s+(\w+)[^{]*\{", src.masked):
-            entity = entities.get(repos.get(m.group(1), ""))
+        # a Kotlin interface may have no body: the next declaration is not part of it
+        for m in re.finditer(r"\binterface\s+(\w+)(?:(?!\b(?:interface|(?<!:)class|object|fun)\b)[^{])*\{", src.masked):
+            entity = entities.get(repos.get(repo_key(src, m.group(1)), ("", "")))
             if not entity:
                 continue
             end = match_brace(src.masked, m.end() - 1)
@@ -371,7 +381,9 @@ def find_missing(sources: List[Any], clean: Dict[str, str], repos: Dict[str, str
                     check(entity.table, columns, src, d.start())
         for pos, sql in literal_statements(code):
             for name, columns in sql_filters(sql):
-                entity = entities.get(name)
+                entity, ambiguous = named(name, src)
+                if ambiguous:
+                    continue
                 if entity:
                     columns = [re.sub(r"[\w.]+(?=\)|$)", lambda c: property_column(entity, c.group(0)), c, count=1) if "(" not in c else
                                re.sub(r"\(([\w.]+)\)", lambda c: "(%s)" % property_column(entity, c.group(1)), c) for c in columns]
