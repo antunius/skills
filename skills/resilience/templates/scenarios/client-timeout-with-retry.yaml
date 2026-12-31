@@ -22,6 +22,8 @@ abort:
   max_p99_ms: 30000
   min_requests: 20                                 # with 1 request the abort never gets evaluated; the failure is short
 faults:
+  - type: command                                  # the baseline has just charged this order, with another key
+    run: "docker exec chaos-postgres psql -U app -d app -v ON_ERROR_STOP=1 -c \"delete from charge where order_id = 'p-timeout-1'\""   # ADJUST: the project's tables, children first
   - type: toxic
     proxy: app
     toxic: latency
