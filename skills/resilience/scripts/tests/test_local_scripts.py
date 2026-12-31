@@ -42,6 +42,7 @@ code, text = 0, "ok"
 if "refuted" in name: code, text = 1, "## Verdict\\n\\n- assertion violated: p99"
 if "inconclusive" in name: code, text = 1, "invariant 'x' not verified: psql"
 if "down-for-good" in name: code, text = 1, "- did not recover within 5 s of the end of the fault: 'c': the service did not answer\\n- invariant 'x' not verified: URLError"
+if "never-injected" in name: code, text = 1, "- did not recover within 5 s of the end of the fault: error rate 10% > 1%\\n- fault 1 (docker, when: during) was never injected: the load finished"
 if "bad-check" in name: code, text = 1, "- did not recover within 5 s of the end of the fault: recovery check 'c' not verified: x"
 if "silent" in name: code, text = 1, "## Verdict\\n\\n**SILENT SUCCESS** (exit 1)\\n\\n- effect missing"
 if "unproven" in name: code, text = 2, "**INCONCLUSIVE** (exit 2)"
@@ -84,10 +85,11 @@ class LocalScriptsTest(unittest.TestCase):
             self.assertIn("HELD", r.stdout)
 
     def test_service_that_stayed_down_is_refuted(self):
-        self.scenarios("down-for-good", "bad-check")
+        self.scenarios("down-for-good", "bad-check", "never-injected")
         r = subprocess.run(["bash", os.path.join(self.res, "test.sh"), "--no-reset"], capture_output=True, text=True, cwd=self.tmp, env=self.env)
         self.assertRegex(r.stdout, r"REFUTED +down-for-good")
         self.assertRegex(r.stdout, r"INCONCLUSIVE +bad-check")
+        self.assertRegex(r.stdout, r"INCONCLUSIVE +never-injected")
 
     def scenarios(self, *names):
         for n in names:

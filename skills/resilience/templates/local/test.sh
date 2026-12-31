@@ -153,8 +153,10 @@ for n in "${names[@]}"; do
     1) verdict="REFUTED"
        # chaos.py also returns 1 when it could not check or inject: that is a problem in the test.
        if grep -q '^\*\*SILENT SUCCESS' "$out"; then verdict="SILENT SUCCESS"
+       elif grep -qE "was never injected|was not injected" "$out"; then       # first: nothing else in the report counts without the fault
+         verdict="INCONCLUSIVE"; code=2
        elif grep '^- did not recover' "$out" | grep -qv 'not verified:'; then :      # the service stayed down: checks that need it fail too
-       elif grep -qE "not verified:|was never injected|was not injected" "$out"; then
+       elif grep -q "not verified:" "$out"; then
          verdict="INCONCLUSIVE"; code=2
        fi ;;
     *) verdict="DID NOT RUN"; code=2

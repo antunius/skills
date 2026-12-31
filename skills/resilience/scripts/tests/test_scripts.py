@@ -1301,6 +1301,9 @@ class FakeService(FakeServer):
         if path == "/unstable":
             time.sleep(0.005)
             return (500, {"error": "shipping down"}) if self.tp.active() else (200, {})
+        if path == "/dies":                          # answers once, before the fault, and never again
+            self.died, was = True, getattr(self, "died", False)
+            return (500, {}) if was else (200, {})
         if path == "/always500":
             return 500, {}
         if path in ("/charge", "/charge-idem") and method == "POST":
@@ -1338,7 +1341,7 @@ class FakeRecorder(FakeServer):
             mid = body.get("id") or str(uuid.uuid4())
             self.mappings[mid] = body
             if self.answer_with_new_stub:
-                self.journal.append({"stubMapping": {"id": mid}})
+                self.journal.append({"id": str(uuid.uuid4()), "stubMapping": {"id": mid}})
             return 201, dict(body, id=mid)
         if path == "/__admin/requests" and method == "GET":
             return (500, {}) if self.journal is None else (200, {"requests": self.journal})
@@ -1534,14 +1537,26 @@ class TestGuard(unittest.TestCase):
                     f"curl {h}/x", f"curl -sfX POST -d a=b {h}:8080/x", f"curl -o out.json --max-time 5 https://localhost/x {h}/y",
                     f"wget -qO- {h}/x", f"nc -z -w 2 {h} 5432", f"ssh -p 22 user@{h} reboot", f"sh -c 'sleep 1; curl {h}/x'",
                     f"n=\"$(curl -s {h}/x)\"", f"n=`curl {h}/x`", f"true && curl {h}/x 2>/dev/null", f"docker exec app curl {h}/x",
-                    f"docker compose -f a.yaml exec app psql -h {h}"):
+                    f"docker compose -f a.yaml exec app psql -h {h}",
+                    f"curl -s \\\n  -X POST \\\n  {h}/x", f"ssh \\\n {h} reboot", f"psql -U a \\\n -h {h}", f"echo ok && curl {h}/x", f"echo a\ncurl {h}/x",
+                    f"echo \"n: $(curl -s {h}/x)\"", f"echo \"`curl {h}/x`\"", f"bash -lc \"echo a; curl {h}/x\"", f"eval \"curl {h}/x\"",
+                    f"ssh localhost 'curl {h}/x'", f"timeout 5 curl {h}/x", f"cat a | xargs curl {h}/x", f"docker exec test curl {h}/x",
+                    f"curl -x {h}:3128 localhost/x", f"curl --proxy {h}:3128 localhost/x", f"curl --url {h} -o a.json", f"curl -x{h}:3128 localhost",
+                    f"curl --socks5 {h} localhost/x", f"command curl {h}/x", f"nc -w 2 {h} 5432", f"PGHOST=${{DB:-{h}}} psql", f"PGHOST=$DB,{h} psql"):
             self.assertEqual(chaos.command_hosts(cmd), [h], cmd)
         for cmd in ("curl -s localhost:8080/x", "curl -s -o out.json -w '%{http_code}' localhost:8080/a.b", "curl -sf localhost/x 2>/dev/null > out.txt",
                     "curl -H 'Host: a.example.com' 127.0.0.1:80/x", "curl \"$BASE/x\"", "nc -z localhost 5432", "apk add curl jq",
                     "docker compose -f resilience/docker-compose.yaml exec -T kafka kafka-topics --bootstrap-server kafka:9092 --list",
                     "docker-compose exec app curl wiremock:8080/x", "docker compose --project-directory r exec redis redis-cli -h redis ping",
-                    "psql -h localhost -c \"select 1 from t where host='a.example.com'\"", "curl -s localhost:1/x | grep -c a.b", "echo 'it"):
+                    "psql -h localhost -c \"select 1 from t where host='a.example.com'\"", "curl -s localhost:1/x | grep -c a.b", "echo 'it",
+                    "curl -sf localhost:8080/x || echo \"curl failed: app not ready\"", "psql -h localhost -c \"insert into log values ('ssh tunnel down')\"",
+                    "curl -s --dump-header h.txt localhost:8080/x", "curl --trace-ascii dump.txt localhost/x", "curl localhost/x --stderr err.txt",
+                    "curl --noproxy a.example.com localhost/x", "nc -l 9999", "nc -lk 8099 > out.txt", "ncat --listen 9999", "command -v nc curl >/dev/null",
+                    "for t in nc psql; do command -v $t; done", "which nc ssh", "sudo apt-get install -y curl jq", "echo run curl first",
+                    "PGHOST=$DB psql -c x", "PGHOST=${PGHOST:-localhost} psql", "PGHOST=\"$H\" psql", "psql \"host=$DB dbname=a\"",
+                    "curl -s https://localhost/a \\\n -o a.json", "echo $((1+2))"):
             self.assertEqual(chaos.command_hosts(cmd), [], cmd)
+        self.assertEqual(chaos.command_hosts("curl prod-db"), ["prod-db"])
 
     def test_templates_name_no_remote_host(self):
         folder = os.path.join(os.path.dirname(SCRIPTS), "templates", "scenarios")
@@ -1975,10 +1990,18 @@ class TestProofOfFault(ChaosRunBase):
         return code, json.loads(out)
 
     def test_stub_nobody_called_is_inconclusive(self):
-        self.wm.journal = [{"stubMapping": {"id": self.STUB}}, {"stubMapping": {"id": "other"}}, {}]   # from an earlier run
+        self.wm.journal = [{"id": "1", "stubMapping": {"id": self.STUB}}, {"id": "2", "stubMapping": {"id": "other"}}, {"id": "3"}]   # from an earlier run
         code, rep = self.wiremock()
         self.assertEqual((code, rep["verdict"]), (2, "inconclusive"))
         self.assertEqual(rep["fault_checks"][0]["value"], 0)
+
+    def test_journal_cleared_between_the_readings_does_not_hide_the_calls(self):
+        fault, step = {"url": self.wm.url}, chaos.Step("d", [{"http": ["DELETE", f"{self.wm.url}/__admin/mappings/{self.STUB}"]}])
+        self.wm.journal = [{"id": f"old{i}", "stubMapping": {"id": self.STUB}} for i in range(3)]
+        before = chaos.call_ids(chaos.wiremock_journal(self.wm.url))
+        self.assertEqual(chaos.check_stub_hits(fault, step, before, 0)["value"], 0)
+        self.wm.journal = [{"id": f"new{i}", "stubMapping": {"id": self.STUB}} for i in range(3)]       # cleared, and as many again
+        self.assertEqual(chaos.check_stub_hits(fault, step, before, 0)["value"], 3)
 
     def test_stub_that_answered_is_proven(self):
         self.wm.answer_with_new_stub = True
@@ -2114,11 +2137,19 @@ class TestRecovery(ChaosRunBase):
         self.assertTrue(any("not verified:" in r for r in rep["reasons"]))          # test.sh turns it into INCONCLUSIVE
 
     def test_service_that_stays_down_is_not_a_mistake_in_the_check(self):
-        for check, down in (("http: \"GET http://127.0.0.1:1/health\"", True), ("http: \"GET {SVC}/always500\"", True),
-                            ("http: \"GET {SVC}/nothing-here\"", False)):
+        for check, down in (("http: \"GET {SVC}/dies\"", True), ("http: \"GET {SVC}/nothing-here\"", False),
+                            ("http: \"GET http://127.0.0.1:1/health\"", False), ("http: \"GET {SVC}/always500\"", False)):
             _, rep = self.recover("{within_s: 0.1, checks: [{name: c, " + check + ", expect: 1}]}")
             text = "; ".join(rep["recovery"]["problems"])
-            self.assertEqual(("did not answer" in text, "not verified:" in text), (down, not down), text)
+            self.assertEqual(("the service did not answer" in text, "not verified:" in text), (down, not down), text)
+            self.assertEqual("check its address" in text, not down and "nothing-here" not in check, text)
+
+    def test_check_that_changes_something_is_not_read_before_the_fault(self):
+        with mock.patch.object(chaos, "check_invariant", return_value={"error": "URLError: x"}) as read:
+            checks = [{"name": "a", "http": "POST http://localhost:1/x"}, {"name": "b", "command": "x"}, {"name": "c", "http": "GET http://localhost:1/x"}]
+            self.assertEqual(chaos.silent_checks({"recovery": {"checks": checks}}), [False, False, True])
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(chaos.silent_checks({}), [])
 
     def test_load_of_the_recovery(self):
         scn = {"load": {"method": "POST", "path": "/a", "body": {"x": 1}, "requests": 500, "headers": {"A": "b"}},
@@ -2223,6 +2254,17 @@ class TestInterruption(ChaosRunBase):
             with answer(text):
                 self.assertEqual(run(chaos.main, ["cleanup"])[0], code, text)
             self.assertEqual(len(self.pending()), 1 if code else 0)
+
+    def test_container_that_vanished_is_undone_only_for_an_earlier_run(self):
+        """`docker run --rm`: a kill deletes the container, and the app does not come back."""
+        gone = RuntimeError("command failed (1): docker: Error response from daemon: No such container: c")
+        with mock.patch.object(chaos, "run_cmd", side_effect=gone):
+            with self.assertRaisesRegex(RuntimeError, "No such container"):
+                chaos.run_undo([{"cmd": ["docker", "start", "c"]}])
+            chaos.run_undo([{"cmd": ["docker", "unpause", "c"]}])
+            self.leave(steps=[{"undo": [{"cmd": ["docker", "start", "c"]}], "description": "d"}])
+            self.assertEqual(run(chaos.main, ["cleanup"])[0], 0)
+        self.assertEqual(self.pending(), [])
 
     def test_command_of_a_deleted_folder_does_not_run_somewhere_else(self):
         flag = os.path.join(self.tmp, "ran")
