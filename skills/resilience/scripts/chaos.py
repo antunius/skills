@@ -36,12 +36,14 @@ target without permission), error while injecting/loading or failure to undo (en
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -52,7 +54,7 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -324,67 +326,330 @@ URL_IN_COMMAND = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"`\\|;<>)]+")
 HOST_FLAGS = (
     re.compile(r"\b(?:psql|pg_\w+|mysql\w*|mariadb|redis-cli|mongosh?)\b[^|;&]*?\s(?:-h\s*|--host[=\s]\s*)([^\s'\"|;&]+)"),
     re.compile(r"\b(?:kcat|kafkacat)\b[^|;&]*?\s-b\s*([^\s'\"|;&]+)"),
-    re.compile(r"\b(?:psql|pg_\w+)\s(?:[^|;&'\"]|'[^']*'|\"[^\"]*\")*?['\"]?(?:\w+=[^\s'\"]+\s+)*\bhost(?:addr)?=([^\s'\"|;&]+)"),
-    re.compile(r"\bPGHOST(?:ADDR)?=['\"]?([^\s'\"|;&]+)"),
     re.compile(r"\s--(?:bootstrap-server|broker-list)[=\s]\s*([^\s'\"|;&]+)"),
 )
 
 
 # Clients that take the address as a plain argument: short options with a value, and long ones.
 CLIENTS = {
-    "curl": ("AbcCdDeEFhHKmoPQrtTuUwxXyYz", "output data data-raw data-binary data-urlencode data-ascii json header request user write-out "
-             "max-time connect-timeout retry retry-delay retry-max-time cookie cookie-jar form form-string upload-file user-agent "
-             "referer cacert capath cert key config resolve connect-to proxy interface url-query range limit-rate".split()),
-    "wget": ("aAeiloOPQRtTUwBD", "output-document output-file timeout tries header post-data post-file method body-data user "
-             "password user-agent directory-prefix wait execute".split()),
-    "nc": ("eIiOPpqsTVwXx", []), "ncat": ("eigGmopswx", []), "telnet": ("abeklnSX", []),
-    "ssh": ("bBcDeEFiIJlLmoOpPQRSwW", []),
+    "curl": ("AbcCdDeEFhHKmoPQrtTuUwxXyYz", frozenset(
+        "abstract-unix-socket alt-svc aws-sigv4 cacert capath cert cert-type ciphers config connect-timeout connect-to continue-at cookie "
+        "cookie-jar create-file-mode crlfile curves data data-ascii data-binary data-raw data-urlencode delegation dns-interface "
+        "dns-ipv4-addr dns-ipv6-addr dns-servers doh-url dump-header ech egd-file engine etag-compare etag-save expect100-timeout form "
+        "form-string ftp-account ftp-alternative-to-user ftp-method ftp-port ftp-ssl-ccc-mode happy-eyeballs-timeout-ms "
+        "haproxy-clientip header help hostpubmd5 hostpubsha256 hsts interface ip-tos ipfs-gateway json keepalive-cnt keepalive-time key "
+        "key-type krb libcurl limit-rate local-port login-options mail-auth mail-from mail-rcpt max-filesize max-redirs max-time "
+        "netrc-file noproxy oauth2-bearer output output-dir parallel-max pass pinnedpubkey proto proto-default proto-redir proxy-cacert "
+        "proxy-capath proxy-cert proxy-cert-type proxy-ciphers proxy-crlfile proxy-header proxy-key proxy-key-type proxy-pass "
+        "proxy-pinnedpubkey proxy-service-name proxy-tls13-ciphers proxy-tlsauthtype proxy-tlspassword proxy-tlsuser proxy-user pubkey "
+        "quote random-file range rate referer request request-target resolve retry retry-delay retry-max-time sasl-authzid service-name "
+        "socks5-gssapi-service speed-limit speed-time stderr telnet-option tftp-blksize time-cond tls-max tls13-ciphers tlsauthtype "
+        "tlspassword tlsuser trace trace-ascii trace-config unix-socket upload-file url-query user user-agent variable vlan-priority "
+        "write-out".split())),
+    "wget": ("aAeiloOPQRtTUwBD", frozenset(
+        "output-document output-file append-output timeout dns-timeout connect-timeout read-timeout tries header post-data post-file "
+        "method body-data body-file user password http-user http-password user-agent referer directory-prefix wait waitretry execute "
+        "input-file base level limit-rate quota accept reject load-cookies save-cookies ca-certificate certificate private-key".split())),
+    "nc": ("eIiOPpqsTVwXx", frozenset()), "ncat": ("eigGmopswx", frozenset()), "telnet": ("abeklnSX", frozenset()),
+    "ssh": ("bBcDeEFiIJlLmoOpPQRSwW", frozenset()),
 }
-REDIRECT = re.compile(r"[<>]")
+# Long options of curl whose value is a host it connects to (`-x` is `--proxy`).
+CONNECTS = frozenset("url proxy preproxy proxy1.0 socks4 socks4a socks5 socks5-hostname".split())
+# After these, `curl` or `ssh` is text, a package or a file, not a program that runs.
+ONLY_NAMES = frozenset("echo printf grep egrep fgrep rg which type whereis hash man for apk apt apt-get apt-mark dpkg yum dnf microdnf rpm "
+                       "brew npm pip pip3 pgrep pkill killall cat ls cp mv rm ln chmod touch mkdir tar".split())
+KEYWORDS = frozenset("if then elif else while until do ! {".split())
+WRAPPERS = frozenset("sudo doas env nohup setsid time exec command builtin timeout nice stdbuf xargs gosu su-exec".split())      # they run what follows
+SHELLS = frozenset("sh bash dash ash zsh ksh su".split())                      # they run the text after -c
+RUNS_TEXT = frozenset("eval watch trap ssh".split())                           # they run any text they get
+# How sure it is that a client found in a text is a program that runs. Only when sure does a name without a dot count as a host.
+QUOTED, INSIDE, RUNS = 0, 1, 2
 
 
-def _client_hosts(command: str, depth: int = 0) -> List[str]:
-    """Hosts of curl, wget, nc, ncat, telnet and ssh when the address has no scheme (`curl db.example.com/x`)."""
-    lexer = shlex.shlex(re.sub(r"[`\n]", " ; ", command), posix=True, punctuation_chars=True)
-    lexer.whitespace_split, lexer.commenters = True, ""
-    try:
-        tokens = list(lexer)
-    except ValueError:                 # quotes that do not close
-        tokens = command.split()
-    out: List[str] = []
-    client, positional, skip = "", False, False
-    for i, tok in enumerate(tokens):
-        if depth < 3 and re.search(r"\s", tok):              # sh -c "curl ...", "$(curl ...)"
-            out += _client_hosts(tok, depth + 1)
-        if skip:
-            skip = False
-        elif tok and not tok.strip("();<>|&"):
-            skip = bool(REDIRECT.search(tok))                # the next one is a file
-            client = client if skip else ""
-        elif os.path.basename(tok) in CLIENTS and not client:
-            client, positional = os.path.basename(tok), False
-        elif not client or (tok.isdigit() and REDIRECT.match(tokens[i + 1] if i + 1 < len(tokens) else "")):
-            continue                                         # `2>`
-        elif tok.startswith("--") and len(tok) > 2:
-            name, _, value = tok[2:].partition("=")
-            skip = not value and name in CLIENTS[client][1]
-            if name == "url" and value:
-                out += _bare_host(client, value)
-        elif tok.startswith("-") and len(tok) > 1:
-            at = next((k for k, ch in enumerate(tok[1:], 2) if ch in CLIENTS[client][0]), 0)
-            skip = at == len(tok)                            # the value is the next token
-        elif client in ("curl", "wget") or not positional:
-            positional = True                                # nc and ssh: the rest is the port or the remote command
-            out += _bare_host(client, tok)
+def _join_lines(command: str) -> str:
+    """A backslash at the end of a line joins it to the next one."""
+    return re.sub(r"(\\\\)|\\\r?\n", lambda m: m.group(1) or "", command)
+
+
+@functools.lru_cache(maxsize=4096)      # a quote that does not close would be looked for again at every level
+def _quote_end(text: str, at: int) -> int:
+    """Position of the quote that closes the one at `at`; -1 if none does."""
+    if text[at] == "'":
+        return text.find("'", at + 1)
+    i = at + 1
+    while i < len(text) and text[i] != '"':
+        i = _close(text, i + 2) + 1 if text.startswith("$(", i) else i + (2 if text[i] == "\\" else 1)
+    return i if i < len(text) else -1
+
+
+@functools.lru_cache(maxsize=4096)
+def _close(text: str, i: int, pair: str = "()") -> int:
+    """Position of what closes a `$(` or `${` whose content begins at `i`, without the ones between quotes; the end if nothing does."""
+    depth = 1
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            i += 1
+        elif ch == '"' or (ch == "'" and pair == "()"):
+            i = max(i, _quote_end(text, i))
+        elif ch in pair:
+            depth += 1 if ch == pair[0] else -1
+            if not depth:
+                return i
+        i += 1
+    return len(text)
+
+
+def _variable(body: str) -> str:
+    """Of `${name:-default}`, the default, which may have another one inside; of the others, only that it is a variable."""
+    m = re.match(r"\w+:?[-=+](.*)", body, re.DOTALL)
+    if not m:
+        return "$"
+    value = m.group(1)
+    at = value.find("${")
+    while at >= 0:
+        end = _close(value, at + 2, "{}")
+        inner = _variable(value[at + 2:end])
+        value = value[:at] + inner + value[end + 1:]
+        at = value.find("${", at + len(inner))
+    return value.strip("'\"") or "$"
+
+
+def _read_shell(text: str) -> Tuple[List[List[str]], List[str], List[Tuple[str, bool]]]:
+    """(simple commands, as words without quotes; commands inside `$(...)`, backticks and `<(...)`; heredocs and whether a shell
+    may run them). Not a full shell: it drops comments and file names, and a quote that does not close is plain text."""
+    commands: List[List[str]] = [[]]
+    inside: List[str] = []
+    heredocs: List[Tuple[str, bool]] = []
+    waiting: List[Tuple[str, int]] = []                      # (delimiter, first command of the line)
+    word: Optional[str] = None
+    to_file, line, i = "", 0, 0
+
+    def end_word() -> None:
+        nonlocal word, to_file
+        if word is not None:
+            if to_file == "<<":
+                waiting.append((word, line))
+            elif not to_file or re.search(r"\s", word):      # `bash <<< "curl ..."`
+                commands[-1].append(word)
+            word, to_file = None, ""
+
+    while i < len(text):
+        ch, two = text[i], text[i:i + 2]
+        if ch in " \t\r":
+            end_word()
+        elif ch == "\n":
+            end_word()
+            commands.append([])
+            for delimiter, first in waiting:
+                body = []
+                while i < len(text):
+                    end = text.find("\n", i + 1)
+                    row = text[i + 1:end if end >= 0 else len(text)]
+                    i = end if end >= 0 else len(text)
+                    if row.strip() == delimiter:
+                        break
+                    body.append(row)
+                heredocs.append(("\n".join(body), any(os.path.basename(w) in SHELLS | RUNS_TEXT for c in commands[first:] for w in c)))
+            waiting, line, to_file = [], len(commands) - 1, ""
+        elif ch == "#" and word is None:
+            end = text.find("\n", i)
+            i = end if end >= 0 else len(text)
+            continue
+        elif two in ("$(", "<(", ">("):
+            end = _close(text, i + 2)
+            inside.append(text[i + 2:end])
+            word, i = (word or "") + "$", end
+        elif ch == "`" and text.find("`", i + 1) > 0:
+            end = text.find("`", i + 1)
+            inside.append(text[i + 1:end])
+            word, i = (word or "") + "$", end
+        elif two == "${":
+            end = _close(text, i + 2, "{}")
+            word, i = (word or "") + _variable(text[i + 2:end]), end
+        elif two in ("$'", '$"') and _quote_end(text, i + 1) > 0:
+            pass                                             # the quote comes next
+        elif ch in "'\"" and _quote_end(text, i) > 0:
+            end = _quote_end(text, i)
+            body = text[i + 1:end]
+            if ch == '"':
+                body, more = _expand(body)
+                inside += more
+            word, i = (word or "") + body, end
+        elif ch == "\\" and i + 1 < len(text):
+            word, i = (word or "") + text[i + 1], i + 1
+        elif ch in "<>" or two == "&>":
+            if word is not None and word.isdigit():
+                word = None                                  # `2>`
+            end_word()
+            m = re.match(r"<<<|<<-?|&>>?|<>|[<>]&|>>|>\||[<>]", text[i:])
+            to_file = "<<" if m and m.group(0) in ("<<", "<<-") else "<"
+            i += len(m.group(0)) - 1 if m else 0
+        elif ch in ";&|()":
+            end_word()
+            to_file = ""
+            commands.append([])
+        else:
+            word = (word or "") + ch
+        i += 1
+    end_word()
+    return [c for c in commands if c], inside, heredocs
+
+
+def _expand(text: str) -> Tuple[str, List[str]]:
+    """What is between double quotes: (the text, with the defaults of its variables; the commands inside it)."""
+    out, inside, i = "", [], 0
+    while i < len(text):
+        if text.startswith("$(", i):
+            end = _close(text, i + 2)
+            inside.append(text[i + 2:end])
+            out, i = out + "$", end
+        elif text.startswith("${", i):
+            end = _close(text, i + 2, "{}")
+            out, i = out + _variable(text[i + 2:end]), end
+        elif text[i] == "`" and text.find("`", i + 1) > 0:
+            end = text.find("`", i + 1)
+            inside.append(text[i + 1:end])
+            out, i = out + "$", end
+        elif text[i] == "\\" and text[i + 1:i + 2] in ('"', "\\", "$", "`"):
+            out, i = out + text[i + 1], i + 1
+        else:
+            out += text[i]
+        i += 1
+    return out, inside
+
+
+def _shell_hosts(text: str, sure: int = RUNS, depth: int = 0) -> List[str]:
+    """Hosts of curl, wget, nc, ncat, telnet and ssh without a scheme (`curl db.example.com/x`), and of PGHOST= and `host=`."""
+    if depth > 8:
+        return []
+    commands, inside, heredocs = _read_shell(text)
+    out = [h for words in commands for h in _words_hosts(words, sure, depth)]
+    for body in inside:
+        out += _shell_hosts(body, sure, depth + 1)
+    for body, runs in heredocs:
+        out += _shell_hosts(body, sure if runs else QUOTED, depth + 1)
     return out
 
 
-def _bare_host(client: str, token: str) -> List[str]:
-    if "://" in token or "$" in token or re.search(r"\s", token):
-        return []                                            # URL_IN_COMMAND sees the first; the guard does not see variables
-    if client in ("curl", "wget") and not re.search(r"[.:/]", token):
-        return []                                            # `apk add curl jq`
-    host = _host_of(re.split(r"[/?#]", token, maxsplit=1)[0].rsplit("@", 1)[-1])
+def _words_hosts(words: List[str], sure: int, depth: int) -> List[str]:
+    out: List[str] = []
+    begun = wrapped = names = postgres = False               # begun: the program of this command was already found
+    runs = ""
+    for i, word in enumerate(words):
+        program, last = os.path.basename(word), words[i - 1] if i else ""
+        m = re.fullmatch(r"PGHOST(?:ADDR)?=(\S*)", word)
+        if m or postgres:
+            out += _postgres_hosts(m.group(1) if m else word, bool(m))
+        if re.search(r"\s", word):
+            is_command = runs in RUNS_TEXT or (runs in SHELLS and re.fullmatch(r"-\w*c", last))
+            out += _shell_hosts(word, sure if is_command else QUOTED, depth + 1)
+            value = re.sub(r"^(?:--?[\w-]+|\w+)=", "", word)  # `CMD="curl ..."`, `--entrypoint="curl ..."`
+            if value != word:
+                out += _shell_hosts(value, QUOTED, depth + 1)
+            continue
+        if program in CLIENTS and not names:
+            starts = not begun or wrapped or last in ("--", "-exec", "-execdir", "-ok")
+            found, rest = _client_hosts(program, words[i + 1:], min(sure, RUNS if starts else INSIDE))
+            return out + found + _words_hosts(rest, sure, depth)
+        if program in SHELLS or program in RUNS_TEXT:
+            runs = program
+        postgres = postgres or bool(re.fullmatch(r"psql|pg_\w+", program))
+        if begun or program in KEYWORDS or re.match(r"\w+=", word):
+            continue
+        if program == "command" and words[i + 1:i + 2] in (["-v"], ["-V"]):
+            begun = names = True
+        elif program in WRAPPERS:
+            wrapped = True
+        elif not (wrapped and word.startswith("-")):
+            begun = True
+            if last.startswith("-"):
+                wrapped = False                              # `sudo -u man curl`: it may be the value of the option
+            else:
+                names = program in ONLY_NAMES
+                wrapped = wrapped and not names
+    return out
+
+
+def _postgres_hosts(value: str, whole: bool) -> List[str]:
+    """Hosts of PGHOST (`whole`) or of a psql argument `host=... dbname=...`. One that is only a variable is not seen."""
+    if not whole:
+        value = re.sub(r"^(?:-d|--dbname=)", "", value)
+        if not re.match(r"\w+\s*=", value) or re.search(r"\s(?!\w+\s*=|=|\S+(?:\s+\w+\s*=|\s*$))", value):
+            return []                                        # SQL, and not `key=value key=value`
+        hosts = re.findall(r"(?:^|\s)host(?:addr)?\s*=\s*'?([^\s']+)", value)
+    else:
+        hosts = [value.strip()]
+    return [_host_of(h) for v in hosts for h in v.split(",") if h and not re.fullmatch(r"(?:\$\w*)+(?::.*)?", h)]
+
+
+def _client_hosts(client: str, words: List[str], sure: int) -> Tuple[List[str], List[str]]:
+    """(hosts that the client connects to, words that are another command)."""
+    out: List[str] = []
+    short, long = CLIENTS[client]
+    single = client not in ("curl", "wget")                  # nc and ssh: after the host comes the port or the remote command
+    option = ""                                              # the one whose value comes next
+    for i, word in enumerate(words):
+        if word == ";":                                      # `find -exec curl ... \;`
+            return out, words[i + 1:]
+        if re.search(r"\s", word) and option not in CONNECTS:
+            out += _shell_hosts(word, QUOTED, 1)
+        if option:
+            out += _option_hosts(option, word) if client == "curl" else []
+            option = ""
+        elif word.startswith("--") and len(word) > 2:
+            name, _, value = word[2:].partition("=")
+            if client == "ncat" and name == "listen":
+                return out, []
+            if value:
+                out += _option_hosts(name, value) if client == "curl" else []
+            elif name in long or (client == "curl" and name in CONNECTS):
+                option = name
+        elif word.startswith("-") and len(word) > 1:
+            at = next((k for k, ch in enumerate(word[1:], 2) if ch in short), 0)
+            if client in ("nc", "ncat") and "l" in word[1:at - 1 if at else None]:
+                return out, []                               # it listens: what follows is a port of this machine
+            name = "proxy" if client == "curl" and at and word[at - 1] == "x" else "-"
+            if at == len(word):
+                option = name
+            elif at:
+                out += _option_hosts(name, word[at:])
+        else:
+            host = _bare_host(word, sure)
+            out += host
+            if single and client == "ssh" and (host or sure == RUNS or "$" in word or _local_host(_host_of(word))):
+                rest = words[i + 1:]
+                if len(rest) == 1 and re.search(r"\s", rest[0]):
+                    return out + _shell_hosts(rest[0], sure, 1), []
+                return out, rest
+            if single:
+                return out, [] if host or sure == RUNS else words[i:]
+            if sure == QUOTED and not host and "$" not in word and "://" not in word:
+                return out, []                               # prose: "curl failed, see ..."
+    return out, []
+
+
+def _option_hosts(name: str, value: str) -> List[str]:
+    """Hosts in the value of an option of curl."""
+    part = r"(?:\[[^\]]*\]|[^:]*)"
+    if name == "connect-to":                                 # HOST1:PORT1:HOST2:PORT2
+        m = re.match(rf"{part}:[^:]*:({part})", value)
+        return _bare_host(m.group(1), RUNS) if m and m.group(1) else []
+    if name == "resolve":                                    # [+]HOST:PORT:ADDRESS[,ADDRESS]
+        m = re.match(rf"\+?{part}:[^:]*:(.+)", value)
+        return [h.strip("[]") for h in m.group(1).split(",") if h and "$" not in h] if m else []
+    return _bare_host(value, RUNS) if name in CONNECTS else []
+
+
+def _bare_host(word: str, sure: int) -> List[str]:
+    if "://" in word or re.search(r"\s", word) or re.fullmatch(r"\{\w*\}", word):
+        return []                                            # URL_IN_COMMAND sees the first; `{}` is filled in by xargs
+    address = re.split(r"[/?#]", word, maxsplit=1)[0]
+    if "$" in address:
+        return []                                            # the guard does not see variables
+    if sure < RUNS and not re.search(r"\w\.\w|:\d|@\w|\[", address) and not re.match(r"[\w-]+/", word):
+        return []                                            # `docker stop curl app`, "curl failed"
+    host = _host_of(address.rsplit("@", 1)[-1])
     return [host] if host.strip(".-") else []
 
 
@@ -464,9 +729,13 @@ def command_hosts(command: str) -> List[str]:
 
     In `docker exec` and `docker run`, a name without a dot is another container of the compose network.
     """
+    command = _join_lines(command)
     found = [h for m in URL_IN_COMMAND.findall(command) for h in _authority_hosts(m)]
     found += [_host_of(h) for rx in HOST_FLAGS for m in rx.findall(command) for h in m.split(",") if h]
-    found += _client_hosts(command)
+    try:
+        found += _shell_hosts(command)
+    except RecursionError:
+        found.append("(too many quotes and parentheses to read)")      # what cannot be read may name a remote host
     in_container = re.search(r"\bdocker(?:-compose)?\s(?:[^|;&]*?\s)?(?:exec|run)\s", command)
     out: List[str] = []
     for h in found:
@@ -851,11 +1120,18 @@ class Step:
     injecting: bool = False            # the call that turns the fault on has not come back yet
 
 
-NOTHING_TO_UNDO = re.compile(r"is not paused|No such container", re.IGNORECASE)      # answers of docker
+def nothing_to_undo(cmd: List[str], error: str, leftover: bool) -> bool:
+    """True if docker's answer means that the fault is not there. In a run that has just taken a container down, one that no
+    longer exists is an app that will not come back; in what an earlier run left, it is an environment that was recreated."""
+    if re.search(r"is not paused", error, re.IGNORECASE):
+        return True
+    return bool(re.search(r"No such container", error, re.IGNORECASE)) and (leftover or cmd[:2] != ["docker", "start"])
 
 
-def run_undo(actions: List[Dict[str, Any]]) -> None:
-    """Tries every action; raises RuntimeError with the ones that failed. Something already deleted counts as undone."""
+def run_undo(actions: List[Dict[str, Any]], leftover: bool = False) -> None:
+    """Tries every action; raises RuntimeError with the ones that failed. Something already deleted counts as undone.
+
+    `leftover`: the fault was left by an earlier run (`cleanup`)."""
     errors = []
     for a in actions:
         try:
@@ -869,8 +1145,8 @@ def run_undo(actions: List[Dict[str, Any]]) -> None:
             else:
                 run_cmd(a["cmd"])
         except Exception as exc:  # noqa: BLE001 - tries them all
-            if "cmd" in a and NOTHING_TO_UNDO.search(str(exc)):
-                continue               # the environment was recreated or deleted, or the fault never went in
+            if "cmd" in a and nothing_to_undo(a["cmd"], str(exc), leftover):
+                continue
             errors.append(f"{type(exc).__name__}: {exc}")
     if errors:
         raise RuntimeError("; ".join(errors))
@@ -1143,6 +1419,16 @@ def expectation(inv: Dict[str, Any]) -> str:
     return " and ".join(parts)
 
 
+def wiremock_journal(url: Any, seen: FrozenSet[str] = frozenset()) -> List[Dict[str, Any]]:
+    """The calls in WireMock's journal, without the ones in `seen`. By id: a total says nothing if the journal was cleared."""
+    data = json.loads(http_ok("GET", str(url).rstrip("/") + "/__admin/requests").decode("utf-8"))
+    return [ev for ev in data.get("requests") or [] if ev.get("id") not in seen]
+
+
+def call_ids(events: List[Dict[str, Any]]) -> FrozenSet[str]:
+    return frozenset(str(ev["id"]) for ev in events if ev.get("id"))
+
+
 def wiremock_effects(spec: Dict[str, Any], journal: Dict[str, Any]) -> int:
     """How many times the partner applied the call, from WireMock's journal. Pure function.
 
@@ -1172,12 +1458,10 @@ def wiremock_effects(spec: Dict[str, Any], journal: Dict[str, Any]) -> int:
     return count + len(keys)
 
 
-def stub_hits(f: Dict[str, Any], step: Step) -> int:
-    """How many calls in WireMock's journal were answered by the stubs of the fault."""
-    base = str(f["url"]).rstrip("/")
+def stub_hits(f: Dict[str, Any], step: Step, seen: FrozenSet[str]) -> int:
+    """How many calls in WireMock's journal, besides the ones in `seen`, were answered by the stubs of the fault."""
     ids = {a["http"][1].rsplit("/", 1)[1] for a in step.undo if a["http"][0] == "DELETE"}
-    journal = json.loads(http_ok("GET", f"{base}/__admin/requests").decode("utf-8"))
-    return sum(1 for ev in journal.get("requests") or [] if (ev.get("stubMapping") or {}).get("id") in ids)
+    return sum(1 for ev in wiremock_journal(f["url"], seen) if (ev.get("stubMapping") or {}).get("id") in ids)
 
 
 def proves_stub(f: Dict[str, Any], scn: Dict[str, Any]) -> bool:
@@ -1185,15 +1469,14 @@ def proves_stub(f: Dict[str, Any], scn: Dict[str, Any]) -> bool:
     return f.get("type") == "wiremock" and not f.get("no_fault_check") and not scn.get("no_fault_check")
 
 
-def check_stub_hits(f: Dict[str, Any], step: Step, before: Optional[int], idx: int) -> Dict[str, Any]:
-    """Automatic fault_check of a wiremock fault. `before`: what the journal already had, from another run of the same stub."""
+def check_stub_hits(f: Dict[str, Any], step: Step, before: Optional[FrozenSet[str]], idx: int) -> Dict[str, Any]:
+    """Automatic fault_check of a wiremock fault. `before`: the calls that the journal already had."""
     res: Dict[str, Any] = {"name": f"fault {idx + 1} (wiremock) answered calls of the app", "check": "WireMock journal",
                            "expected": ">= 1", "value": None, "ok": False, "error": ""}
     try:
         if before is None:
             raise RuntimeError("the journal could not be read before the fault")
-        now = stub_hits(f, step)
-        res["value"] = now - before if now >= before else now          # fewer: something cleared the journal
+        res["value"] = stub_hits(f, step, before)
         res["ok"] = res["value"] >= 1
     except Exception as exc:  # noqa: BLE001
         res["error"] = f"{type(exc).__name__}: {exc}"
@@ -1218,6 +1501,11 @@ def read_symptom(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             return {"timer": read_timer(str(c["timer"]))}
         except Exception as exc:  # noqa: BLE001
             return {"error": f"before the fault: {type(exc).__name__}: {exc}"}
+    if c.get("wiremock") and c.get("since_fault") and not c.get("holds_before"):
+        try:
+            return {"error": "", "seen": call_ids(wiremock_journal(c["wiremock"]["url"]))}
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"{type(exc).__name__}: {exc}"}
     return None if c.get("holds_before") else check_invariant(c)
 
 
@@ -1247,12 +1535,15 @@ def check_symptom(c: Dict[str, Any], before: Optional[Dict[str, Any]]) -> Dict[s
     """A fault_check with the fault on. A symptom that was already there before the fault, from an earlier run, proves nothing."""
     if c.get("timer"):
         return average_since(c, before or {})
-    res = check_invariant(c)
+    seen = (before or {}).get("seen")
+    res = check_invariant(c, seen or frozenset())
     if before is None or res["error"]:
         return res
     if before["error"] and not (c.get("http") and NO_METRIC in before["error"]):
         res["ok"], res["error"] = False, (f"could not be read before the fault ({before['error']}), so there is nothing to compare "
                                           "with; use holds_before if it can only be read with the fault on")
+        return res
+    if seen is not None:                              # only the calls made since then were counted
         return res
     if c.get("since_fault"):
         old = before["value"] or 0                    # a metric that did not exist yet counts as 0
@@ -1288,12 +1579,38 @@ def healthy_status(scn: Dict[str, Any]) -> Optional[List[int]]:
     return steady.get("expect_status", under_fault.get("expect_status"))
 
 
-# A check over http that fails like this is the service still down, not a mistake in the check.
+# A check over http that fails like this is the service still down, if it answered before the fault.
 NO_ANSWER = re.compile(r"^(?:URLError|TimeoutError|timeout|Connection\w*Error|RemoteDisconnected|IncompleteRead|BadStatusLine)\b|→ HTTP 5\d\d\b")
 
 
-def measure_recovery(scn: Dict[str, Any], load: Optional[Dict[str, Any]], undone_at: float) -> Dict[str, Any]:
-    """Repeats load + checks until all is well at once or within_s runs out. after_s: when the good round began."""
+def nobody_there(url: str) -> bool:
+    """True if nothing listens at the address or its host does not exist. Any answer, even a 503, or a slow one, is somebody."""
+    try:
+        http_call("GET", url)
+    except urllib.error.URLError as exc:
+        return isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror))
+    except Exception:  # noqa: BLE001 - it was there
+        pass
+    return False
+
+
+def silent_checks(scn: Dict[str, Any]) -> List[bool]:
+    """Which checks of the recovery have nobody at their address already before the fault: a wrong address, not the service down."""
+    out = []
+    for c in (scn.get("recovery") or {}).get("checks") or []:
+        method, url = _split_http(c["http"]) if c.get("http") else ("", "")
+        silent = method in ("GET", "HEAD") and nobody_there(url)                    # a POST would change something
+        if silent:
+            time.sleep(1)                                                             # it may be restarting
+            silent = nobody_there(url)
+        out.append(silent)
+    return out
+
+
+def measure_recovery(scn: Dict[str, Any], load: Optional[Dict[str, Any]], undone_at: float, silent: List[bool]) -> Dict[str, Any]:
+    """Repeats load + checks until all is well at once or within_s runs out. after_s: when the good round began.
+
+    `silent`: the checks that got no answer before the fault either."""
     rec = scn["recovery"]
     within, limits = float(rec["within_s"]), recovery_limits(scn)
     status = rec.get("expect_status", healthy_status(scn))
@@ -1313,8 +1630,11 @@ def measure_recovery(scn: Dict[str, Any], load: Optional[Dict[str, Any]], undone
             out["problems"] = _stats_ok(stats, limits)
         if not out["problems"]:
             out["checks"] = [check_invariant(c) for c in rec.get("checks") or []]
-            for spec, c in zip(rec.get("checks") or [], out["checks"]):
-                if c["error"] and spec.get("http") and NO_ANSWER.search(c["error"]):
+            for spec, c, mute in zip(rec.get("checks") or [], out["checks"], silent):
+                if c["error"] and mute:
+                    out["problems"].append(f"recovery check '{c['name']}' not verified: {c['error']} (it did not answer before the "
+                                           "fault either: check its address)")
+                elif c["error"] and spec.get("http") and NO_ANSWER.search(c["error"]):
                     out["problems"].append(f"'{c['name']}': the service did not answer ({c['error']})")
                 elif c["error"]:
                     out["problems"].append(f"recovery check '{c['name']}' not verified: {c['error']}")
@@ -1341,16 +1661,15 @@ def invariant_command(inv: Dict[str, Any]) -> str:
     return str(inv.get("command"))
 
 
-def check_invariant(inv: Dict[str, Any]) -> Dict[str, Any]:
-    """Runs an invariant: {name, value, expected, ok, error}."""
+def check_invariant(inv: Dict[str, Any], seen: FrozenSet[str] = frozenset()) -> Dict[str, Any]:
+    """Runs an invariant: {name, value, expected, ok, error}. `seen`: calls in WireMock's journal that do not count."""
     res: Dict[str, Any] = {"name": inv.get("name"), "check": invariant_command(inv), "expected": expectation(inv),
                            "value": None, "ok": False, "error": ""}
     try:
         if inv.get("sql"):
             raw = run_cmd(["psql", str(inv["dsn"]), "-tAc", str(inv["sql"])], timeout=60).strip()
         elif inv.get("wiremock"):
-            url = str(inv["wiremock"]["url"]).rstrip("/") + "/__admin/requests"
-            raw = str(wiremock_effects(inv["wiremock"], json.loads(http_ok("GET", url).decode("utf-8"))))
+            raw = str(wiremock_effects(inv["wiremock"], {"requests": wiremock_journal(inv["wiremock"]["url"], seen)}))
         elif inv.get("http"):
             method, url = _split_http(inv["http"])
             raw_bytes = http_ok(method, url)
@@ -1592,6 +1911,7 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace, signals: Optiona
             rep.duration_s = round(time.perf_counter() - t0, 3)
             return rep
 
+    silent = silent_checks(scn)        # first: these calls may go through the app and raise what a fault_check counts
     symptoms = [read_symptom(c) for c in scn.get("fault_check") or []]
 
     # 2–4. inject, load, undo
@@ -1603,7 +1923,7 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace, signals: Optiona
     closed = False                     # from here on a late `during` fault undoes itself
     during_errors: List[str] = []
     threads: List[threading.Thread] = []
-    stubs: List[Tuple[int, Dict[str, Any], Step, Optional[int]]] = []
+    stubs: List[Tuple[int, Dict[str, Any], Step, Optional[FrozenSet[str]]]] = []
     interrupted = False
     error: Optional[str] = None
 
@@ -1625,7 +1945,7 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace, signals: Optiona
                  "undo": step.undo_description or "(no undo)", "undo_ok": None}
         if proves_stub(f, scn):
             try:
-                before: Optional[int] = stub_hits(f, step)
+                before: Optional[FrozenSet[str]] = call_ids(wiremock_journal(f["url"]))
             except Exception:  # noqa: BLE001 - shows up as a fault that was not proven
                 before = None
             stubs.append((i, f, step, before))
@@ -1702,7 +2022,7 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace, signals: Optiona
     if scn.get("recovery") and not error and not rep.undo_failures:
         again = recovery_load(scn, opts.no_load)
         if again or scn["recovery"].get("checks"):
-            rep.recovery = measure_recovery(scn, again, undone_at)
+            rep.recovery = measure_recovery(scn, again, undone_at, silent)
 
     rep.reasons.extend(during_errors)
     # 6. invariants (after undoing)
@@ -1950,7 +2270,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             try:
                 if lost and any("shell" in a for a in x["undo"]):
                     raise RuntimeError(lost)
-                run_undo(x["undo"])
+                run_undo(x["undo"], leftover=True)
                 print(f"{label}: undone: {x['description']}")
             except Exception as exc:  # noqa: BLE001 - keeps undoing
                 failed.insert(0, x)

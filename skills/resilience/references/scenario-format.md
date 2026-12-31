@@ -39,7 +39,7 @@ Optional in all: `when: before` (default) or `during`, with `delay_s`. Undone at
 
 A proxy the app does not go through accepts the failure, nothing happens and everything passes. The check reads a symptom **in the app**, never the injector:
 
-It is also read right before the failure: if it already holds, it was left by an earlier run and the result is `INCONCLUSIVE`. `since_fault: true` counts only what a counter grew (`measurements.0.value`). `timer: <url>` reads a timer of the Actuator and gives the average duration, in seconds, of the calls made since the failure went in (0 if there were none); prefer it to `MAX`, which a cold start or an earlier run also raises. `holds_before: true` skips the reading before the failure: for a check that is true before by nature, such as "nothing was applied", that waits for something, or that can only be read with the failure on. If the reading before fails for another reason than a metric that does not exist yet (404), the failure is not proven.
+It is also read right before the failure: if it already holds, it was left by an earlier run and the result is `INCONCLUSIVE`. `since_fault: true` counts only what a counter grew (`measurements.0.value`) or, with `wiremock`, the calls that were not in the journal yet. `timer: <url>` reads a timer of the Actuator and gives the average duration, in seconds, of the calls made since the failure went in (0 if there were none); prefer it to `MAX`, which a cold start or an earlier run also raises. `holds_before: true` skips the reading before the failure: for a check that is true before by nature, such as "nothing was applied", that waits for something, or that can only be read with the failure on. If the reading before fails for another reason than a metric that does not exist yet (404), the failure is not proven.
 
 | Failure | Symptom |
 |---|---|
@@ -60,11 +60,11 @@ recovery:
     - {name: circuit closed, http: "GET http://localhost:8080/actuator/metrics/resilience4j.circuitbreaker.state?tag=name:shipping&tag=state:closed", json_path: measurements.0.value, expect: 1}
 ```
 
-As soon as the failure is undone, repeats the load and the checks until everything is right in the same round; the report says after how many seconds. Out of time: `REFUTED`. The limits (`max_error_rate`, `max_p99_ms`, `expect_status`) come from `steady_state` unless given here. It runs **before** the invariants, and what it creates is counted by them: with a POST, PUT or PATCH load, `recovery.load` is required, so that this is a choice. A fallback answers 200 with the circuit open: only a check sees that it never closes.
+As soon as the failure is undone, repeats the load and the checks until everything is right in the same round; the report says after how many seconds. Out of time: `REFUTED`. The limits (`max_error_rate`, `max_p99_ms`, `expect_status`) come from `steady_state` unless given here. It runs **before** the invariants, and what it creates is counted by them: with a POST, PUT or PATCH load, `recovery.load` is required, so that this is a choice. A fallback answers 200 with the circuit open: only a check sees that it never closes. The checks over http are also called before the failure: one with nobody at its address even then (connection refused, unknown host) has a wrong address, and the result is `INCONCLUSIVE`, not `REFUTED`.
 
 ## Local only
 
-In `L1` and `L2` nothing runs if an address is outside this machine: URLs, the `dsn` of `sql`, the `broker` of `kcat` and the hosts named in commands. For commands it is a **heuristic**: it reads URLs, the host options of `psql`, `mysql`, `redis-cli`, `kcat` and the Kafka tools, `host=` and `PGHOST=`, and the address given to `curl`, `wget`, `nc`, `telnet` and `ssh`. It does not see a host inside a script, a configuration file or a variable, nor a remote `DOCKER_HOST`. Read the commands in `scenario run --dry-run` before the first run.
+In `L1` and `L2` nothing runs if an address is outside this machine: URLs, the `dsn` of `sql`, the `broker` of `kcat` and the hosts named in commands. For commands it is a **heuristic**: it reads URLs, the host options of `psql`, `mysql`, `redis-cli`, `kcat` and the Kafka tools, `host=` and `PGHOST=`, and the address given to `curl`, `wget`, `nc`, `telnet` and `ssh`. It does not see a host inside a script, a configuration file or a variable (of `${DB:-localhost}` it reads the default), nor a remote `DOCKER_HOST`. Read the commands in `scenario run --dry-run` before the first run.
 
 ## `invariants`
 

@@ -214,12 +214,13 @@ class ProofBetweenScenariosTest(unittest.TestCase):
         store = {"kind": "http", "wiremock": "http://localhost:1", "path": "/charges"}
         step = {"name": "charge", "store": "pay", "effect": {"command": "echo {key}"}}
         _, checks = flow_plan.step_fault({"stores": {"pay": store}}, step, "unavailable", "k")
-        hit = {"request": {"method": "POST", "url": "/charges"}, "stubMapping": {"name": "chaos-fault-unavailable"}}
-        for more, proven in (([hit], True), ([], False)):
-            journal = [hit]
+        old, new = ({"id": i, "request": {"method": "POST", "url": "/charges"}, "stubMapping": {"name": "chaos-fault-unavailable"}}
+                    for i in ("old", "new"))
+        for kept, more, proven in (([old], [new], True), ([old], [], False), ([], [new], True), ([], [], False)):     # [] = cleared
+            journal = [old]
             with mock.patch.object(chaos, "http_ok", side_effect=lambda *a, **k: json.dumps({"requests": journal}).encode()):
                 before = chaos.read_symptom(checks[0])
-                journal = journal + more
+                journal = kept + more
                 self.assertEqual(chaos.check_symptom(checks[0], before)["ok"], proven)
 
     def test_undo_of_a_refused_topic_accepts_that_it_is_already_undone(self):
@@ -245,7 +246,7 @@ class VerdictTest(unittest.TestCase):
         scn.update(extra)
         self.assertEqual(chaos.validate(scn), [])
 
-        def check(inv):
+        def check(inv, _seen=frozenset()):
             v = values.get(inv["name"], 0)
             err = "boom" if v is None else ""
             return {"name": inv["name"], "check": "x", "expected": chaos.expectation(inv), "value": v,
