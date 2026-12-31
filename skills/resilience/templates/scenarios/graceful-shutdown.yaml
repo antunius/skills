@@ -43,6 +43,7 @@ load:
 fault_check:
   - name: the app shut down (waits for it to finish the requests in flight)
     command: "for i in $(seq 45); do if [ \"$(docker inspect -f '{{.State.Running}}' chaos-app)\" = false ]; then echo 1; exit; fi; sleep 1; done; echo 0"   # ADJUST: container
+    holds_before: true                             # it waits: read before the failure, it would only waste 45 s
     expect: 1
 assertions:
   max_error_rate: 0

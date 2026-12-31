@@ -1528,6 +1528,26 @@ class TestGuard(unittest.TestCase):
             self.assertTrue(chaos.guard(dict(base, invariants=[dict(db, dsn="dbname=app")]), False))
             self.assertEqual(chaos.guard(dict(base, invariants=[dict(db, dsn="postgresql://localhost/app")]), False), [])
 
+    def test_commands_that_name_a_remote_host_without_a_url(self):
+        h = "prod.example.com"
+        for cmd in (f"psql 'host={h} dbname=a' -c 'delete from t'", f"psql -U a \"dbname=a host={h}\"", f"PGHOST={h} psql -c x",
+                    f"curl {h}/x", f"curl -sfX POST -d a=b {h}:8080/x", f"curl -o out.json --max-time 5 https://localhost/x {h}/y",
+                    f"wget -qO- {h}/x", f"nc -z -w 2 {h} 5432", f"ssh -p 22 user@{h} reboot", f"sh -c 'sleep 1; curl {h}/x'",
+                    f"n=\"$(curl -s {h}/x)\"", f"n=`curl {h}/x`", f"true && curl {h}/x 2>/dev/null", f"docker exec app curl {h}/x",
+                    f"docker compose -f a.yaml exec app psql -h {h}"):
+            self.assertEqual(chaos.command_hosts(cmd), [h], cmd)
+        for cmd in ("curl -s localhost:8080/x", "curl -s -o out.json -w '%{http_code}' localhost:8080/a.b", "curl -sf localhost/x 2>/dev/null > out.txt",
+                    "curl -H 'Host: a.example.com' 127.0.0.1:80/x", "curl \"$BASE/x\"", "nc -z localhost 5432", "apk add curl jq",
+                    "docker compose -f resilience/docker-compose.yaml exec -T kafka kafka-topics --bootstrap-server kafka:9092 --list",
+                    "docker-compose exec app curl wiremock:8080/x", "docker compose --project-directory r exec redis redis-cli -h redis ping",
+                    "psql -h localhost -c \"select 1 from t where host='a.example.com'\"", "curl -s localhost:1/x | grep -c a.b", "echo 'it"):
+            self.assertEqual(chaos.command_hosts(cmd), [], cmd)
+
+    def test_templates_name_no_remote_host(self):
+        folder = os.path.join(os.path.dirname(SCRIPTS), "templates", "scenarios")
+        for name in sorted(n for n in os.listdir(folder) if n.endswith(".yaml")):
+            self.assertEqual(chaos.guard(chaos.load_scenario(os.path.join(folder, name)), False), [], name)
+
     def test_host_that_is_only_text_in_a_command(self):
         scn = {"maturity": "L2", "target": "http://localhost:8080", "command_hosts_ok": ["partner.example.com"],
                "faults": [{"type": "command", "run": "curl http://localhost:1 -d 'https://partner.example.com/cb'"}]}
@@ -2017,6 +2037,36 @@ class TestProofOfFault(ChaosRunBase):
         code, rep = self.wiremock()
         self.assertEqual((code, rep["verdict"]), (2, "inconclusive"))
 
+    def test_reading_that_failed_before_the_fault_proves_nothing(self):
+        def result(error, **extra):
+            check = dict({"name": "c", "expect_min": 1}, **extra)
+            readings = [{"value": None, "ok": False, "error": error}, {"value": 500, "ok": True, "error": ""}]
+            with mock.patch.object(chaos, "check_invariant", side_effect=readings):
+                return chaos.check_symptom(check, chaos.read_symptom(check))
+        http = {"http": "GET http://localhost:1/m"}
+        with mock.patch.object(chaos, "http_call", return_value=(404, b"")):         # the real text, of a metric that does not exist
+            missing = chaos.check_invariant(dict(http, name="c", expect_min=1))["error"]
+        for extra in ({}, {"since_fault": True}):
+            self.assertFalse(result("TimeoutError: timed out", **http, **extra)["ok"])
+            self.assertIn("could not be read before", result("RuntimeError: x → HTTP 500", **http, **extra)["error"])
+            self.assertFalse(result("RuntimeError: command failed (1): x", command="x", **extra)["ok"])
+            self.assertTrue(result(missing, **http, **extra)["ok"])
+
+    def test_stub_is_proven_even_with_a_fault_check_of_another_fault(self):
+        def go(extra=""):
+            path = self.scenario('hypothesis: "error < 1%"\nabort: {max_error_rate: 0.5}\n'
+                                 "faults:\n  - type: wiremock\n    url: {WM}\n    mapping: {request: {method: POST}, response: {status: 503}}\n" + extra +
+                                 "fault_check: [{name: other, command: echo 1, expect: 1, holds_before: true}]\n"
+                                 "load: {method: GET, path: /shipping, requests: 2, concurrency: 1}\nassertions: {max_error_rate: 0.01}\n", proof=True)
+            code, out = self.run_scn(path, "--format", "json")
+            return code, json.loads(out)
+        self.assertEqual(go()[0], 2)
+        code, rep = go('    no_fault_check: "the circuit may be open"\n')
+        self.assertEqual(code, 0, rep["reasons"])
+        self.assertIn("fault 1 not proven, on purpose: the circuit may be open", rep["reasons"])
+        self.wm.answer_with_new_stub = True
+        self.assertEqual(go()[0], 0)
+
     def test_reason_goes_to_the_report(self):
         path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
                              "load: {method: GET, path: /shipping, requests: 2, concurrency: 2}\n"
@@ -2062,6 +2112,13 @@ class TestRecovery(ChaosRunBase):
         code, rep = self.recover("{within_s: 0.1, checks: [{name: c, command: \"exit 3\", expect: 1}]}")
         self.assertEqual(code, 1)
         self.assertTrue(any("not verified:" in r for r in rep["reasons"]))          # test.sh turns it into INCONCLUSIVE
+
+    def test_service_that_stays_down_is_not_a_mistake_in_the_check(self):
+        for check, down in (("http: \"GET http://127.0.0.1:1/health\"", True), ("http: \"GET {SVC}/always500\"", True),
+                            ("http: \"GET {SVC}/nothing-here\"", False)):
+            _, rep = self.recover("{within_s: 0.1, checks: [{name: c, " + check + ", expect: 1}]}")
+            text = "; ".join(rep["recovery"]["problems"])
+            self.assertEqual(("did not answer" in text, "not verified:" in text), (down, not down), text)
 
     def test_load_of_the_recovery(self):
         scn = {"load": {"method": "POST", "path": "/a", "body": {"x": 1}, "requests": 500, "headers": {"A": "b"}},
@@ -2130,6 +2187,54 @@ class TestInterruption(ChaosRunBase):
         self.assertEqual((self.tp.active(), self.pending()), ([], []))
         self.assertEqual(self.run_scn(path)[0], 0)
         self.assertIn("nothing to undo", run(chaos.main, ["cleanup"])[1])
+
+    def leave(self, **data: Any) -> str:
+        path = os.path.join(self.state, "a.json")
+        chaos.write_pending(path, dict({"scenario": "s", "pid": 2 ** 22 + 1, "cwd": self.tmp, "started_at": "2020"}, **data))
+        return path
+
+    def test_pid_taken_by_another_process_does_not_hide_the_faults(self):
+        step = {"undo": [{"shell": "true"}], "description": "d"}
+        me = chaos.process_start(os.getpid())
+        self.assertTrue(me)
+        self.assertEqual(me, chaos.process_start(os.getpid()))
+        for process, alive in ((me, True), ("another start", False), (None, True)):
+            self.leave(pid=os.getpid(), process=process, steps=[step])
+            self.assertEqual(chaos.pending_runs()[0][1]["alive"], alive)
+        self.leave(pid=os.getpid(), process="another start", steps=[step])
+        self.assertEqual(run(chaos.main, ["cleanup"])[0], 0)
+        self.assertEqual(self.pending(), [])
+
+    def test_another_run_in_progress_gives_a_warning(self):
+        self.leave(pid=os.getpid(), steps=[{"undo": [{"shell": "true"}], "description": "d"}])
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.9}\n'
+                             "load: {method: GET, path: /shipping, requests: 1, concurrency: 1}\nassertions: {max_p99_ms: 2000}\n")
+        code, _, err = run(chaos.main, ["scenario", "run", path])
+        self.assertEqual(code, 0)
+        self.assertIn("'s' (2020", err)
+
+    def test_docker_undo_with_nothing_left_to_undo(self):
+        def answer(text):
+            return mock.patch.object(chaos, "run_cmd", side_effect=RuntimeError(f"command failed (1): docker unpause c: {text}"))
+        step = {"undo": [{"cmd": ["docker", "unpause", "c"]}], "description": "d"}
+        for text, code in (("Error response from daemon: Container abc is not paused", 0), ("Error response from daemon: No such container: c", 0),
+                           ("Cannot connect to the Docker daemon", 2)):
+            self.leave(steps=[step])
+            with answer(text):
+                self.assertEqual(run(chaos.main, ["cleanup"])[0], code, text)
+            self.assertEqual(len(self.pending()), 1 if code else 0)
+
+    def test_command_of_a_deleted_folder_does_not_run_somewhere_else(self):
+        flag = os.path.join(self.tmp, "ran")
+        steps = [{"undo": [{"shell": f"touch {shlex.quote(flag)}"}], "description": "shell"},
+                 {"undo": [{"http": ["DELETE", f"{self.tp.url}/proxies/shipping/toxics/x"]}], "description": "http"}]
+        self.leave(cwd=os.path.join(self.tmp, "deleted"), steps=steps)
+        code, out, err = run(chaos.main, ["cleanup"])
+        self.assertEqual(code, 2)
+        self.assertIn("run it by hand", err)
+        self.assertIn("undone: http", out)
+        self.assertFalse(os.path.exists(flag))
+        self.assertEqual([x["description"] for x in chaos.pending_runs()[0][1]["steps"]], ["shell"])
 
     def test_undo_that_failed_can_be_tried_again(self):
         self.tp.fail_delete = True

@@ -39,7 +39,7 @@ Optional in all: `when: before` (default) or `during`, with `delay_s`. Undone at
 
 A proxy the app does not go through accepts the failure, nothing happens and everything passes. The check reads a symptom **in the app**, never the injector:
 
-It is also read right before the failure: if it already holds, it was left by an earlier run and the result is `INCONCLUSIVE`. `since_fault: true` counts only what a counter grew (`measurements.0.value`). `timer: <url>` reads a timer of the Actuator and gives the average duration, in seconds, of the calls made since the failure went in (0 if there were none); prefer it to `MAX`, which a cold start or an earlier run also raises. `holds_before: true` is for a check that is true before by nature, such as "nothing was applied".
+It is also read right before the failure: if it already holds, it was left by an earlier run and the result is `INCONCLUSIVE`. `since_fault: true` counts only what a counter grew (`measurements.0.value`). `timer: <url>` reads a timer of the Actuator and gives the average duration, in seconds, of the calls made since the failure went in (0 if there were none); prefer it to `MAX`, which a cold start or an earlier run also raises. `holds_before: true` skips the reading before the failure: for a check that is true before by nature, such as "nothing was applied", that waits for something, or that can only be read with the failure on. If the reading before fails for another reason than a metric that does not exist yet (404), the failure is not proven.
 
 | Failure | Symptom |
 |---|---|
@@ -47,7 +47,7 @@ It is also read right before the failure: if it already holds, it was left by an
 | HTTP partner down | `http.client.requests` with `tag=outcome:UNKNOWN` (no answer: refused or timed out), `since_fault: true` |
 | database or Redis down | aggregate `/actuator/health` answers 503 (confirm that it answers 200 without the failure) |
 | slow database | `timer` of `hikaricp.connections.usage` |
-| `wiremock` | automatic: the runner counts in the journal the calls that the failure's stubs answered |
+| `wiremock` | automatic: the runner counts in the journal the calls that the failure's stubs answered, also when there is a `fault_check` for another failure. A stub that may not be called: `no_fault_check: <reason>` in that fault |
 | `docker`, `kafka-publish`, `command` | the action itself failed or not; add a check if it has to fall at a precise point |
 
 ## `recovery`
@@ -64,7 +64,7 @@ As soon as the failure is undone, repeats the load and the checks until everythi
 
 ## Local only
 
-In `L1` and `L2` nothing runs if an address is outside this machine: URLs, the `dsn` of `sql`, the `broker` of `kcat` and the hosts named in commands. For commands it is a **heuristic**: it reads URLs and the host options of `psql`, `mysql`, `redis-cli`, `kcat` and the Kafka tools, and does not see a host inside a script, a configuration file or a variable, nor a remote `DOCKER_HOST`. Read the commands in `scenario run --dry-run` before the first run.
+In `L1` and `L2` nothing runs if an address is outside this machine: URLs, the `dsn` of `sql`, the `broker` of `kcat` and the hosts named in commands. For commands it is a **heuristic**: it reads URLs, the host options of `psql`, `mysql`, `redis-cli`, `kcat` and the Kafka tools, `host=` and `PGHOST=`, and the address given to `curl`, `wget`, `nc`, `telnet` and `ssh`. It does not see a host inside a script, a configuration file or a variable, nor a remote `DOCKER_HOST`. Read the commands in `scenario run --dry-run` before the first run.
 
 ## `invariants`
 

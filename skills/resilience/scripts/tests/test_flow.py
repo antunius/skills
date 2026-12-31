@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 import copy
 import io
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -204,6 +206,31 @@ class WireMockEffectsTest(unittest.TestCase):
         key = {"idempotency-key": "a"}
         self.assertEqual(self.count(e(headers=key), e(headers=key)), 1)
         self.assertEqual(self.count(e(stub="chaos-fault-unavailable", status=503), e(), stub="chaos-fault-unavailable"), 1)
+
+
+class ProofBetweenScenariosTest(unittest.TestCase):
+    def test_scenarios_of_a_flow_do_not_spoil_the_proof_of_the_next(self):
+        """The journal is kept between scenarios: hits of an earlier one count neither for nor against."""
+        store = {"kind": "http", "wiremock": "http://localhost:1", "path": "/charges"}
+        step = {"name": "charge", "store": "pay", "effect": {"command": "echo {key}"}}
+        _, checks = flow_plan.step_fault({"stores": {"pay": store}}, step, "unavailable", "k")
+        hit = {"request": {"method": "POST", "url": "/charges"}, "stubMapping": {"name": "chaos-fault-unavailable"}}
+        for more, proven in (([hit], True), ([], False)):
+            journal = [hit]
+            with mock.patch.object(chaos, "http_ok", side_effect=lambda *a, **k: json.dumps({"requests": journal}).encode()):
+                before = chaos.read_symptom(checks[0])
+                journal = journal + more
+                self.assertEqual(chaos.check_symptom(checks[0], before)["ok"], proven)
+
+    def test_undo_of_a_refused_topic_accepts_that_it_is_already_undone(self):
+        run = flow_plan.refuse_topic({"container": "k"}, "t")["undo"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for text, code, ok in (("Invalid config(s): max.message.bytes", 1, True), ("Connection refused", 1, False), ("Completed", 0, True)):
+                with open(os.path.join(tmp, "docker"), "w", encoding="utf-8") as fh:
+                    fh.write(f"#!/bin/sh\necho '{text}'\nexit {code}\n")
+                os.chmod(os.path.join(tmp, "docker"), 0o755)
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+                self.assertEqual(subprocess.run(run, shell=True, env=env, capture_output=True).returncode == 0, ok, text)
 
 
 class VerdictTest(unittest.TestCase):
