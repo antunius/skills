@@ -29,6 +29,7 @@ faults:
     toxicity: 1.0
     attributes: {latency: 2000, jitter: 0}         # ADJUST: always greater than client_timeout_s
     # Alternative: toxic: timeout with attributes: {timeout: 0} (the response never reaches the client).
+no_fault_check: "the load itself goes through the proxy that is slow (target is its port)"
 load:
   method: POST
   path: /payments                                  # ADJUST

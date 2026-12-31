@@ -13,6 +13,10 @@ load:
   concurrency: 2
 faults:
   - {type: toxic, proxy: postgres, toxic: latency, attributes: {latency: 300}}
+fault_check:
+  - name: connections were held for as long as the injected latency
+    timer: "http://localhost:8080/actuator/metrics/hikaricp.connections.usage"
+    expect_min: 0.25
 invariants:
   - name: applied once
     command: "docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from orders\""

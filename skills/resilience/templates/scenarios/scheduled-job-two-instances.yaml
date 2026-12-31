@@ -27,6 +27,11 @@ faults:
     run: "docker exec chaos-postgres psql -U app -d app -v ON_ERROR_STOP=1 -c \"insert into invoice (id, amount) select 1000 + n, 10 from generate_series(1, 50) n\""
 hold_s: 60                                         # ADJUST: > rows x latency, plus the job's interval; with ShedLock, also
                                                    # lockAtLeastFor: shorten it to 1 s for the test, or an empty run blocks the next
+fault_check:                                       # the app only reaches the partner through the slow proxy
+  - name: the job called the partner while it was slow
+    wiremock: {url: http://localhost:8089, method: POST, path: /charges}   # ADJUST: route
+    holds_before: true                             # the job may have run before; the journal is cleared together with the fault
+    expect_min: 1
 invariants:
   # Raw count on purpose, repeated Idempotency-Keys included: with a key and no coordination the money would be right and
   # the work would still be done twice. The "wiremock" source counts repeated keys once and would hide it.

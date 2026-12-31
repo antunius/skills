@@ -243,6 +243,8 @@ class VerdictTest(unittest.TestCase):
     def test_unproven_fault_and_unverified_effect(self):
         check = [{"name": "hit", "command": "x", "expect_min": 1}]
         self.assertEqual(self.verdict({"a": 1, "b": 1, "hit": 0}, fault_check=check), ("inconclusive", 2))
+        self.assertEqual(self.verdict({"a": 1, "b": 1, "hit": 1}, fault_check=check), ("inconclusive", 2))      # true before too
+        check[0]["holds_before"] = True
         self.assertEqual(self.verdict({"a": 1, "b": 1, "hit": 1}, fault_check=check), ("confirmed", 0))
         rep, md = self.run_flow({"a": 1, "b": None})
         self.assertEqual(rep.verdict, "refuted")

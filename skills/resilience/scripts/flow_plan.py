@@ -279,8 +279,9 @@ def step_fault(flow: Dict[str, Any], step: Dict[str, Any], fault: str, key: str)
     if fault == "response-lost":
         effect.pop("expect")
         return ([{"type": "toxic", "proxy": store["proxy"], "toxic": "timeout", "stream": "downstream", "attributes": {"timeout": 0}}],
-                [dict(effect, name="the partner received the call", expect_min=1)])
+                [dict(effect, name="the partner received the call", expect_min=1, since_fault=True)])
     effect["name"], effect["expect"] = "the step is not applied during the failure", 0
+    effect["holds_before"] = True                 # an absence: also true before the message
     if store["kind"] == "kafka":
         return [refuse_topic(store, str(step["topic"]))], [effect]
     if fault == "unavailable":

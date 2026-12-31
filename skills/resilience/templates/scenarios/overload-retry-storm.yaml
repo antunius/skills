@@ -31,6 +31,18 @@ load:
   client_timeout_s: 2
   retries: 2                                       # the client also redoes: that is what creates the storm
   idempotency_key: unique
+fault_check:                                       # read while the fault is on; without it a wrong route would pass as "held"
+  - name: calls to shipping were slow (average since the fault, in seconds)
+    timer: "http://localhost:8080/actuator/metrics/http.client.requests?tag=uri:/quotes"   # ADJUST: uri of the shipping client
+    expect_min: 0.5                                # ADJUST: above the healthy time and below the client's timeout
+recovery:                                          # retries may keep the overload going after its cause ends: back to steady_state within this time
+  within_s: 60                                     # ADJUST: > wait-duration-in-open-state
+  load: {requests: 20, concurrency: 5}             # same request; ADJUST if the invariants count what it creates
+  checks:                                          # a fallback also answers 200: only this sees a circuit that never closes
+    - name: the shipping circuit breaker is closed
+      http: "GET http://localhost:8080/actuator/metrics/resilience4j.circuitbreaker.state?tag=name:shipping&tag=state:closed"   # ADJUST: instance name; delete it in the "before", without a circuit breaker
+      json_path: measurements.0.value
+      expect: 1
 assertions:
   max_error_rate: 0.05                             # error = 5xx other than 503, client timeout or exception
   max_p99_ms: 2500

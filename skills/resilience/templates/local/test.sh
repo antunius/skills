@@ -84,6 +84,11 @@ for n in "${names[@]}"; do
 done
 if [ "$invalid" -eq 1 ]; then echo "Fix the scenarios above. Nothing was executed." >&2; exit 2; fi
 
+# A run that was killed may have left a failure on. Before looking at the app, which may be what it stopped.
+undo_leftovers() { python3 bin/chaos.py cleanup --quiet 2>&1 || true; }      # if it cannot, the scenario refuses to run
+leftovers="$(undo_leftovers)"
+if [ -n "$leftovers" ]; then echo "$leftovers" >&2; fi
+
 health="$(docker inspect -f '{{.State.Health.Status}}' chaos-app 2>/dev/null || true)"
 if [ "$health" != "healthy" ]; then
   echo "The app is not up (state: ${health:-stopped}). Run first: ./resilience/up.sh" >&2
@@ -134,6 +139,8 @@ for n in "${names[@]}"; do
   fi
   dirty=1
   say "== $n"
+  leftovers="$(undo_leftovers)"
+  if [ -n "$leftovers" ]; then say "$leftovers"; fi
   out="results/$stamp-${n##*/}.md"
   code=0
   if [ "$quiet" -eq 1 ]; then

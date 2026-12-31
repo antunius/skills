@@ -43,6 +43,13 @@ load:
   client_timeout_s: 10
   retries: 1
   idempotency_key: same
+fault_check:
+  - name: calls to shipping were slow
+    timer: "http://localhost:8080/actuator/metrics/http.client.requests?tag=uri:/quotes"
+    expect_min: 0.5
+recovery:
+  within_s: 60
+  load: {method: GET, path: /orders/p-1}
 assertions:
   max_error_rate: 0.01
   max_p99_ms: 1500

@@ -30,6 +30,9 @@ if sys.argv[1] == "flow":
 if sys.argv[1] == "unmatched":
     print(os.environ.get("FAKE_UNMATCHED", ""))
     sys.exit(0)
+if sys.argv[1] == "cleanup":
+    print(os.environ.get("FAKE_LEFTOVERS", ""), end="")
+    sys.exit(2 if "NOT undone" in os.environ.get("FAKE_LEFTOVERS", "") else 0)
 name = sys.argv[3]
 if sys.argv[2] == "validate":
     print("PROBLEM missing hypothesis" if "invalid" in name else "ok")
@@ -68,6 +71,15 @@ class LocalScriptsTest(unittest.TestCase):
     def write(self, path, text):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
+
+    def test_leftovers_of_a_killed_run_do_not_stop_the_tests(self):
+        self.scenarios("ok-one")
+        for text in ("undone: toxic", "NOT undone: toxic"):
+            r = subprocess.run(["bash", os.path.join(self.res, "test.sh")], capture_output=True, text=True, cwd=self.tmp,
+                               env=dict(self.env, FAKE_LEFTOVERS=text))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(text, r.stderr)
+            self.assertIn("HELD", r.stdout)
 
     def scenarios(self, *names):
         for n in names:

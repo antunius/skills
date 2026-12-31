@@ -76,7 +76,9 @@ The limits are an **internal heuristic** for starting small, not an industry sta
 | Finding without follow-up | the same incident comes back | fix now or a ticket with an owner and date |
 | Loosening the assertion when it fails | hides the weakness | go back to `fix` |
 | Checking only the HTTP status | 200 with a duplicate charge is false success | business invariant |
-| Forgetting the failure turned on | the next test lies | the script undoes it in `finally`; `toxic reset` when in doubt |
+| Forgetting the failure turned on | the next test lies | the script undoes it in `finally`; `chaos.py cleanup` after a killed run |
+| Passing without proof that the failure hit | the app may not even go through the proxy | `fault_check` |
+| Stopping when the failure ends | a circuit that never closes or a retry storm shows up only afterwards | `recovery` |
 | Running in shared staging without notice | breaks another team's work | L3 requires notice and a window |
 
 ## 7. Done when

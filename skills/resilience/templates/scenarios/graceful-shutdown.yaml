@@ -40,6 +40,10 @@ load:
   client_timeout_s: 30
   retries: 0
   idempotency_key: unique
+fault_check:
+  - name: the app shut down (waits for it to finish the requests in flight)
+    command: "for i in $(seq 45); do if [ \"$(docker inspect -f '{{.State.Running}}' chaos-app)\" = false ]; then echo 1; exit; fi; sleep 1; done; echo 0"   # ADJUST: container
+    expect: 1
 assertions:
   max_error_rate: 0
   expect_status: [201]
