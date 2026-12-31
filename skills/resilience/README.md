@@ -1,5 +1,7 @@
 # resilience
 
+[![skills.sh](https://skills.sh/b/antunius/skills)](https://skills.sh/antunius/skills)
+
 A Claude Code skill that finds where a Java/Spring service breaks, breaks it on purpose in a local environment, applies the right pattern and proves the fix with the same experiment, before and after.
 
 The proof is not "it answered 200". It is the business rule still holding after the failure: one charge per order, stock never negative, each event applied once.
@@ -8,13 +10,21 @@ This file is for people. The instructions Claude follows are in [SKILL.md](SKILL
 
 ## Install
 
-From a clone of [antunius/skills](https://github.com/antunius/skills):
+With the [skills CLI](https://skills.sh/docs/cli) (Node.js 22.20+), in the project where you want to use it:
+
+```bash
+npx skills add antunius/skills --skill resilience -a claude-code
+```
+
+Add `-g` to install it for all your projects. `npx skills update` brings new versions.
+
+Or for your user, with this repository's updater, which keeps a backup and can roll back. From a clone of [antunius/skills](https://github.com/antunius/skills):
 
 ```bash
 python3 skills/update-skills/scripts/update_skills.py resilience
 ```
 
-It installs the version in `main` on GitHub, not your local changes. Run the same command to update.
+It installs the version in `main` on GitHub, not your local changes. Run the same command to update. Choose one of the two for a user-wide install, so they do not manage the same copy.
 
 **Requirements:** Python 3.9+ for the scripts, with no packages to install. Docker to run the experiments; without it, the skill still audits, writes the scenarios and tests, and says what was not run.
 
