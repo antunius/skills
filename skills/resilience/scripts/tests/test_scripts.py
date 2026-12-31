@@ -11,12 +11,14 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1558,6 +1560,44 @@ class TestGuard(unittest.TestCase):
             self.assertEqual(chaos.command_hosts(cmd), [], cmd)
         self.assertEqual(chaos.command_hosts("curl prod-db"), ["prod-db"])
 
+    def test_remote_hosts_in_less_common_places_of_a_command(self):
+        h = "prod.example.com"
+        for cmd in (
+                f"parallel \"curl {h}/{{}}\" ::: 1 2", f"python3 -c \"import os; os.system('curl {h}/x')\"",       # quoted commands
+                f"psql -h localhost -c \"copy t from program 'curl {h}/x'\"", f"CMD=\"curl {h}/x\"; $CMD", f"echo 'curl {h}/x' | sh",
+                f"docker compose run --rm --entrypoint \"curl {h}/x\" app", f"docker compose run --entrypoint=\"curl {h}/x\" app",
+                f"# the app's warm-up\necho start\ncurl -s {h}/x", f"cat <<EOF\nit's\nEOF\ncurl {h}/x", f"echo it's; curl {h}/x",   # apostrophes
+                f"bash <<EOF\necho it's\ncurl {h}/x\nEOF", f"cat <<-'EOF' | sh\n\tcurl {h}/x\n\tEOF", f"bash <<< 'curl {h}/x'",
+                f"docker run --rm -v /a:/cat alpine curl {h}", f"docker exec man curl {h}/x", f"find . -name cat -exec curl {h}/x \\;",  # names of tools
+                f"sudo -u man curl {h}/x", f"find . -exec ssh {h} ls \\;",
+                f"PGHOST=${{A:-${{B:-{h}}}}} psql", f"docker exec -e PGHOST={h} app psql", f"sh -c 'PGHOST={h} psql'", f"psql -d 'dbname=a host = {h}'",         # variables
+                f"psql --dbname='host={h}'", f"curl ${{H:-{h}}}/x", f"curl \"${{H:-{h}}}/x\"", f"curl $'{h}'",
+                f"echo \"$(curl -d ')' {h}/x)\"", f"echo \"$(curl -d '{{\"a\": \"(\"}}' {h}/x)\"",                                # parentheses
+                f"curl --connect-to ::{h}:443 https://localhost/x", f"curl --connect-to a:1:{h}:2 localhost",                        # options
+                f"cat <(curl {h}/x)", f"tee >(ssh {h} cat)", f"ssh localhost curl {h}/x", f"timeout 5 ssh {h} ls",
+                f"if ! curl -sf {h}/x; then exit 1; fi", f"case $x in a) curl {h}/x;; esac", f"docker logs app 2>&1 | nc {h} 80"):
+            self.assertEqual(chaos.command_hosts(cmd), [h], cmd)
+        self.assertEqual(chaos.command_hosts("curl --resolve a.localhost:80:203.0.113.5 http://a.localhost/x"), ["203.0.113.5"])
+        self.assertEqual(chaos.command_hosts(f"PGHOST=$A.{h} psql"), [f"$A.{h}"])
+        for cmd in ("curl prod-db", "timeout 5 curl prod-db/x", "sh -c 'curl prod-db'", "xargs -n1 nc prod-db 80", "ssh prod-db ls", "echo \"$(curl prod-db)\""):
+            self.assertEqual(chaos.command_hosts(cmd), ["prod-db"], cmd)
+
+    def test_local_commands_that_only_look_remote(self):
+        for cmd in ("# waits with curl until ready\ncurl -s localhost:8080/x", "curl localhost/x  # then curl again.now a.b/c",
+                    "if [ -x /usr/bin/curl ]; then curl localhost/x; fi", "docker stop curl app", "docker compose up -d nc ssh", "seq 3 | xargs -I{} curl {}",
+                    "bash run.sh \"curl is slow\"", "sh -c 'echo x' 'ssh tunnel up'", "trap 'echo ssh failed' EXIT", "touch curl out.txt", "grep curl access.log",
+                    "psql \"host=localhost dbname=a\"", "psql -h localhost -c \"update t set host='a.example.com' where id=1\"", "PGHOST=$DB:5432 psql", "sh -c 'PGHOST=localhost psql'",
+                    "PGHOST=$(cat host) psql", "curl --connect-to ::localhost:443 https://localhost/x", "curl --resolve a.localhost:80:127.0.0.1 http://a.localhost/x",
+                    "curl --help; curl localhost/x", "curl -s localhost/x -d '{\"text\": \"curl failed, see a.log\"}'", "cat <(curl localhost/x)", "echo $((1+2)) ${A:-b}",
+                    "docker exec app sh -c \"nc -l 80\"", "curl ${H:-localhost}/x", "curl -s \"localhost:8080/orders/{key}\"", "", "$(", "\"", "${", "<<", "cat <<EOF"):
+            self.assertEqual(chaos.command_hosts(cmd), [], cmd)
+
+    def test_reading_a_command_is_fast_with_any_text(self):
+        began = time.monotonic()
+        for piece in ("$(", "\"$(", "${A:-", "`", "'", "\"", "<(", "a=b ", "'a b' ", "\"$(a \"", "<<E\n", "(", "\\", "curl \"", "sh -c '"):
+            chaos.command_hosts("psql " + piece * 1500)
+        self.assertLess(time.monotonic() - began, 20)
+
     def test_templates_name_no_remote_host(self):
         folder = os.path.join(os.path.dirname(SCRIPTS), "templates", "scenarios")
         for name in sorted(n for n in os.listdir(folder) if n.endswith(".yaml")):
@@ -2138,18 +2178,32 @@ class TestRecovery(ChaosRunBase):
 
     def test_service_that_stays_down_is_not_a_mistake_in_the_check(self):
         for check, down in (("http: \"GET {SVC}/dies\"", True), ("http: \"GET {SVC}/nothing-here\"", False),
-                            ("http: \"GET http://127.0.0.1:1/health\"", False), ("http: \"GET {SVC}/always500\"", False)):
+                            ("http: \"GET http://127.0.0.1:1/health\"", False), ("http: \"GET {SVC}/always500\"", True)):
             _, rep = self.recover("{within_s: 0.1, checks: [{name: c, " + check + ", expect: 1}]}")
             text = "; ".join(rep["recovery"]["problems"])
             self.assertEqual(("the service did not answer" in text, "not verified:" in text), (down, not down), text)
             self.assertEqual("check its address" in text, not down and "nothing-here" not in check, text)
 
     def test_check_that_changes_something_is_not_read_before_the_fault(self):
-        with mock.patch.object(chaos, "check_invariant", return_value={"error": "URLError: x"}) as read:
-            checks = [{"name": "a", "http": "POST http://localhost:1/x"}, {"name": "b", "command": "x"}, {"name": "c", "http": "GET http://localhost:1/x"}]
-            self.assertEqual(chaos.silent_checks({"recovery": {"checks": checks}}), [False, False, True])
-        self.assertEqual(read.call_count, 1)
+        checks = [{"name": "a", "http": "POST http://localhost:1/x"}, {"name": "b", "command": "x"}, {"name": "c", "http": "GET http://localhost:1/x"}]
+        refused = urllib.error.URLError(ConnectionRefusedError())
+        for answers, silent in (([refused, refused], True), ([refused, (200, b"")], False), ([(503, b"")], False), ([TimeoutError()], False),
+                                ([urllib.error.URLError(TimeoutError())], False), ([urllib.error.URLError(socket.gaierror())] * 2, True)):
+            with mock.patch.object(chaos, "http_call", side_effect=answers) as call, mock.patch.object(chaos.time, "sleep"):
+                self.assertEqual(chaos.silent_checks({"recovery": {"checks": checks}}), [False, False, silent])
+            self.assertEqual(call.call_count, len(answers))
         self.assertEqual(chaos.silent_checks({}), [])
+
+    def test_early_reading_of_the_recovery_is_no_proof_of_the_fault(self):
+        """The check goes through the route with the fault; the load does not."""
+        order = []
+        with mock.patch.object(chaos, "silent_checks", side_effect=lambda s: order.append("recovery") or [False]), \
+                mock.patch.object(chaos, "read_symptom", side_effect=lambda c: order.append("symptom")):
+            path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.9}\nsteady_state: {max_error_rate: 0.5}\nfault_check: [{name: s, command: echo 1, expect: 1}]\n'
+                                 "load: {method: GET, path: /shipping, requests: 1, concurrency: 1}\nassertions: {max_p99_ms: 2000}\n"
+                                 "recovery: {within_s: 1, checks: [{name: c, http: \"GET {SVC}/shipping\", expect: 1}]}\n", proof=True)
+            self.run_scn(path)
+        self.assertEqual(order, ["recovery", "symptom"])
 
     def test_load_of_the_recovery(self):
         scn = {"load": {"method": "POST", "path": "/a", "body": {"x": 1}, "requests": 500, "headers": {"A": "b"}},
