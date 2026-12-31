@@ -5,7 +5,7 @@ Read in the `plan`, `slo`, `alerts` and `audit` modes. Goal: no journey that cos
 ## Contents
 1. The user selects which ones
 2. What every critical journey must have
-3. The extreme failures
+3. The extreme failures (and the silent business ones)
 4. Zero: when it is a failure and when it is normal
 5. Severity and noise
 6. Prove it with a real failure
@@ -39,7 +39,7 @@ The code shows the entry points; only the user knows which one hurts. **Never ch
 | an **outcome metric**, when "answered" is not the same as "done" (order created, payment captured) | the `no_outcome` case is blind |
 | an **SLO** (`slo.md`) with burn rate alerts | `SLO-06`, `ALR-11` |
 | an alert for **zero** | `ALR-12` |
-| an alert for each other extreme failure, or the reason why it does not apply | `ALR-13` |
+| an alert for each other extreme failure and silent business failure (§3), or the reason why it does not apply | `ALR-13` |
 | a "fires" and a "does not fire" test for each of those alerts | `ALR-14` |
 
 Counters that only appear after the first event hide the first failure: start them at zero when the process starts (Micrometer: register the counter in the constructor; OTel: `add(0)` with the known attributes).
@@ -62,6 +62,22 @@ The burn rate is good at "worse than usual" and silent at the extremes: without 
 
 Rules and tests ready to adapt: `templates/critical-journeys.rules.yaml` and `templates/critical-journeys.test.yaml`. Scheduled jobs: "stopped" is `now − last success` (`alerting.md` §5).
 
+### Silent business failures
+
+The requests succeed, or nothing is waiting in a queue, and the business is still wrong. Same labels, same rule tests; the lint reports a missing one as a warning (`ALR-13`), so it does not break an existing build.
+
+| `failure_case` | What happens | Metric | Condition | Does not apply when |
+|---|---|---|---|---|
+| `stuck` | records stay in an intermediate state: order `PENDING`, payment never settled | gauge: age of the **oldest** record in that state (`orders.pending.oldest.age`, unit `s`) | age > the deadline the business gives | the flow has no intermediate state |
+| `divergence` | two sources disagree: paid and not confirmed, shipped and not invoiced | gauge: mismatches found by a reconciliation job, and the time of its last success | mismatches > 0, or the job stopped | a single local transaction writes everything |
+| `degraded` | part of the attempts stop reaching the result: approval falls from 95% to 60% | the outcome metric over the attempts | ratio below a floor, or well below the same time in previous weeks, with a minimum volume | there is no outcome metric distinct from success |
+
+- **`stuck` and `divergence` need no history:** the deadline and the grace period are business rules. Ask the user for them; never invent one.
+- **The gauges read the database:** use an indexed query, export `0` when nothing is wrong, and aggregate with `max` (every replica reports the same value). A gauge that disappears is silent: assert it in a component test.
+- **Divergence:** count only records older than the normal processing time (the grace period), or work in flight fires it.
+- **`degraded` without history:** a comparison with `offset 1w` returns nothing and stays silent, so keep the fixed floor from the first day, marked as provisional. With some days of history, compare with the same time yesterday; with two weeks, with the previous two weeks. Require a minimum volume (50 attempts in the template): 1 refusal in 2 attempts says nothing.
+- `no_outcome` is the total version of `degraded` (zero results). Both are needed.
+
 **A stuck request is not in the duration metric:** it is recorded when the request ends. If everything hangs, the volume drops to zero and `stopped` fires. The runbook has to say so: look at active requests, threads and pools, not only at the gateway.
 
 ## 4. Zero: when it is a failure and when it is normal
@@ -82,6 +98,7 @@ Rules and tests ready to adapt: `templates/critical-journeys.rules.yaml` and `te
 ## 5. Severity and noise
 
 - `stopped`, `all_failing`, `no_outcome`, `slow` and `backlog` of a critical journey: **page**. They do not depend on the SLO target, so a provisional SLO does not turn them into tickets. Show the user which ones will wake someone up before applying.
+- `stuck`, `divergence` and `degraded`: ticket by default. Page when the user says money or customers are being hurt now.
 - `dependency`: ticket, because it is the cause and `all_failing` already pages. Page if a fallback hides the failure from users.
 - `telemetry`: ticket if the `stopped` alert exists (it pages in the same situation); otherwise page.
 - One incident fires several of them: group by `journey` in the notification (`ALR-05`).
@@ -107,6 +124,9 @@ The rule tests prove the logic; the drill proves the whole path: metric, scrape,
 | `no_outcome` | dependency answering "declined" to everything (WireMock) |
 | `slow` | latency above the client's timeout (Toxiproxy) |
 | `backlog` | stop the consumer and keep producing |
+| `stuck` | stop the step that moves the record forward, and wait past the deadline (shorten it in the drill's copy) |
+| `divergence` | in test data, leave a paid order unconfirmed |
+| `degraded` | dependency declining part of the calls (WireMock) |
 | `telemetry` | stop the service, or block `/metrics` or the Collector |
 
 The script talks to Prometheus and Alertmanager. With Grafana-managed alerts, follow the same sequence by hand and look at the alert's state in the UI. To inject more elaborate failures and **fix the service's behavior**, use the `resilience` skill; here the only question is whether someone is told.

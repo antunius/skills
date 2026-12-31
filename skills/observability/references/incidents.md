@@ -94,7 +94,7 @@ What could not be checked is `not verified`, with the reason. It is never one of
 3. **Would it point it out today?** Always answer this one before choosing the outcome of this skill's barrier, even if an old report mentions the alert or the metric. Run the lints on the code **as it was before the fix**, without touching the working tree:
    `mkdir <tmp> && git archive <commit before the fix> | tar -x -C <tmp>`, then `lint_rules.py <tmp> --summary` (the whole project: journeys and alerts may be in different folders) and `lint_metrics.py --scan <tmp>/src --inventory`. If the problem is still in the code, run them on it **before** changing anything.
    Then read the output in this order, before writing any conclusion:
-   - which `failure_case` of `critical-journeys.md` §3 is this problem (`stopped`, `all_failing`, `no_outcome`, `slow`, `dependency`, `backlog`, `telemetry`)? Is there an `ALR-12` or `ALR-13` for **that case** in that journey? If so, the lint does point it out;
+   - which `failure_case` of `critical-journeys.md` §3 is this problem (`stopped`, `all_failing`, `no_outcome`, `slow`, `dependency`, `backlog`, `telemetry`, `stuck`, `divergence`, `degraded`)? Is there an `ALR-12` or `ALR-13` for **that case** in that journey? If so, the lint does point it out;
    - no journeys file, so the lint could not check the cases: `missing input`;
    - none of the cases fits, or its alert exists and does not work: look for another finding that passes the question above.
 

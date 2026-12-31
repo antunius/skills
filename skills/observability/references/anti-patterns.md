@@ -317,7 +317,7 @@ Adjust the severity to the context when there is a reason (e.g. `MET-03` on a me
 
 **ALR-13 · Extreme failure of a critical journey without an alert · high**
 - **Detect:** case of `critical-journeys.md` §3 without an alert labeled `journey` + `failure_case` and without a reason in `not_applicable`; `lint_rules.py --summary`.
-- **Why:** 100% errors at low volume, answers without a result and stuck queues do not show in the burn rate.
+- **Why:** 100% errors at low volume, answers without a result, stuck queues or records, diverging systems and a partial drop of the result do not show in the burn rate.
 - **Fix:** one alert per case, or the written reason. Source: `critical-journeys.md` §3.
 
 **ALR-14 · Failure case alert without tests · medium**

@@ -150,7 +150,7 @@ class TestLintRules(unittest.TestCase):
             self.assertIn(("place-order", "ALR-12"), self.lint(slo=slo(), rules=rules(BURN), zero=rules(wrong, name="Zero")), wrong)
 
     def test_critical_journeys_file(self):
-        na = "{all_failing: r, no_outcome: r, slow: r, dependency: r, backlog: r, telemetry: r}"
+        na = "{all_failing: r, no_outcome: r, slow: r, dependency: r, backlog: r, telemetry: r, stuck: r, divergence: r, degraded: r}"
         text = "critical_journeys:\n  - {name: place-order, service: orders, metric: m, confirmed: true, not_applicable: %s}\n"
         base = dict(slo=slo(), rules=rules(BURN), zero=rules(ZERO, name="PlaceOrderZero"))
         self.assertEqual(set(), self.lint(journeys=text % na, **base))
@@ -159,6 +159,17 @@ class TestLintRules(unittest.TestCase):
         self.assertEqual({("place-order", "ALR-13")}, self.lint(journeys=text % na.replace("}", ", typo: r}"), **base))
         self.assertEqual({("place-order", "SLO-08"), ("place-order", "MET-12")}, self.lint(
             journeys=(text % na).replace("metric: m, confirmed: true", "confirmed: false"), **base))
+
+    def test_silent_business_cases_only_warn(self):
+        na = "{all_failing: r, no_outcome: r, slow: r, dependency: r, backlog: r, telemetry: r}"
+        write(os.path.join(self.tmp, "critical-journeys.yaml"),
+              "critical_journeys:\n  - {name: place-order, service: orders, metric: m, confirmed: true, not_applicable: %s}\n" % na)
+        write(os.path.join(self.tmp, "slo.yaml"), slo())
+        write(os.path.join(self.tmp, "rules.yaml"), rules(BURN))
+        write(os.path.join(self.tmp, "zero.yaml"), rules(ZERO, name="PlaceOrderZero"))
+        code, out, _ = run(lint_rules.main, [self.tmp])
+        self.assertEqual(0, code, out)
+        self.assertIn("0 error(s), 4 warning(s)", out)      # stuck, divergence, degraded + ALR-17
 
     def test_zero_is_never_not_applicable(self):
         text = "critical_journeys:\n  - {name: refund, service: orders, metric: m, confirmed: true, not_applicable: {stopped: r}}\n"

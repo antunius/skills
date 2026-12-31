@@ -15,7 +15,8 @@ recording rules down to the source metric. Files in other formats are ignored. C
           rate, or that covers every backend behind the proxy
   ALR-11  SLO without a burn rate alert
   ALR-12  critical journey without an alert for when its volume goes to zero
-  ALR-13  critical journey with an extreme failure case without an alert (labels journey + failure_case)
+  ALR-13  critical journey with an extreme failure case without an alert (labels journey + failure_case);
+          a warning for the silent business cases: stuck, divergence, degraded
   ALR-14  alert for a failure case without a 'fires' and a 'does not fire' test
   MET-12  critical journey without a metric · SLO-08  critical journeys not confirmed by the user
   DSH-06  business dashboard with technical signals (latency, saturation, runtime)
@@ -70,7 +71,11 @@ FAILURE_CASES = {
     "no_outcome": "attempts succeed without the business result", "slow": "stuck or slower than the client waits",
     "dependency": "a critical dependency fails on every call", "backlog": "work waits and nobody processes it",
     "telemetry": "the service stops reporting",
+    "stuck": "records stay in an intermediate state past the deadline",
+    "divergence": "two sources of the same fact disagree", "degraded": "fewer attempts reach the business result",
 }
+# silent business failures: a missing one warns, so that a project written before them still passes
+SILENT_CASES = {"stuck", "divergence", "degraded"}
 # why a barrier let a problem reach production (references/incidents.md §5)
 OUTCOMES = {"not run", "missing input", "ignored", "rule failed", "no rule", "out of reach", "caught", "not verified"}
 SKIP_DIRS = {".git", "node_modules", "vendor", "target", "build", ".venv"}
@@ -540,7 +545,8 @@ def lint_journeys(project: Project) -> List[Finding]:
                 out.append(Finding(ERROR, "ALR-12", j.name, "no alert for when it goes to zero (failure_case: stopped); for "
                                    "low traffic use a synthetic probe, never not_applicable", j.location))
             elif not str(j.not_applicable.get(case) or "").strip():
-                out.append(Finding(ERROR, "ALR-13", j.name, f"no alert for failure_case: {case} ({meaning}); create it or "
+                out.append(Finding(WARNING if case in SILENT_CASES else ERROR, "ALR-13", j.name,
+                                   f"no alert for failure_case: {case} ({meaning}); create it or "
                                    "give the reason in not_applicable", j.location))
     # SLOs whose journey is not in the list (or a project without critical-journeys.yaml): at least the zero alert
     for name in sorted({s.journey for s in project.slos if s.journey} - listed):

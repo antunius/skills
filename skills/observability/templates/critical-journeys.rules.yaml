@@ -2,7 +2,9 @@
 # and keep one block per journey of critical-journeys.yaml.
 #
 # Replace: job/route/queue (the journey's operation), checkout_orders_created_total (the outcome metric),
-#   le="5" (timeout of whoever calls), > 20 / >= 5 (volumes), dependency address, URLs, team.
+#   le="5" (timeout of whoever calls), > 20 / >= 5 (volumes), dependency address, URLs, team,
+#   900 (deadline of a pending order), 0.7 / 0.75 (floor and drop of orders per request), >= 50 (volume).
+#   orders_pending_* and orders_reconciliation_* are gauges the service or a job has to export.
 # Labels journey + failure_case are read by scripts/lint_rules.py; the cases are explained in critical-journeys.yaml.
 # The backlog and telemetry cases live in alert-rules.yaml (OrdersQueueOldestMessageTooOld, CheckoutTelemetryAbsent).
 # Tests: critical-journeys.test.yaml · References: references/critical-journeys.md
@@ -134,6 +136,87 @@ groups:
           summary: Every call from checkout to Stripe is failing
           description: "{{ $value | humanize }} calls in 10 minutes and none succeeded."
           runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stripe-down.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - record: journey:checkout:outcome_ratio:15m
+        expr: |
+          sum(increase(checkout_orders_created_total{job="checkout"}[15m]))
+            / sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type=""}[15m]))
+
+      - alert: CheckoutOrdersStuckPending
+        # Age of the oldest pending order, not the number of them: one that never finishes raises no error anywhere.
+        expr: |
+          max(orders_pending_oldest_age_seconds{job="checkout"}) > 900
+        for: 5m
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: stuck
+        annotations:
+          summary: Orders are waiting in PENDING past the deadline
+          description: "The oldest pending order is {{ $value | humanizeDuration }} old."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stuck-pending.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutPaidNotConfirmed
+        # The reconciliation job counts approved payments without a confirmed order, older than the grace period.
+        expr: |
+          max(orders_reconciliation_mismatches{job="checkout"}) > 0
+        for: 10m
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: divergence
+        annotations:
+          summary: Paid orders are not confirmed
+          description: "{{ $value | humanize }} payments without a confirmed order."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-divergence.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutReconciliationStopped
+        # Without the job, zero mismatches means nothing.
+        expr: |
+          time() - max(orders_reconciliation_last_success_timestamp_seconds{job="checkout"}) > 3600
+          or absent(orders_reconciliation_last_success_timestamp_seconds{job="checkout"})
+        for: 5m
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: divergence
+        annotations:
+          summary: The order reconciliation has not succeeded for an hour
+          description: "Mismatches between payments and orders are not being checked."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-divergence.md
+          dashboard_url: https://grafana.example.com/d/checkout-overview
+
+      - alert: CheckoutOrderRateDegraded
+        # The floor works from the first day; the comparison with 1 and 2 weeks ago only once that history exists.
+        expr: |
+          (
+            journey:checkout:outcome_ratio:15m < 0.7
+            or journey:checkout:outcome_ratio:15m < 0.75 * max(
+              journey:checkout:outcome_ratio:15m offset 1w
+              or label_replace(journey:checkout:outcome_ratio:15m offset 2w, "week", "2", "", "")
+            )
+          )
+          and on() sum(increase(http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout",error_type=""}[15m])) >= 50
+        for: 15m
+        labels:
+          severity: ticket
+          team: payments
+          service: checkout
+          journey: checkout
+          failure_case: degraded
+        annotations:
+          summary: A smaller share of checkout requests becomes an order
+          description: "{{ $value | humanizePercentage }} of the requests created an order in the last 15 minutes."
+          runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-no-order.md
           dashboard_url: https://grafana.example.com/d/checkout-overview
 
       - alert: OrderConfirmationStopped
