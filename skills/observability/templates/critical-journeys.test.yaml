@@ -299,3 +299,166 @@ tests:
       - eval_time: 70m
         alertname: OrderConfirmationAllFailing
         exp_alerts: []
+
+  # 16. One order pending for 20 minutes → fires.
+  - interval: 1m
+    input_series:
+      - series: 'orders_pending_oldest_age_seconds{job="checkout"}'
+        values: '1200x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CheckoutOrdersStuckPending
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: stuck
+            exp_annotations:
+              summary: Orders are waiting in PENDING past the deadline
+              description: "The oldest pending order is 20m 0s old."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-stuck-pending.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 17. Pending orders within the deadline → does NOT fire.
+  - interval: 1m
+    input_series:
+      - series: 'orders_pending_oldest_age_seconds{job="checkout"}'
+        values: '300x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CheckoutOrdersStuckPending
+        exp_alerts: []
+
+  # 18. A paid order without confirmation → fires.
+  - interval: 1m
+    input_series:
+      - series: 'orders_reconciliation_mismatches{job="checkout"}'
+        values: '3x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CheckoutPaidNotConfirmed
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: divergence
+            exp_annotations:
+              summary: Paid orders are not confirmed
+              description: "3 payments without a confirmed order."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-divergence.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 19. No mismatch → does NOT fire.
+  - interval: 1m
+    input_series:
+      - series: 'orders_reconciliation_mismatches{job="checkout"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CheckoutPaidNotConfirmed
+        exp_alerts: []
+
+  # 20. The reconciliation job stops succeeding → fires.
+  - interval: 1m
+    input_series:
+      - series: 'orders_reconciliation_last_success_timestamp_seconds{job="checkout"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: CheckoutReconciliationStopped
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: divergence
+            exp_annotations:
+              summary: The order reconciliation has not succeeded for an hour
+              description: "Mismatches between payments and orders are not being checked."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-divergence.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 21. The reconciliation job runs → does NOT fire.
+  - interval: 1m
+    input_series:
+      - series: 'orders_reconciliation_last_success_timestamp_seconds{job="checkout"}'
+        values: '0+60x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: CheckoutReconciliationStopped
+        exp_alerts: []
+
+  # 22. No history, 60% of the requests create an order: below the floor → fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+10x90'
+      - series: 'checkout_orders_created_total{job="checkout"}'
+        values: '0+6x90'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: CheckoutOrderRateDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: degraded
+            exp_annotations:
+              summary: A smaller share of checkout requests becomes an order
+              description: "60% of the requests created an order in the last 15 minutes."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-no-order.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 23. Same ratio with 30 requests in 15 minutes: too little volume → does NOT fire.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+2x90'
+      - series: 'checkout_orders_created_total{job="checkout"}'
+        values: '0+1x90'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: CheckoutOrderRateDegraded
+        exp_alerts: []
+
+  # 24. Every request created an order last week, 72% now: above the floor, far below normal → fires.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+10x10300'
+      - series: 'checkout_orders_created_total{job="checkout"}'
+        values: '0+10x10080 100807.2+7.2x219'
+    alert_rule_test:
+      - eval_time: 10200m
+        alertname: CheckoutOrderRateDegraded
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              team: payments
+              service: checkout
+              journey: checkout
+              failure_case: degraded
+            exp_annotations:
+              summary: A smaller share of checkout requests becomes an order
+              description: "72% of the requests created an order in the last 15 minutes."
+              runbook_url: https://git.example.com/org/checkout/blob/main/observability/runbooks/checkout-no-order.md
+              dashboard_url: https://grafana.example.com/d/checkout-overview
+
+  # 25. 90% without history → does NOT fire.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{job="checkout",http_request_method="POST",http_route="/checkout"}'
+        values: '0+10x90'
+      - series: 'checkout_orders_created_total{job="checkout"}'
+        values: '0+9x90'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: CheckoutOrderRateDegraded
+        exp_alerts: []

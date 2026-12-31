@@ -10,6 +10,9 @@
 #   dependency   a critical dependency fails on every call
 #   backlog      work waits in the queue and nobody processes it
 #   telemetry    the service stopped reporting (one per service, no journey label needed)
+#   stuck        records stay in an intermediate state past the business deadline
+#   divergence   two sources disagree (paid and not confirmed)
+#   degraded     the share of attempts that reach the result drops
 #
 # A case that cannot happen goes in not_applicable, with the reason. The reason is reviewed like code.
 # References: references/critical-journeys.md
@@ -37,3 +40,6 @@ critical_journeys:
       no_outcome: the message only counts as processed after the e-mail provider accepts it
       slow: a slow consumer shows up as backlog
       dependency: the e-mail provider failing makes every message fail (all_failing)
+      stuck: no state of its own; a message that waits shows up as backlog
+      divergence: it writes to no second system that could disagree
+      degraded: the message only counts as processed after the e-mail provider accepts it, so failures are errors (SLO)
