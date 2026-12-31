@@ -1,0 +1,63 @@
+# The owner of a lock freezes with the work in progress, the lock expires and another instance takes over. Then the first
+# one wakes up: does it still write? Domain: references/faults/coordination.md
+# Without protection: the late owner overwrites what the new one wrote.
+# With protection: the token changed, so the late write is refused (levels 1 and 3).
+#
+# ONLY for a job that already has a lock or a lease. Without one there is no owner to freeze: the proof is
+# scheduled-job-two-instances.yaml. Run it before the fix: it has to be REFUTED.
+#
+# Prerequisites: the job running every few seconds (see scheduled-job-two-instances.yaml); the timeout of the partner's
+# client above the 5 s of latency; the lease (or lockAtMostFor) SHORT for the test, e.g. 10 s: above the latency and well
+# below hold_s; lockAtLeastFor close to 0, otherwise the "owner" may be an instance that has already finished.
+# Copy lease-expires-mid-job.sql too, next to this file, and adjust its tables: it logs who writes and whether it was late.
+name: lease-expires-mid-job
+description: "Freezes the instance that owns the job for longer than its lease, and wakes it up after another one took over"
+maturity: L2
+instances: 2
+target: http://localhost:8080
+hypothesis: "With the owner frozen past its 10 s lease, 0 results are written by the late owner and 0 stay pending"
+abort: {max_error_rate: 1.0}                       # there is no load: the job starts itself
+faults:
+  - type: toxic
+    proxy: shipping                                # ADJUST: proxy of the partner that the job calls
+    toxic: latency
+    attributes: {latency: 5000}                    # the freeze has to land in the middle of the call
+  - type: command                                  # only the calls of this run count
+    run: "curl -sf -X DELETE http://localhost:8089/__admin/requests"
+  # Paths start from resilience/, where test.sh runs. ADJUST the delete: it gives the job something to do.
+  - type: command
+    run: "docker exec -i chaos-postgres psql -q -U app -d app -v ON_ERROR_STOP=1 < scenarios/lease-expires-mid-job.sql && docker exec chaos-postgres psql -U app -d app -v ON_ERROR_STOP=1 -c 'delete from daily_closing where day = current_date - 1; delete from job_write_log'"
+  # Freezes whoever owns the work now. The owner is the host name, which in Docker is the container's id. ADJUST the query
+  # here and in fault_check:
+  #   level 1:  select owner from invoice where id = 3001 and status = 'DUE' and lease_until > now()
+  #   ShedLock: select locked_by from shedlock where name = 'billing' and lock_until > timezone('utc', now())
+  #   level 3:  select owner from job_lease where name = 'daily-closing' and lease_until > now()
+  # No owner within 20 s: the command fails and test.sh says INCONCLUSIVE, never HELD.
+  - type: command
+    when: during
+    delay_s: 0
+    run: "for i in $(seq 40); do o=$(docker exec chaos-postgres psql -U app -d app -tAc \"select owner from job_lease where name = 'daily-closing' and lease_until > now()\"); if [ -n \"$o\" ]; then sleep 1; docker pause \"$o\"; exit; fi; sleep 0.5; done; echo 'nobody owns the job' >&2; exit 1"
+    undo: "docker unpause chaos-app 2>/dev/null; docker unpause chaos-app-2 2>/dev/null; true"
+hold_s: 50                                         # ADJUST: > lease + the new owner's run
+# With the first owner still frozen, the other instance is the last one to have acquired the work. Otherwise the lease did
+# not expire and nothing was tested: INCONCLUSIVE. Same query as above, without the expiration.
+fault_check:
+  - name: another instance took over
+    command: "o=$(docker exec chaos-postgres psql -U app -d app -tAc \"select owner from job_lease where name = 'daily-closing'\"); docker ps -q --filter name=chaos-app --filter status=paused | grep -q . && docker inspect -f '{{if .State.Paused}}0{{else}}1{{end}}' \"$o\""
+    expect: 1
+invariants:
+  # Checked after the late owner woke up; the sleep gives it time to finish what it was doing.
+  - name: results written by an owner that had lost the lease
+    command: "sleep 15; docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from job_write_log where late\""
+    expect: 0
+  - name: work still pending
+    command: "docker exec chaos-postgres psql -U app -d app -tAc \"select 1 - count(*) from daily_closing where day = current_date - 1\""   # ADJUST
+    expect: 0
+  - name: healthy instances
+    command: "docker inspect -f '{{.State.Health.Status}}' chaos-app chaos-app-2 | grep -c '^healthy$'"
+    expect: 2
+  # When the job charges or sends something (level 1): one effect per key. Here repeated keys count once, because the new
+  # owner may legitimately repeat the call.
+  # - name: charges applied
+  #   wiremock: {url: http://localhost:8089, method: POST, path: /charges}
+  #   expect: 1                                    # ADJUST: number of rows

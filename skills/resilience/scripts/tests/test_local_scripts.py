@@ -11,7 +11,8 @@ FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$FAKE_LOG"
 case "$1" in
   info) exit "${FAKE_INFO:-0}" ;;
-  inspect) echo "${FAKE_HEALTH:-healthy}" ;;
+  inspect) case "$*" in *chaos-app-2*) [ -n "$FAKE_HEALTH_2" ] || exit 1; echo "$FAKE_HEALTH_2" ;;
+           *) echo "${FAKE_HEALTH:-healthy}" ;; esac ;;
   exec) cat >>"$FAKE_LOG"; exit "${FAKE_EXEC:-0}" ;;
 esac
 case "$*" in *" up "*) exit "${FAKE_UP:-0}" ;; esac
@@ -105,6 +106,63 @@ class LocalScriptsTest(unittest.TestCase):
         r = self.run_sh("up.sh", FAKE_UP="1")
         self.assertEqual(r.returncode, 1)
         self.assertIn("logs --tail", self.docker_log())
+
+    def two_instances(self, *names):
+        self.write(os.path.join(self.res, "docker-compose.app.yaml"), "services:\n  app:\n  app-2:\n")
+        for n in names:
+            self.write(os.path.join(self.res, "scenarios", n + ".yaml"), "name: x\ninstances: 2   # both\n")
+
+    def test_up_two(self):
+        self.two_instances()
+        for args in (["--two"], ["--fresh", "--two"], ["--two", "--fresh"]):
+            with self.subTest(args=args):
+                self.write(self.log, "")
+                r = self.run_sh("up.sh", *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertRegex(self.docker_log(), r"--profile two .*up -d --build --wait app app-2")
+                self.assertEqual("down -v" in self.docker_log(), "--fresh" in args)
+        self.write(self.log, "")
+        self.run_sh("up.sh")
+        self.assertNotIn("--wait app app-2", self.docker_log())
+
+    def test_plain_up_removes_the_second_instance(self):
+        self.two_instances()
+        self.assertEqual(self.run_sh("up.sh", FAKE_HEALTH_2="healthy").returncode, 0)
+        self.assertIn("rm -sf app-2", self.docker_log())
+        self.write(self.log, "")
+        self.run_sh("up.sh")
+        self.assertNotIn("app-2", self.docker_log().replace("inspect chaos-app-2", ""))
+
+    def test_up_two_with_old_compose(self):
+        self.write(os.path.join(self.res, "docker-compose.app.yaml"), "services:\n  app:\n")
+        r = self.run_sh("up.sh", "--two")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("docker-compose.app.yaml has no app-2", r.stderr)
+        self.assertNotIn(" up ", self.docker_log())
+
+    def test_down_removes_both(self):
+        self.assertEqual(self.run_sh("down.sh").returncode, 0)
+        self.assertRegex(self.docker_log(), r"--profile two down -v")
+
+    def test_two_instances_are_started_on_demand(self):
+        self.two_instances("a-ok")
+        r = self.run_sh("test.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--wait app app-2", self.docker_log())
+        self.write(self.log, "")
+        self.assertEqual(self.run_sh("test.sh", FAKE_HEALTH_2="healthy").returncode, 0)
+        self.assertNotIn(" up ", self.docker_log())
+
+    def test_leftover_second_instance(self):
+        self.two_instances()
+        self.scenarios("a-ok")
+        r = self.run_sh("test.sh", FAKE_HEALTH_2="healthy")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("down -v", self.docker_log())
+        self.assertNotIn("--wait app app-2", self.docker_log())
+        r = self.run_sh("test.sh", "--no-reset", FAKE_HEALTH_2="healthy")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("chaos-app-2", r.stderr)
 
     def test_all_scenarios_reset_between_and_worst_exit(self):
         self.scenarios("a-ok", "b-refuted")

@@ -1,0 +1,25 @@
+spring:
+  application:
+    name: catalog-service
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  data:
+    mongodb:
+      uri: ${MONGO_URI:mongodb://localhost:27017/catalog?connectTimeoutMS=1000&socketTimeoutMS=3000&serverSelectionTimeoutMS=2000}
+    redis:
+      host: ${REDIS_HOST:localhost}
+      connect-timeout: 500ms
+      timeout: 500ms
+  elasticsearch:
+    uris: ${ELASTIC_URIS:http://localhost:9200}
+    connection-timeout: 1s
+    socket-timeout: 3s
+server:
+  shutdown: graceful
+management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+catalog:
+  feed-file: ${FEED_FILE:/var/feed/products.csv}

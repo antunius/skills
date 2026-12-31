@@ -2,16 +2,26 @@
 # Brings the app and its local dependencies up in Docker, ready for the failure tests.
 #   ./resilience/up.sh           bring up (rebuilds what changed)
 #   ./resilience/up.sh --fresh   delete this compose's local data first
+#   ./resilience/up.sh --two     also a second instance of the app (scenarios with "instances: 2")
 set -euo pipefail
 cd "$(dirname "$0")"
 compose() { docker compose -f docker-compose.chaos.yaml -f docker-compose.app.yaml "$@"; }
 
 fresh=0
-case "${1:-}" in
-  "") ;;
-  --fresh) fresh=1 ;;
-  *) sed -n '2,4p' "$0"; exit 2 ;;
-esac
+apps=(app)
+profile=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --fresh) fresh=1 ;;
+    --two) apps=(app app-2); profile=(--profile two) ;;
+    *) sed -n '2,5p' "$0"; exit 2 ;;
+  esac
+  shift
+done
+if [ "${#apps[@]}" -eq 2 ] && ! grep -q '^  app-2:' docker-compose.app.yaml; then
+  echo "docker-compose.app.yaml has no app-2: copy that service from the skill's templates/docker-compose.app.yaml" >&2
+  exit 2
+fi
 
 if ! docker info >/dev/null 2>&1; then
   echo "Docker is not running. Open Docker Desktop (or start the daemon) and try again." >&2
@@ -20,6 +30,12 @@ fi
 
 compose config --quiet
 if [ "$fresh" -eq 1 ]; then ./down.sh; fi
+
+# Without --two, a second instance left from before would go on running the OLD code next to the new one.
+if [ "${#apps[@]}" -eq 1 ] && docker inspect chaos-app-2 >/dev/null 2>&1; then
+  echo "removing chaos-app-2 (use --two to keep two instances)"
+  compose --profile two rm -sf app-2
+fi
 
 # Topics exist before the app starts: a consumer subscribed to a missing topic may take minutes to notice it.
 if [ -f topics.txt ]; then
@@ -46,9 +62,9 @@ if [ -f topics.txt ]; then
   fi
 fi
 
-if ! compose up -d --build --wait app; then
+if ! compose "${profile[@]+"${profile[@]}"}" up -d --build --wait "${apps[@]}"; then
   echo "The app did not come up. Last log lines:" >&2
-  compose logs --tail 80 app >&2 || true
+  compose "${profile[@]+"${profile[@]}"}" logs --tail 80 "${apps[@]}" >&2 || true
   echo "If it is 'port is already allocated', see who uses the port: docker ps" >&2
   exit 1
 fi

@@ -23,6 +23,7 @@ class StateTest(unittest.TestCase):
         self.repo = os.path.join(tempfile.mkdtemp(), "repo")
         self.addCleanup(shutil.rmtree, os.path.dirname(self.repo))
         shutil.copytree(os.path.join(HERE, "..", "assets", "sample_repo"), self.repo)
+        os.remove(os.path.join(self.repo, SRC, "BillingJob.java"))    # one entry less to account for
 
     def run_cmd(self, cmd, *args, code=None):
         out, err = io.StringIO(), io.StringIO()
@@ -154,6 +155,39 @@ class StateTest(unittest.TestCase):
         self.write("resilience/state.json", json.dumps(state_))
         self.run_cmd("status", code=0)
         self.run_cmd("save", code=0)
+
+    CONFIG = "src/main/resources/application.yml"
+    MONGO_URI = "mongodb://localhost:27017/store"
+
+    def test_known_warning_is_not_a_change(self):
+        self.edit(self.CONFIG, self.MONGO_URI, "${MONGO_URI}")
+        self.saved()
+        self.assertTrue(any("MongoDB timeout not verified" in w for w in self.state()["warnings"]))
+        self.assertIn("NO CHANGES", self.run_cmd("status", code=0))
+
+    def test_new_warning_is_shown_until_saved(self):
+        self.saved()
+        self.edit(self.CONFIG, self.MONGO_URI, "${MONGO_URI}")
+        text = self.run_cmd("status", code=1)
+        self.assertIn("NEW WARNINGS", text)
+        self.assertIn("MongoDB timeout not verified", text)
+        self.run_cmd("save", code=0)
+        self.write("src/main/resources/application-prod.yml", "a: [")      # another one: the first is not repeated
+        text = self.run_cmd("status", code=1)
+        self.assertIn("application-prod.yml", text)
+        self.assertNotIn("MongoDB timeout", text)
+
+    def test_registry_without_warnings_shows_all_until_saved(self):
+        self.edit(self.CONFIG, self.MONGO_URI, "${MONGO_URI}")
+        self.saved()
+        state_ = self.state()
+        del state_["warnings"]
+        self.write("resilience/state.json", json.dumps(state_))
+        text = self.run_cmd("status", code=1)
+        self.assertNotIn("NO REGISTRY", text)
+        self.assertIn("MongoDB timeout not verified", text)
+        self.run_cmd("save", code=0)
+        self.assertIn("NO CHANGES", self.run_cmd("status", code=0))
 
     def test_java_test_outside_the_package_is_pointed_out(self):
         for folder, noted in (("", True), ("resilience/", False)):

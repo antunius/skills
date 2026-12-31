@@ -236,7 +236,7 @@ def write(base: str, state: Dict[str, Any]) -> None:
 
 
 def empty() -> Dict[str, Any]:
-    return {"version": VERSION, "entries": {}, "code": {}, "environment": {}, "copied": {}, "risks": [], "tests": {}}
+    return {"version": VERSION, "entries": {}, "code": {}, "environment": {}, "copied": {}, "risks": [], "warnings": [], "tests": {}}
 
 
 def compare(old: Dict[str, Any], now: Dict[str, Any], base: str, repo: str, folder: str) -> Dict[str, Any]:
@@ -260,6 +260,7 @@ def compare(old: Dict[str, Any], now: Dict[str, Any], base: str, repo: str, fold
     disk = tests_on_disk(repo, folder)
     tests = old["tests"]
     files_now = copied(base)
+    known = old.get("warnings")                       # a registry from before they were saved does not have it
     runner = []
     for name, h in files_now.items():
         was = old["copied"].get(name)
@@ -280,6 +281,7 @@ def compare(old: Dict[str, Any], now: Dict[str, Any], base: str, repo: str, fold
                               if old["environment"].get(f) != now["environment"].get(f)),
         "runner": runner, "new_risks": [r for r in now["risks"] if r not in old["risks"]],
         "gone_risks": [r for r in old["risks"] if r not in now["risks"]],
+        "new_warnings": [w for w in now["warnings"] if not isinstance(known, list) or w not in known],
         "missing_topics": missing_topics, "unused": [f"topics.txt: {t}" for t in unused_topics]
         + [f"wiremock/mappings/ok/{s}" for s in unused_stubs(base, now)],
     }
@@ -360,7 +362,7 @@ def cmd_status(args: argparse.Namespace, repo: str, base: str) -> int:
     section(out, "TOPICS in the code without a line in topics.txt", d["missing_topics"], limit)
     section(out, "ENVIRONMENT: check whether compose, stubs or seed.sql have to follow", d["environment"], limit)
     section(out, "RUNNER", d["runner"], limit)
-    section(out, "warnings", now["warnings"], limit)
+    section(out, "NEW WARNINGS: what the scan could not verify", d["new_warnings"], limit)
     if len(out) == head:
         print(out[0] + "\nNO CHANGES. Do not read references or code: run every test (references/returning.md).")
         return 0
@@ -512,7 +514,7 @@ def cmd_save(args: argparse.Namespace, repo: str, base: str) -> int:
             for name, r in runs.items():
                 results[name] = {"verdict": r["verdict"], "at": r["at"]}
             state["tests"][test]["results"] = results
-    state.update(entries=entries, code=now["code"], environment=now["environment"], risks=now["risks"], copied=copied(base),
+    state.update(entries=entries, code=now["code"], environment=now["environment"], risks=now["risks"], warnings=now["warnings"], copied=copied(base),
                  saved_at=time.strftime("%Y-%m-%d"), commit=commit_of(repo))
     write(base, state)
     print(f"saved: {len(entries)} entry point(s), {len(state['tests'])} test(s)")

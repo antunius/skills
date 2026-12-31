@@ -5,9 +5,13 @@ spring:
     url: jdbc:postgresql://localhost:5432/store
     username: app
   data:
+    mongodb:
+      uri: mongodb://localhost:27017/store
     redis:
       host: localhost
       port: 6379
+  cache:
+    type: redis
   kafka:
     bootstrap-servers: localhost:9092
     producer:

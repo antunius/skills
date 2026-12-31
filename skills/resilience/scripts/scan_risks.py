@@ -4,7 +4,8 @@
     python scan_risks.py <repo> [--format text|json|markdown] [--output FILE]
                                 [--fail-on high|medium|low] [--include-tests] [--flows | --failure-points]
 
-Reads .java/.kt files and application*.{yml,yaml,properties}. The configuration is flattened into dotted keys
+Reads .java/.kt files, application*.{yml,yaml,properties}, the .sql files (tables and indexes), the .js files that create MongoDB
+indexes and the Maven/Gradle build files (which data stores the project uses). The configuration is flattened into dotted keys
 with relaxed binding (lowercase, without '-' or '_'), so `connect-timeout`, `connectTimeout` and
 `connect_timeout` are the same key. Methods are extracted approximately (annotations + signature +
 brace matching; `fun` in Kotlin). Ignores target/, build/, .git/, node_modules/ and, by default, src/test.
@@ -27,13 +28,19 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import error_paths as ep  # noqa: E402
+import missing_indexes  # noqa: E402
 import res_yaml  # noqa: E402
+import rules_elastic  # noqa: E402
+import rules_mongo  # noqa: E402
+import rules_redis  # noqa: E402
 from error_paths import DUPLICATE_CATCH, HANDLED_CATCH, match_brace  # noqa: E402
+from stores import RELATIONAL, URL, Stores, recognize, repo_key, repository_entity, repository_store, resolved  # noqa: E402
 
 HIGH, MEDIUM, LOW = "high", "medium", "low"
 SEVERITY_RANK = {LOW: 1, MEDIUM: 2, HIGH: 3}
 SKIP_DIRS = {"target", "build", ".git", "node_modules", ".gradle", ".idea", "out", ".mvn"}
 CONFIG_FILE = re.compile(r"^application[\w.-]*\.(ya?ml|properties)$")
+BUILD_FILE = re.compile(r"^(?:pom\.xml|build\.gradle(?:\.kts)?|.+\.versions\.toml)$")
 
 FIX = {
     "timeout": "Timeout per client — references/java-spring.md §2; references/patterns.md (Timeout)",
@@ -62,7 +69,39 @@ FIX = {
     "hikari": "spring.datasource.hikari.connection-timeout — references/java-spring.md §2",
     "statement": "statement_timeout in the URL, query timeout or spring.transaction.default-timeout — "
                  "references/java-spring.md §2",
+    "statement-mysql": "socketTimeout in the URL (ms, above the query timeout) and query timeout or spring.transaction.default-timeout — "
+                       "references/java-spring.md §2; references/faults/database.md (Missing index)",
+    "statement-oracle": "oracle.jdbc.ReadTimeout in spring.datasource.hikari.data-source-properties (ms, above the query timeout) and "
+                        "query timeout or spring.transaction.default-timeout — references/java-spring.md §2; "
+                        "references/faults/database.md (Missing index)",
+    "index": "Confirm with explain on a table of production size, then create the index without blocking writes, in a new migration — "
+             "references/faults/database.md (Missing index)",
+    "index-mysql": "Confirm with explain on a table of production size, then create index … algorithm=inplace lock=none in a new "
+                   "migration — references/faults/database.md (Missing index)",
+    "index-oracle": "Confirm with explain plan on a table of production size, then create index … online in a new migration "
+                    "(Standard Edition is reported to refuse it: test on your edition) — references/faults/database.md (Missing index)",
+    "index-postgres": "Confirm with explain on a table of production size, then create index concurrently in a new "
+                      "migration — references/faults/database.md (Missing index)",
+    "mongo-index": "Confirm with explain(\"executionStats\") on a collection of production size, then create the index in a migration — "
+                   "references/faults/mongodb.md (Missing index)",
+    "mongo-annotation": "Create the index in a migration (Mongock, a .js script), or indexOps(...) at startup — "
+                        "references/faults/mongodb.md (Index that nobody creates)",
+    "mongo-timeout": "timeoutMS (driver 5.2+) or socketTimeoutMS in the URI, above the slowest legitimate query — "
+                     "references/faults/mongodb.md (No operation timeout)",
     "redis": "spring.data.redis.timeout (and connect-timeout) — references/java-spring.md §2",
+    "redis-block": "SCAN with a COUNT, or a set with the names of the keys; UNLINK or FLUSHDB ASYNC to delete — "
+                   "references/faults/cache.md (Command that stops everybody)",
+    "redis-ttl": "spring.cache.redis.time-to-live or entryTtl for the cache, a Duration in set(key, value, duration) — "
+                 "references/faults/cache.md (Data that never expires)",
+    "redis-lock": "setIfAbsent(key, value, duration), one command — references/faults/cache.md (Lock without expiration)",
+    "es-wildcard": "An edge n-gram or a wildcard field for the search in the middle of the text, or match on the analyzed field — "
+                   "references/faults/elasticsearch.md (Leading wildcard)",
+    "es-text": "A keyword subfield (@MultiField) for the exact filter and the sort; match for the search in the text — "
+               "references/faults/elasticsearch.md (Exact filter on a text field)",
+    "es-refresh": "RefreshPolicy.NONE by default, and WAIT_UNTIL only where the caller has to read its own write — "
+                  "references/faults/elasticsearch.md (Refresh on every write)",
+    "es-bulk": "Read errors() and each item: retry the 429 ones, record the refused ones — "
+               "references/faults/elasticsearch.md (Bulk with partial failure)",
     "saga": "Saga: persisted state per step, idempotent compensation and resumption — templates/patterns/saga/; "
             "references/faults/consistency.md (Failure in the middle of a flow; per-step decision); "
             "references/java-spring.md §5.1",
@@ -77,6 +116,8 @@ FIX = {
                "(Error swallowed in the middle of the flow)",
     "background": "Wait for the result and handle the error, or record the step before it runs (outbox) — "
                   "references/faults/consistency.md (Error swallowed in the middle of the flow)",
+    "job": "Claim rows in the database (for update skip locked + lease + key per item), ShedLock or a lease with a token — "
+           "references/faults/coordination.md; templates/patterns/scheduled-job/",
     "acks": "acks=all + enable.idempotence=true in the producer — references/java-spring.md §4",
 }
 
@@ -140,6 +181,12 @@ READ_VERB = re.compile(
 DURABLE_FLOW = re.compile(
     r"\bsaga\w*(?:Repository|Repo|Store|Orchestrator|Manager|Definition)\b|\bio\.temporal\b|\bcamunda\b|"
     r"\borg\.axonframework\b|\bSagaLifecycle\b", re.I)
+# What keeps two instances of a scheduled job from doing the same work (@SchedulerLock is checked on the job itself).
+JOB_COORDINATION = re.compile(
+    r"skip[\s_]+locked|@SchedulerLock\b|\bexecuteWithLock\s*\(|\bpg_(?:try_)?advisory_\w*lock|\w*LockRegistry\b|"
+    r"\bRLock\b|\bgetLock\s*\(|\bInterProcessMutex\b|\bsetIfAbsent\s*\(|(?:\b|_)lease_?(?:token|until)\b|"
+    r"(?-i:[a-z]Lease(?:Token|Until)\b)", re.I)
+INSERTS = re.compile(r"^(?:save|insert|persist|merge)", re.I)
 COMPENSATION = re.compile(r"\bcompensa\w*\s*\(|\bcompensate\w*\s*\(|\bestorn\w*\s*\(|\brefund\w*\s*\(", re.I)
 LOOP = re.compile(r"\bfor\s*\(|\.\s*forEach\s*(?:\(|\{)")
 # Where a step writes: type of the field → store. Types that are not here and end in Client/Gateway count as HTTP.
@@ -262,6 +309,7 @@ class ConfigEntry:
     value: Any
     file: str
     line: int
+    profile: str = ""     # of the file name and of the section, as in on-profile: "prod", "dev | local"; "" = always
 
 
 class Config:
@@ -271,8 +319,8 @@ class Config:
         self.entries: Dict[str, List[ConfigEntry]] = {}
         self.files: List[str] = []
 
-    def add(self, key: str, value: Any, file: str, line: int) -> None:
-        self.entries.setdefault(key, []).append(ConfigEntry(value, file, line))
+    def add(self, key: str, value: Any, file: str, line: int, profile: str = "") -> None:
+        self.entries.setdefault(key, []).append(ConfigEntry(value, file, line, profile))
 
     def get(self, key: str) -> Optional[ConfigEntry]:
         vals = self.entries.get(key)
@@ -308,18 +356,33 @@ def _yaml_line(lines: List[str], key: str) -> int:
     return 1
 
 
+def _profile(name: str, section: Dict[str, Any]) -> str:
+    """Profiles of a file and of one of its sections, `spring.profiles` of Spring Boot 2 included."""
+    of_file = re.match(r"application-([\w.-]+)\.\w+$", os.path.basename(name))
+    own = [value_str(v) for k, v in section.items() if re.match(r"spring\.(?:config\.activate\.onprofile|profiles)(?:\.\d+)?$", k)]
+    either = [p.strip(" ()") for p in re.split(r"[|,]", ",".join(own)) if p.strip(" ()")] or [""]
+    return " | ".join(" & ".join(p for p in (of_file.group(1) if of_file else "", one) if p) for one in either)
+
+
 def parse_config_text(text: str, name: str, config: Config) -> Optional[str]:
     """Reads a configuration file into `config`. Returns an error message or None."""
     lines = text.splitlines()
     if name.endswith(".properties"):
+        sections: List[List[Tuple[str, str, int]]] = [[]]
         for i, raw in enumerate(lines, 1):
             s = raw.strip()
+            if s in ("#---", "!---"):
+                sections.append([])
             if not s or s[0] in "#!":
                 continue
             m = re.match(r"^([^=:\s]+)\s*[=:]\s*(.*)$", s)
             if m:
                 key = ".".join(norm_key(p) for p in m.group(1).split("."))
-                config.add(key, m.group(2).strip(), name, i)
+                sections[-1].append((key, m.group(2).strip(), i))
+        for section in sections:
+            profile = _profile(name, {key: value for key, value, _ in section})
+            for key, value, i in section:
+                config.add(key, value, name, i, profile)
         return None
     try:
         docs = res_yaml.load_all(text)
@@ -328,8 +391,10 @@ def parse_config_text(text: str, name: str, config: Config) -> Optional[str]:
     for doc in docs:
         if not isinstance(doc, dict):
             continue
-        for key, value in flatten(doc).items():
-            config.add(key, value, name, _yaml_line(lines, key))
+        flat = flatten(doc)
+        profile = _profile(name, flat)
+        for key, value in flat.items():
+            config.add(key, value, name, _yaml_line(lines, key), profile)
     return None
 
 
@@ -442,7 +507,7 @@ def extract_methods(text: str, kotlin: bool = False) -> List[Method]:
         paren = masked.index("(", m.start(1))
         close = match_brace(masked, paren, "(", ")")
         if not kotlin:
-            prev = masked[:m.start(1)].rstrip()
+            prev = masked[max(0, m.start(1) - 500):m.start(1)].rstrip()      # only its last word matters
             prev_word = re.search(r"(\w+)\s*$", prev)
             if name in KEYWORDS or prev.endswith(".") or (prev_word and prev_word.group(1) in ("new", "record")):
                 pos = m.end()
@@ -483,6 +548,7 @@ class SourceFile:
     kotlin: bool
     masked: str = ""
     methods: List[Method] = field(default_factory=list)
+    var_types: Dict[str, Optional[str]] = field(default_factory=dict, repr=False, compare=False)   # answers of _var_type
 
     def line_at(self, idx: int) -> int:
         return self.text.count("\n", 0, idx) + 1
@@ -549,6 +615,14 @@ class Scanner:
         self.include_tests = include_tests
         self.sources: List[SourceFile] = []
         self.config = Config()
+        self.sql_files: List[Tuple[str, str]] = []
+        self.changelog_tables: Set[str] = set()     # tables a Liquibase changelog in XML/YAML/JSON changes
+        self.build_files: List[Tuple[str, str]] = []
+        self.js_files: List[SourceFile] = []        # the ones that create or drop an index
+        self.clean: Dict[str, str] = {}             # file → text without comments, strings and positions kept
+        self.stores = Stores([], "")
+        self.repo_stores: Dict[str, str] = {}       # repo_key → store ("" when not recognized)
+        self.repo_entities: Dict[str, Tuple[str, str]] = {}   # repo_key → (file of the entity, "" when not found; its name)
         self.warnings: List[str] = []
         self.findings: List[Finding] = []
 
@@ -568,6 +642,19 @@ class Scanner:
                 err = parse_config_text(_read(path), rel, self.config)
                 if err:
                     self.warnings.append(err)
+            elif BUILD_FILE.match(fn):
+                self.build_files.append((rel, _read(path)))
+            elif fn.endswith(".sql"):
+                self.sql_files.append((rel, _read(path)))
+            elif fn.endswith(".js"):
+                text = _read(path)
+                if re.search(r"\b(?:create|ensure|drop)Index", text):
+                    self.js_files.append(SourceFile(path, rel, text, False, mask_source(text)))
+            elif fn.endswith((".xml", ".yml", ".yaml", ".json")):
+                text = _read(path)
+                if "databaseChangeLog" in text:
+                    self.changelog_tables.update(
+                        n.lower() for n in re.findall(r"\b(?:baseT|t)ableName\"?\s*[:=]\s*[\"']?(\w+)", text))
 
     def add(self, rule: str, severity: str, file: str, line: int, message: str, fix: str,
             confidence: str = MEDIUM) -> None:
@@ -575,16 +662,27 @@ class Scanner:
 
     def scan(self) -> List[Finding]:
         self.load()
+        self.clean = {src.rel: without_comments(src.text) for src in self.sources + self.js_files}
         self.entities: Dict[str, EntityInfo] = {}
         self.repos: Dict[str, str] = {}
         self.locked: set = set()
         for src in self.sources:
             for e in find_entities(src):
                 self.entities[e.name] = e
-            self.repos.update(find_repositories(src))
+            repos = find_repositories(src)
+            self.repos.update(repos)
+            for name in repos:
+                self.repo_stores[repo_key(src, name)] = repository_store(src, name, self.sources)
+                self.repo_entities[repo_key(src, name)] = repository_entity(src, name, self.sources)
             self.locked.update(locked_finders(src))
-        for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_multi_store_flow, self.r_listeners,
-                     self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_cache,
+        self.stores = recognize(self.config, self.build_files, self.sources)
+        relational = [n for n in self.stores.names if n in RELATIONAL]
+        if len(relational) > 1 and not self.stores.dialect:
+            self.warnings.append(f"more than one relational database ({', '.join(relational)}): the scan does not know which table "
+                                 "belongs to which; if they are separate services, scan each folder on its own")
+        for rule in (self.r_http, self.r_feign, self.r_retry, self.r_cb, self.r_dual_write, self.r_partial_flow, self.r_multi_store_flow, self.r_jobs,
+                     self.r_listeners,
+                     self.r_post, self.r_check_then_act, self.r_rmw, self.r_lifecycle, self.r_db, self.r_indexes, self.r_stores, self.r_cache,
                      self.r_kafka_acks):
             rule()
         self.findings.sort(key=lambda f: (-SEVERITY_RANK[f.severity], f.file, f.line, f.id))
@@ -727,10 +825,13 @@ class Scanner:
         for src in self.sources:
             for meth in src.methods:
                 cb = meth.annotation("CircuitBreaker")
-                if cb and "fallbackMethod" not in cb:
+                retry = meth.annotation("Retry")
+                if cb and "fallbackMethod" not in cb and "fallbackMethod" not in (retry or ""):
+                    where = ("; declare it on the @Retry, because on the @CircuitBreaker it would answer before the "
+                             "retry sees the failure" if retry else "")
                     self.add("RES-CB-01", LOW, src.rel, meth.line,
                              f"{meth.name}(): @CircuitBreaker without fallbackMethod — decide explicitly what "
-                             "happens with the circuit open (CallNotPermittedException)", "fallback", HIGH)
+                             f"happens with the circuit open (CallNotPermittedException){where}", "fallback", HIGH)
 
     # ---- consistency and messaging
     def r_dual_write(self) -> None:
@@ -771,9 +872,11 @@ class Scanner:
 
     @staticmethod
     def _var_type(src: SourceFile, var: str) -> Optional[str]:
-        m = re.search(r"\b([A-Z]\w*)(?:\s*<[^;=(){}]*>)?\s+" + re.escape(var) + r"\s*[;=,)]", src.masked) or \
-            re.search(r"\b" + re.escape(var) + r"\s*:\s*([A-Z]\w*)", src.masked)
-        return m.group(1) if m else None
+        if var not in src.var_types:                  # each answer reads the whole file: once per name, not per call
+            m = re.search(r"\b([A-Z]\w*)(?:\s*<[^;=(){}]*>)?\s+" + re.escape(var) + r"\s*[;=,)]", src.masked) or \
+                re.search(r"\b" + re.escape(var) + r"\s*:\s*([A-Z]\w*)", src.masked)
+            src.var_types[var] = m.group(1) if m else None
+        return src.var_types[var]
 
     def _callees(self, src: SourceFile, meth: Method) -> List[Tuple[int, Optional[str], str, List[Tuple[SourceFile, Method]]]]:
         """Calls in the body: (position, target type, name, repository methods that may serve it)."""
@@ -1167,6 +1270,62 @@ class Scanner:
         self._swallowed_steps()
         self._ignored_results()
 
+    @staticmethod
+    def _constants(src: SourceFile, code: str) -> str:
+        """Values of the CONSTANTS of the file that the code mentions: that is where the SQL often is."""
+        out = []
+        for name in sorted(set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", code))):
+            m = re.search(r"\b" + name + r"\b(?:\s*:\s*\w+)?\s*=(?!=)", src.masked)
+            if m:
+                stop = re.compile(r"\n\s*(?:@|\}|(?:\w+\s+)*(?:val|var|fun|class|init)\b)" if src.kotlin else ";").search(src.masked, m.end())
+                out.append(without_comments(src.text)[m.end():stop.start() if stop else len(src.text)])
+        return "\n".join(out)
+
+    def _reached_text(self, src: SourceFile, meth: Method, seen: Tuple[int, ...] = ()) -> str:
+        """Code and annotations of the method and of what it calls in the project, reads and repository queries included."""
+        if len(seen) > 6 or id(meth) in seen:
+            return ""
+        body = without_comments(meth.body)
+        parts = [without_comments(meth.header), body, self._constants(src, body)]
+        for _, typ, name, targets in self._callees(src, meth):
+            parts.append(typ or "")
+            parts += [self._reached_text(s, t, seen + (id(meth),)) for s, t in targets]
+            for s in self.types.get(typ or "", []) if not targets else []:      # interface: the query is in the annotation
+                for m in re.finditer(r"\b" + re.escape(name) + r"\s*\(", s.masked):
+                    declaration = without_comments(s.text)[header_start(s.masked, m.start(), 0):m.end()]
+                    parts += [declaration, self._constants(s, declaration)]
+        return "\n".join(parts)
+
+    def r_jobs(self) -> None:
+        """A scheduled job runs on every instance: with an effect and no coordination, each one repeats it."""
+        self._index_types()
+        self._index_stores()
+        self._index_events()
+        by_file = {src.rel: src for src in self.sources}
+
+        def inserts(st: FlowStep) -> bool:
+            if not st.store.startswith("database"):
+                return False
+            source, name = by_file[st.file], st.label.split(".")[-1]
+            line = sum(len(x) for x in source.text.splitlines(True)[:st.line - 1])
+            call = re.compile(r"\b" + re.escape(name) + r"\s*\(").search(source.masked, line)
+            args = without_comments(source.text)[call.end():match_brace(source.masked, call.end() - 1, "(", ")")] if call else ""
+            sql = re.search(r"\"\s*(insert|update|delete|merge)\b", args + self._constants(source, args), re.I)
+            return sql.group(1).lower() in ("insert", "merge") if sql else bool(INSERTS.match(name))
+
+        for src in self.sources:
+            for meth in src.methods:
+                if not re.search(r"@Scheduled\b", without_comments(meth.header)):
+                    continue
+                steps = self._steps(src, meth)
+                remote = [st for st in steps if st.store in ("http", "messaging", "mail")]
+                first = next(iter(remote or [st for st in steps if inserts(st)]), None)
+                if not first or JOB_COORDINATION.search(self._reached_text(src, meth)):
+                    continue
+                self.add("RES-JOB-01", MEDIUM if remote else LOW, src.rel, meth.line,
+                         f"{meth.name}(): scheduled job with an effect and nothing that coordinates instances — if more than "
+                         f"one instance runs, each one repeats it ({first.label} [{first.store}])", "job", MEDIUM)
+
     def _ignored_results(self) -> None:
         """The method turns the failure of a write into false/null and the caller does not look at it."""
         quiet: Dict[int, str] = {}
@@ -1370,6 +1529,19 @@ class Scanner:
                              f"liveness includes {', '.join(bad)}: the dependency goes down and Kubernetes restarts all "
                              "the pods in a cascade", "liveness", HIGH)
 
+    def _read_timeout(self, url: str) -> bool:
+        """A timeout of the MySQL or Oracle driver; 0 is none. In Postgres, socketTimeout is not looked at."""
+        def on(value: Any) -> bool:
+            text = resolved(value)
+            return text is None or bool(re.search(r"[1-9]", text))      # None: `${X}`, set somewhere else
+        properties = r"\.datasourceproperties[.\[]"
+        store = URL.search(url)
+        in_url = re.search(r"[?&]sockettimeout=(\$\{[^}]*\}|[^&}]*)", url) if store and store.group(1) in ("mysql", "mariadb") else None
+        return bool(in_url and on(in_url.group(1))) or any(
+            on(entries[0].value) for key, entries in self.config.entries.items()
+            if re.search(properties + r"oracle\.jdbc\.readtimeout$", key)
+            or self.stores.dialect == "mysql" and re.search(properties + r"sockettimeout$", key))
+
     def r_db(self) -> None:
         ds = self.config.with_prefix("spring.datasource.")
         if not ds:
@@ -1382,13 +1554,58 @@ class Scanner:
         url = value_str(entry.value).lower() if self.config.get("spring.datasource.url") else ""
         has_stmt = ("statement_timeout" in url or "statementtimeout" in url or "querytimeout" in url
                     or self.config.any_key(r"(?:\.query\.timeout|querytimeout)$")
-                    or self.config.has("spring.transaction.defaulttimeout")
+                    or self.config.has("spring.transaction.defaulttimeout") or self._read_timeout(url)
                     or any(re.search(r"@Transactional\s*\([^)]*timeout", s.masked) for s in self.sources))
         if not has_stmt:
+            dialect = self.stores.dialect
+            other = {"mysql": " — statement_timeout belongs to Postgres; in MySQL, socketTimeout",
+                     "oracle": " — statement_timeout belongs to Postgres; in Oracle, oracle.jdbc.ReadTimeout"}.get(dialect, "")
             self.add("RES-DB-02", LOW, entry.file, entry.line,
                      "no statement timeout (statement_timeout in the URL, query.timeout or "
-                     "spring.transaction.default-timeout): a stuck query holds the pool's connection", "statement",
+                     "spring.transaction.default-timeout): a stuck query holds the pool's connection" + other,
+                     f"statement-{dialect}" if other else "statement",
                      MEDIUM)
+
+    def r_indexes(self) -> None:
+        """A filter with no index reads the whole table: fast in tests, slow once the table grows."""
+        ddl = value_str(getattr(self.config.get("spring.jpa.hibernate.ddlauto"), "value", "")).lower()
+        found, unread = missing_indexes.find_missing(
+            self.sources, self.clean,
+            {key: entity for key, entity in self.repo_entities.items() if self.repo_stores[key] == "relational"}, self.sql_files,
+            self.changelog_tables, ddl in ("create", "create-drop", "update"),
+            self.stores.dialect)
+        dialect = self.stores.dialect
+        fix = f"index-{dialect}" if dialect else "index"
+        for m in found:
+            target = f"{m.table} ({', '.join(m.columns)})"
+            if m.foreign_key:
+                effect = ("deleting the parent row or changing its key locks the child table against writes and reads all of it"
+                          if dialect == "oracle" else
+                          "deleting the parent row or joining by it reads the whole table, with the parent locked meanwhile")
+                effect += "" if dialect else " (MySQL creates this index by itself)"
+                self.add("RES-DB-03", MEDIUM if dialect == "oracle" else LOW, m.file, m.line,
+                         f"foreign key without an index: {target} — {effect}", fix, MEDIUM if dialect else LOW)
+                continue
+            locks = m.write and dialect == "mysql"
+            notes = "; the update/delete locks every row it reads until the transaction ends (InnoDB, default isolation)" if locks else ""
+            unsure = m.by_foreign_key and not dialect and "mysql" in self.stores.names
+            notes += "; if the table is in MySQL, InnoDB already created the index of the foreign key" if unsure else ""
+            notes += "; an index helps only if the value searched is rare" if m.few_values else ""
+            notes += "; @Index/unique is on the entity, but the migrations do not create it" if m.annotated else ""
+            notes += f"; {m.others} more with the same filter" if m.others else ""
+            self.add("RES-DB-03", LOW if m.few_values and not locks or unsure else MEDIUM, m.file, m.line,
+                     f"query filters by {target} and no index starts with it — it reads the whole table, and as the table grows it holds "
+                     f"the pool's connections{notes}", fix, LOW if unsure else MEDIUM)
+        if unread:
+            self.warnings.append(f"indexes not verified: no readable DDL in the repository for {', '.join(unread)}")
+
+    def r_stores(self) -> None:
+        """The rules of each NoSQL store, in a module of its own."""
+        for module in (rules_mongo, rules_redis, rules_elastic):
+            hits, warnings = module.find(self)
+            for h in hits:
+                self.add(h.rule, h.severity, h.file, h.line, h.message, h.fix, h.confidence)
+            self.warnings += warnings
 
     def r_cache(self) -> None:
         cfg = self.config.any_key(r"^spring\.(?:data\.)?redis\.") or (
@@ -1432,15 +1649,16 @@ def summarize(findings: List[Finding]) -> Dict[str, int]:
     return {sev: sum(1 for f in findings if f.severity == sev) for sev in (HIGH, MEDIUM, LOW)}
 
 
-def render(findings: List[Finding], fmt: str, repo: str, warnings: List[str]) -> str:
+def render(findings: List[Finding], fmt: str, repo: str, warnings: List[str], stores: List[str]) -> str:
     summary = summarize(findings)
+    in_use = ", ".join(stores) or "none recognized"
     if fmt == "json":
-        return json.dumps({"repo": repo, "summary": summary, "warnings": warnings,
+        return json.dumps({"repo": repo, "summary": summary, "stores": stores, "warnings": warnings,
                            "findings": [asdict(f) for f in findings]}, ensure_ascii=False, indent=2) + "\n"
     if fmt == "markdown":
         out = [f"# Resilience risks — `{repo}`", "",
                f"**{len(findings)} finding(s):** {summary[HIGH]} high · {summary[MEDIUM]} medium · {summary[LOW]} low. "
-               "Every finding is a hypothesis: confirm it in the code before fixing.", ""]
+               "Every finding is a hypothesis: confirm it in the code before fixing.", "", f"**Data stores:** {in_use}", ""]
         titles = {HIGH: "High", MEDIUM: "Medium", LOW: "Low"}
         for sev in (HIGH, MEDIUM, LOW):
             group = [f for f in findings if f.severity == sev]
@@ -1459,6 +1677,7 @@ def render(findings: List[Finding], fmt: str, repo: str, warnings: List[str]) ->
         return "\n".join(out)
     lines = [f.text() for f in findings]
     lines += [f"WARNING  {w}" for w in warnings]
+    lines.append(f"stores: {in_use}")
     lines.append(f"{len(findings)} finding(s): {summary[HIGH]} high, {summary[MEDIUM]} medium, {summary[LOW]} low")
     return "\n".join(lines) + "\n"
 
@@ -1522,8 +1741,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         scanner.scan()
         findings, text = [], render_flows(scanner.flows(), args.format, args.repo)
     else:
-        findings, warnings = scan(args.repo, args.include_tests)
-        text = render(findings, args.format, args.repo, warnings)
+        scanner = Scanner(args.repo, args.include_tests)
+        findings = scanner.scan()
+        text = render(findings, args.format, args.repo, scanner.warnings, scanner.stores.names)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text)

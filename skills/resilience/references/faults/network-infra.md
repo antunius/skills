@@ -6,13 +6,23 @@ Failures that do not belong to a specific dependency, but to the ground the serv
 
 **Symptom:** some of the instances see a dependency and some do not; errors on a single replica only; hanging connections (dropped packets produce no RST, so the client waits for the whole timeout); in Kafka, a consumer expelled from the group; with a distributed lock, two owners.
 
-**How to inject:** disconnect the container from the compose network (packets vanish, no RST), or blackhole every proxy of one instance.
+**How to inject:** disconnect one of two instances from the compose network (packets vanish, no RST). HTTP load does not reach `chaos-app-2` (the `app` proxy points only to the first instance), so what shows the partition is work that both do by themselves: a scheduled job or a consumer.
 ```yaml
+instances: 2
 faults:
-  - type: command
-    run: "docker network disconnect resilience_default app-2"
-    undo: "docker network connect resilience_default app-2"
-load: {method: GET, path: /orders/p-1, requests: 500, concurrency: 20, client_timeout_s: 3}
+  - {type: toxic, proxy: shipping, toxic: latency, attributes: {latency: 300}}      # the cut lands with work in progress
+  - type: command                                  # ADJUST: 50 rows due, as in scheduled-job-two-instances.yaml
+    run: "docker exec chaos-postgres psql -U app -d app -c \"insert into invoice (id, amount) select 2000 + n, 10 from generate_series(1, 50) n\""
+  - type: command                                  # cuts only once chaos-app-2 owns rows; if it never does, INCONCLUSIVE
+    when: during
+    delay_s: 0
+    run: "o=$(docker inspect -f '{{.Config.Hostname}}' chaos-app-2); for i in $(seq 60); do n=$(docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from invoice where owner = '$o' and status = 'DUE' and lease_until > now()\"); if [ \"$n\" -gt 0 ]; then docker network disconnect resilience-isolated chaos-app-2; exit; fi; sleep 0.3; done; exit 1"
+    undo: "docker network connect resilience-isolated chaos-app-2"
+hold_s: 90                                         # > lease of the rows the isolated instance had claimed
+invariants:
+  - name: every invoice charged by whoever was left
+    command: "docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from ledger_entry where invoice_id between 2001 and 2050\""
+    expect: 50
 ```
 
 **What breaks without protection:** without connect/read timeouts, threads stuck until TCP gives up (minutes, because of the kernel's retransmissions); the isolated replica stays "ready" because readiness tests nothing, and the load balancer sends traffic to it; a TTL lock in Redis without fencing lets the isolated instance keep believing it holds the lock.
@@ -93,8 +103,8 @@ hold_s: 30
 ```yaml
 faults:
   - type: command
-    run: "docker compose -f resilience/docker-compose.chaos.yaml stop app-2 && docker compose -f resilience/docker-compose.chaos.yaml run -d --name app-2-skew -e LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 -e FAKETIME=-5m app-2"
-    undo: "docker rm -f app-2-skew && docker compose -f resilience/docker-compose.chaos.yaml start app-2"
+    run: "docker compose -f resilience/docker-compose.chaos.yaml -f resilience/docker-compose.app.yaml --profile two stop app-2 && docker compose -f resilience/docker-compose.chaos.yaml -f resilience/docker-compose.app.yaml --profile two run -d --no-deps --name app-2-skew -e LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 -e FAKETIME=-5m app-2"
+    undo: "docker rm -f app-2-skew && docker compose -f resilience/docker-compose.chaos.yaml -f resilience/docker-compose.app.yaml --profile two start app-2"
 ```
 The image must have `libfaketime` installed; on Kubernetes, Chaos Mesh `TimeChaos` (`injectors.md` §8).
 
