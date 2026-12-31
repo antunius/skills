@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -34,7 +35,10 @@ ALL_RULES = {
     "RES-HTTP-01", "RES-HTTP-02", "RES-RETRY-01", "RES-RETRY-02", "RES-CB-01", "RES-CONS-01", "RES-CONS-02",
     "RES-CONS-03", "RES-CONS-04", "RES-CONS-05", "RES-CONS-06", "RES-CONS-07", "RES-CONS-08", "RES-MSG-01",
     "RES-MSG-02", "RES-MSG-03", "RES-BIZ-01", "RES-BIZ-02", "RES-BIZ-03", "RES-LIFE-01", "RES-LIFE-02",
-    "RES-DB-01", "RES-DB-02", "RES-CACHE-01", "RES-KAFKA-01",
+    "RES-DB-01", "RES-DB-02", "RES-DB-03", "RES-CACHE-01", "RES-KAFKA-01", "RES-JOB-01",
+    "RES-MONGO-01", "RES-MONGO-02", "RES-MONGO-03",
+    "RES-REDIS-01", "RES-REDIS-02", "RES-REDIS-03",
+    "RES-ES-01", "RES-ES-02", "RES-ES-03", "RES-ES-04",
 }
 
 
@@ -170,6 +174,9 @@ class TestScanSampleRepo(unittest.TestCase):
         self.assertRule("RES-CONS-05", "CheckoutService.java", "high")
         self.assertRule("RES-CONS-06", "ShipmentListener.java", "high")
 
+    def test_scheduled_job(self):
+        self.assertRule("RES-JOB-01", "BillingJob.java", "medium")
+
     def test_business_rules(self):
         self.assertRule("RES-BIZ-01", "OrderController.java", "medium")
         self.assertRule("RES-BIZ-02", "OrderService.java", "medium")
@@ -182,7 +189,17 @@ class TestScanSampleRepo(unittest.TestCase):
         self.assertRule("RES-LIFE-02", "application.yml", "high")
         self.assertRule("RES-DB-01", "application.yml", "low")
         self.assertRule("RES-DB-02", "application.yml", "low")
+        self.assertRule("RES-DB-03", "CustomerRepository.java", "medium")
+        self.assertRule("RES-DB-03", "V1__store.sql", "low")
         self.assertRule("RES-CACHE-01", "application.yml", "medium")
+        self.assertRule("RES-REDIS-01", "ProductCache.java", "high")
+        self.assertRule("RES-REDIS-02", "application.yml", "medium")
+        self.assertRule("RES-REDIS-02", "ProductCache.java", "low")
+        self.assertRule("RES-REDIS-03", "ProductCache.java", "medium")
+        self.assertRule("RES-ES-01", "CatalogRepository.java", "medium")
+        self.assertRule("RES-ES-02", "CatalogSearch.java", "medium")
+        self.assertRule("RES-ES-03", "CatalogSearch.java", "medium")
+        self.assertRule("RES-ES-04", "CatalogSearch.java", "high")
 
     def test_src_test_is_ignored_by_default(self):
         self.assertFalse(any("src/test" in f.file for f in self.findings))
@@ -239,6 +256,36 @@ class TestMissedFailureEvals(unittest.TestCase):
         self.assertIn("RES-RETRY-01", self.codes("java-missed-audit-never-ran"))
 
 
+class TestSkillPages(unittest.TestCase):
+    ROOT = os.path.dirname(SCRIPTS)
+    # What makes the skill load. A shorter description may change the wording around them, never drop one.
+    TRIGGERS = (
+        "failures", "Java/Spring", "Toxiproxy", "WireMock", "Chaos Monkey", "Docker", "Testcontainers", "microservice pattern", "timeout",
+        "retry with backoff", "circuit breaker", "bulkhead", "fallback", "idempotency key", "inbox", "outbox", "saga", "optimistic lock",
+        "graceful shutdown", "load shedding", "proven before/after", "what if", "API", "database", "Kafka", "Redis", "goes down or gets slow",
+        "endpoint/consumer", "fails midway", "resilience", "chaos engineering", "gameday", "cascading failure", "Resilience4j", "Hystrix",
+        "rate limit", "idempotency,", "double click", "duplicate charge or message", "out of order", "DLQ/DLT", "consumer lag", "dual write",
+        "partial flow", "compensation", "race condition", "oversell", "scheduled job on several replicas", "distributed lock", "ShedLock",
+        "liveness/readiness", "reproduce an incident", "why its audit missed one", "logic bugs without failure/concurrency",
+        "telemetry", "postmortems", "(use observability)", "load testing",
+        "MySQL", "Oracle", "MongoDB", "Elasticsearch")
+
+    def test_skill_description_fits(self):
+        with open(os.path.join(self.ROOT, "SKILL.md"), encoding="utf-8") as fh:
+            description = re.search(r"^description: (.*)$", fh.read(), re.M).group(1)
+        self.assertLessEqual(len(description), 1024)
+        self.assertNotIn(": ", description)          # without quotes, it would not be valid YAML
+        for term in self.TRIGGERS:
+            with self.subTest(term=term):
+                self.assertIn(term, description)
+
+    def test_fixes_point_to_pages_that_exist(self):
+        for key, text in scan_risks.FIX.items():
+            for path in re.findall(r"(?:references|templates)/[\w./-]+[\w/]", text):
+                with self.subTest(fix=key, path=path):
+                    self.assertTrue(os.path.exists(os.path.join(self.ROOT, path)))
+
+
 class TestScanFixtures(unittest.TestCase):
     """Inline fixtures per rule (positive and negative cases)."""
 
@@ -259,6 +306,9 @@ class TestScanFixtures(unittest.TestCase):
 
     def found(self) -> List[scan_risks.Finding]:
         return scan_risks.scan(self.tmp)[0]
+
+    def warnings(self) -> List[str]:
+        return scan_risks.scan(self.tmp)[1]
 
     def retried(self, body: str, extra: str = "") -> List[str]:
         self.java("G.java", """class G {
@@ -365,6 +415,21 @@ class TestScanFixtures(unittest.TestCase):
     def test_circuit_breaker_with_fallback_is_clean(self):
         self.java("G.java", 'class G { @CircuitBreaker(name = "x", fallbackMethod = "fb") Quote c() { return null; } }')
         self.assertEqual(self.ids(), [])
+
+    def test_fallback_on_the_retry_covers_the_circuit_breaker(self):
+        """The retry is the outer layer: its fallback also answers for the open circuit."""
+        self.java("G.java", """class G {
+            @Retry(name = "x", fallbackMethod = "fb") @CircuitBreaker(name = "x") Quote c() { return null; } }""")
+        self.assertNotIn("RES-CB-01", self.ids())
+
+    def test_missing_fallback_is_asked_for_on_the_retry(self):
+        """A fallback on the @CircuitBreaker answers before the @Retry sees the failure: the scan must not ask for it."""
+        self.java("G.java", 'class G { @Retry(name = "x") @CircuitBreaker(name = "x") Quote c() { return null; } }')
+        found = [f for f in self.found() if f.id == "RES-CB-01"]
+        self.assertEqual(len(found), 1)
+        self.assertIn("declare it on the @Retry", found[0].message)
+        self.java("G.java", 'class G { @CircuitBreaker(name = "x") Quote c() { return null; } }')
+        self.assertNotIn("@Retry", next(f for f in self.found() if f.id == "RES-CB-01").message)
 
     def test_dual_write_variants(self):
         self.java("S.java", """class S { void f(P p) { jdbcTemplate.update("insert", p.id());
@@ -627,6 +692,108 @@ class B {}""")
         self.java("S.java", code % "return Receipt.pending(o.id());")
         self.assertEqual([f for f in self.found() if f.id.startswith("RES-CONS")], [])
 
+    # ---- scheduled jobs (RES-JOB-01)
+    JOB = """class J { private final PaymentClient payment; private final InvoiceRepository invoices;
+        private final JdbcTemplate jdbc; private final JavaMailSender mail; private final LockingTaskExecutor executor;
+        @Scheduled(cron = "0 0 2 * * *") %s void run() { %s } }"""
+
+    def jobs(self, body: str, header: str = "") -> List[str]:
+        self.clients()
+        self.java("J.java", self.JOB % (header, body))
+        return [f.severity for f in self.found() if f.id == "RES-JOB-01"]
+
+    def test_job_without_protection(self):
+        for body, expected in (
+                ("payment.charge(1L);", ["medium"]), ("mail.send(m);", ["medium"]),
+                ('kafkaTemplate.send("t", e);', ["medium"]), ("payment.charge(1L); // ShedLock would help", ["medium"]),
+                ("invoices.save(i);", ["low"]), ('jdbc.update("insert into report values (1)");', ["low"]),
+                ('jdbc.update("""\n    insert into report values (1)""");', ["low"]),
+                ('jdbc.update("delete from token where expired");', []), ('jdbc.update("update t set x = 1");', []),
+                ("invoices.deleteExpired();", []), ("invoices.findAll();", [])):
+            with self.subTest(body=body):
+                self.assertEqual(self.jobs(body), expected)
+
+    def test_job_protections(self):
+        for header, body in (
+                ('@SchedulerLock(name = "j")', ""),
+                ("", 'jdbc.query("select id from invoice for update skip locked", m);'),
+                ("", 'jdbc.query("select pg_try_advisory_xact_lock(1)", m);'),
+                ("", "executor.executeWithLock(r, c);"),
+                ("", 'jdbc.update("update job_lease set lease_until = now() where token = ?", t);')):
+            with self.subTest(header=header, body=body):
+                self.assertEqual(self.jobs(body + " payment.charge(1L);", header), [])
+
+    def test_lock_on_one_job_does_not_cover_the_other(self):
+        self.clients()
+        self.java("J.java", """class J { private final PaymentClient payment;
+            @Scheduled(fixedDelay = 1) @SchedulerLock(name = "a") void a() { payment.charge(1L); }
+            @Scheduled(fixedDelay = 1) void b() { payment.charge(2L); } }""")
+        self.assertEqual([f.message.split("(")[0] for f in self.found() if f.id == "RES-JOB-01"], ["b"])
+
+    def test_job_protection_outside_the_job(self):
+        head = "class J { private final PaymentClient payment; %s @Scheduled(fixedDelay = 1) void run() { %s } }"
+        query = '@Query(value = "select * from invoice for update skip locked", nativeQuery = true)'
+        for field, body, files in (
+                ("private final InvoiceRepository repo;", "for (var i : repo.claimDue()) payment.charge(1L);",
+                 {"InvoiceRepository.java": "interface InvoiceRepository extends JpaRepository<Invoice, Long> { %s "
+                                            "List<Invoice> claimDue(); }" % query}),
+                ("private final ClaimDao dao;", "dao.claim().forEach(i -> payment.charge(1L));",
+                 {"ClaimDao.java": 'class ClaimDao { static final String SQL = "select 1 for update skip locked"; '
+                                   "List<Long> claim() { return jdbc.query(SQL, m); } }"}),
+                ("private final B b;", "b.bill();",
+                 {"B.java": 'class B { private final PaymentClient payment; @SchedulerLock(name = "b") '
+                            "void bill() { payment.charge(1L); } }"}),
+                ("private final RedisLockRegistry locks;", 'if (locks.obtain("x").tryLock()) payment.charge(1L);', {}),
+                ("private final RedissonClient redisson;", 'if (redisson.getLock("x").tryLock()) payment.charge(1L);', {}),
+                ("", 'q.setHint("x", LockOptions.SKIP_LOCKED); payment.charge(1L);', {})):
+            with self.subTest(body=body):
+                self.clients()
+                for name, text in files.items():
+                    self.java(name, text)
+                self.java("J.java", head % (field, body))
+                self.assertEqual([f.file for f in self.found() if f.id == "RES-JOB-01"], [])
+
+    def test_job_protection_that_is_not_one(self):
+        self.assertEqual(self.jobs("payment.charge(1L); auth.releaseToken();"), ["medium"])
+        self.clients()
+        self.java("J.java", """class J { private final PaymentClient payment; private final JdbcTemplate jdbc;
+            @Scheduled(fixedDelay = 1) void a() { jdbc.query("select 1 for update skip locked", m); payment.charge(1L); }
+            @Scheduled(fixedDelay = 1) void b() { payment.charge(2L); }
+            // @Scheduled(fixedDelay = 1)
+            void c() { payment.charge(3L); } }""")
+        self.assertEqual([f.message.split("(")[0] for f in self.found() if f.id == "RES-JOB-01"], ["b"])
+
+    def test_job_insert_in_a_constant_and_kotlin_statement(self):
+        self.java("J.java", """class J { private final JdbcTemplate jdbc;
+            static final String ADD = "insert into report values (1)"; static final String DROP = "delete from report";
+            @Scheduled(fixedDelay = 1) void a() { jdbc.update(ADD); }
+            @Scheduled(fixedDelay = 1) void b() { jdbc.update(DROP); } }""")
+        self.java("K.kt", """class K(private val invoices: InvoiceRepository, private val jdbc: JdbcTemplate) {
+            @Scheduled(fixedDelay = 1)
+            fun k() {
+                invoices.save(Invoice())
+                jdbc.update("delete from t")
+            }
+        }""")
+        self.assertEqual(sorted((f.message.split("(")[0], f.severity) for f in self.found() if f.id == "RES-JOB-01"),
+                         [("a", "low"), ("k", "low")])
+
+    def test_job_reaches_the_effect_through_a_service(self):
+        self.clients()
+        self.java("B.java", "class B { private final PaymentClient payment; void bill() { payment.charge(1L); } }")
+        self.java("J.java", "class J { private final B b; @Scheduled(fixedDelay = 1) void run() { b.bill(); } }")
+        self.assertEqual([f.file.split("/")[-1] for f in self.found() if f.id == "RES-JOB-01"], ["J.java"])
+
+    def test_kotlin_job(self):
+        self.clients()
+        self.java("J.kt", """class J(private val payment: PaymentClient) {
+            @Scheduled(fixedDelay = 1) fun run() { payment.charge(1L) } }""")
+        self.assertEqual([f.severity for f in self.found() if f.id == "RES-JOB-01"], ["medium"])
+
+    def test_pattern_templates_have_no_unprotected_job(self):
+        found, _ = scan_risks.scan(os.path.join(TEMPLATES, "patterns"))
+        self.assertEqual([(f.file, f.line) for f in found if f.id == "RES-JOB-01"], [])
+
     def test_flows_cli(self):
         self.java("L.java", """class L { private final ARepository a; private final MongoTemplate mongo;
             @KafkaListener(topics = "t") void on(Event e) { a.save(x(e)); mongo.insert(y(e)); } }""")
@@ -769,6 +936,214 @@ class B {}""")
                   "  jpa:\n    properties:\n      jakarta.persistence.query.timeout: 5000\n")
         self.assertEqual(self.ids(), [])
 
+    # ---- missing index (RES-DB-03)
+    DDL = """create table orders (id bigint primary key, customer_id bigint not null, email text, status text,
+        created_at timestamptz, code text unique);
+        """
+    ENTITY = """@Entity @Table(name = "orders"%s) class Order { @Id private Long id; private String email; private String status;
+        @ManyToOne @JoinColumn(name = "customer_id") private Customer customer; private Instant createdAt; private String code; }"""
+
+    def filters(self, ddl: str, *queries: str, table: str = "") -> List[Tuple[str, str]]:
+        """(table and columns, severity) reported for these repository methods."""
+        write(os.path.join(self.tmp, "src/main/resources/db/migration/V1__a.sql"), ddl)
+        self.java("Order.java", self.ENTITY % table)
+        self.java("OrderRepository.java", "interface OrderRepository extends JpaRepository<Order, Long> { %s }" % " ".join(queries))
+        return self.indexes()
+
+    def indexes(self) -> List[Tuple[str, str]]:
+        return [(re.search(r"\w+ \([^—]*?\)(?= and| —)", f.message).group(0), f.severity) for f in self.found() if f.id == "RES-DB-03"]
+
+    def test_index_missing_for_a_query(self):
+        native = '@Query(value = "%s", nativeQuery = true) List<Order> q();'
+        jpql = '@Query("%s") List<Order> q(Long id);'
+        for query, expected in (
+                ("List<Order> findByEmail(String e);", "orders (email)"),
+                ("boolean existsByCustomerId(Long id);", "orders (customer_id)"),
+                ("List<Order> findByCustomer(Customer c);", "orders (customer_id)"),
+                ("List<Order> findByCustomerIdAndStatusOrderByCodeDesc(Long id, String s);", "orders (customer_id, status)"),
+                ("List<Order> findByCodeOrEmail(String c, String e);", "orders (email)"),
+                ("List<Order> findByCodeIgnoreCase(String c);", "orders (upper(code))"),
+                ("List<Order> findByCreatedAtBefore(Instant i);", "orders (created_at)"),
+                (jpql % "select o from Order o where o.customer.id = :id and o.createdAt > :d", "orders (customer_id, created_at)"),
+                (native % "select * from orders where email = ? order by code", "orders (email)"),
+                (native % "select 1 from item i join orders o on o.id = i.order_id where o.email = ?", "orders (email)"),
+                (native % "delete from orders where id in (select id from orders where created_at < now() limit 10)", "orders (created_at)"),
+                (native % "update orders set status = 'X', code = null where created_at between ? and ? and status = 'A'",
+                 "orders (created_at, status)")):
+            with self.subTest(query=query):
+                self.assertEqual(self.filters(self.DDL, query), [(expected, "medium")])
+
+    def test_index_that_serves_the_query(self):
+        for ddl, query in (
+                ("", "Order findByCode(String c);"), ("", "Order findByIdAndEmail(Long id, String e);"),
+                ("create index i on orders (email, status);", "Order findByEmail(String e);"),
+                ("create index concurrently if not exists i on public.orders using btree (email);", "Order findByEmail(String e);"),
+                ("create index on orders (email);", "Order findByEmail(String e);"),
+                ("create index i on orders (upper(email));", "Order findByEmailIgnoreCase(String e);"),
+                ("create index i on orders (created_at) where status = 'DUE';", "List<Order> findByStatus(String s);"),
+                ("alter table orders add constraint u unique (email);", "Order findByEmail(String e);"),
+                # no index would serve these
+                ("", "List<Order> findByEmailContaining(String e);"), ("", "List<Order> findByEmailNot(String e);"),
+                ("", '@Query(value = "select * from orders where email like \'%x\'") List<Order> q();'),
+                ("", '@Query("select o from Order o where o.id = :id") Order findByEmail(Long id);'),
+                # not a column of this table: nothing can be said
+                ("", "List<Order> findByCustomerEmail(String e);")):
+            with self.subTest(ddl=ddl, query=query):
+                self.assertEqual(self.filters(self.DDL + ddl, query), [])
+
+    JOINS = DDL + """create index o on orders (customer_id);
+        create table order_items (id bigint primary key, order_id bigint references orders(id), sku text, quantity int);
+        create index i1 on order_items (order_id); create index i2 on order_items (sku);
+        create table customers (id bigint primary key, email text unique, tier text);
+        """
+
+    def joined(self, query: str, native: bool = False) -> List[Tuple[str, str]]:
+        self.java("OrderItem.java", """@Entity @Table(name = "order_items") class OrderItem { @Id private Long id; @ManyToOne private Order order;
+            private String sku; private int quantity; }""")
+        self.java("Customer.java", '@Entity @Table(name = "customers") class Customer { @Id private Long id; private String email; private String tier; }')
+        with mock.patch.object(type(self), "ENTITY", self.ENTITY.replace(
+                "private Instant", '@OneToMany(mappedBy = "order") private List<OrderItem> items; private Instant')):
+            return self.filters(self.JOINS, '@Query(value = "%s", nativeQuery = %s) List<Order> q(String a);' % (query, str(native).lower()))
+
+    def test_index_of_another_table_serves_the_join(self):
+        """The query enters by one indexed column and reaches the other tables by their keys."""
+        for query in (
+                "select o.* from orders o join order_items i on i.order_id = o.id where i.sku = ? and o.email = ?",
+                "select o.* from orders o, order_items i where i.order_id = o.id and i.sku = ? and o.email = ?",
+                "select o.* from orders o join order_items i on i.order_id = o.id and i.sku = ? where o.email = ?",
+                "select o.* from orders o join order_items i on i.order_id = o.id where sku = ? and o.email = ?",
+                "select o.* from customers c left join orders o on o.customer_id = c.id where c.email = ? and o.email = 'X'",
+                "select o.* from orders o where o.customer_id = ? and exists (select 1 from order_items i where i.order_id = o.id and i.quantity > 5)",
+                "select o.* from orders o where o.customer_id = ? and exists (select 1 from order_items i where o.id = i.order_id and i.quantity > 5)",
+                "select o.* from orders o where o.customer_id = ? and exists (select 1 from order_items where order_id = o.id and quantity > 5)",
+                "with t as (select id from orders where code = ?) select o.* from t join orders o on o.id = t.id where o.email = ?",
+                "with recursive t(id) as (select id from orders where code = ?) select o.* from orders o join t on t.id = o.id where o.email = ?",
+                "select o.* from (select id from orders where code = ?) t join orders o on o.id = t.id where o.email = ?",
+                "select o.* from unnest(?) as t(id) join orders o on o.id = t.id where o.email = ?",
+                "select * from search_orders(?) where email = ?",
+                "select o.* from orders o join customers c on c.id = o.customer_id where (c.email = ? or c.id = 3) and o.email = ?",
+                "select o.* from orders o join customers c on (c.id = o.customer_id and c.email = ?) where o.email = ?",
+                "select o.* from orders o where (o.code = ? or o.customer_id = 3) and o.email = ?",
+                "select o.* from orders o join customers c on c.id = o.customer_id where ? = c.email and o.email = ?",
+                "update order_items i set quantity = 0 from orders o join customers c on c.id = o.customer_id where o.id = i.order_id and i.sku = ? and c.tier = 'X'",
+                "delete from orders o using customers c, order_items i where c.id = o.customer_id and i.order_id = o.id and c.email = ? and o.email = ?"):
+            with self.subTest(query=query):
+                self.assertEqual(self.joined(query, native=True), [])
+        for query in ("select o from Order o where o.customer.id = :a and not exists (select 1 from OrderItem i where i.order.id = o.id and i.quantity > 5)",
+                      "select o from Order o join o.items i where i.sku = :a and o.email = :b",
+                      "select o from Order o join fetch o.customer c where c.email = :a and o.email = :b",
+                      "select o from Order o join o.customer c where c = :a and o.email = :b",
+                      "select o from Order o where o.code = :a and exists (select 1 from o.items i where i.sku = :b)",
+                      "select o from #{#entityName} o join o.items i where i.sku = :a",
+                      "select o from Order o where o.customer.email = :a and o.email = :b"):
+            with self.subTest(query=query):
+                self.assertEqual(self.joined(query), [])
+                self.assertEqual(self.warnings(), [])
+
+    def test_index_missing_in_a_join(self):
+        for query, native, expected in (
+                ("select o.* from orders o join order_items i on i.order_id = o.id where i.quantity > 5 and o.email = ?", True,
+                 ["order_items (quantity)", "orders (email)"]),
+                ("select o.* from orders o join order_items i on i.order_id = o.id where o.email = ?", True, ["orders (email)"]),
+                ("select o.* from orders o where o.code = ? and exists (select 1 from order_items i where i.quantity > 5)", True, ["order_items (quantity)"]),
+                # an optional table is not where the query enters
+                ("select o.* from orders o left join order_items i on i.order_id = o.id where i.id is null and o.email = ?", True, ["orders (email)"]),
+                ("select o.* from orders o left join order_items i on i.order_id = o.id and i.sku = 'X' where o.email = ?", True, ["orders (email)"]),
+                ("select o.* from orders o left outer join customers c on c.id = o.customer_id where o.email = ? and c.email is null", True, ["orders (email)"]),
+                ("select o.* from orders o left join order_items i on i.order_id = o.id and i.id = (select max(x.id) from order_items x "
+                 "where x.order_id = o.id) where o.email = ?", True, ["orders (email)"]),
+                # both sides of the `or` need an index
+                ("select o.* from orders o where (o.code = ? or o.status = 'A') and o.email = ?", True, ["orders (email)"]),
+                ("select o from Order o left join o.items i where i.id is null and o.email = :a", False, ["orders (email)"]),
+                ("select o from Order o where o.customer.tier = :a and o.email = :b", False, ["customers (tier)", "orders (email)"]),
+                ("select o from Order o where o.code = :a and exists (select 1 from o.items i where i.quantity > 5)", False, ["order_items (quantity)"]),
+                ("select o from Order o join fetch o.items where o.email = :a", False, ["orders (email)"]),
+                ("select o from Order o left join fetch o.items i where o.email = :a", False, ["orders (email)"]),
+                ("select o from Order o join o.items i where i.quantity > 5", False, ["order_items (quantity)"]),
+                ("select o from Order o join o.customer c where c.tier = :a", False, ["customers (tier)"])):
+            with self.subTest(query=query):
+                self.assertEqual(sorted(f[0] for f in self.joined(query, native)), expected)
+                self.assertEqual(self.warnings(), [])
+
+    def test_index_message_does_not_depend_on_the_order_of_the_methods(self):
+        names = [self.filters(self.DDL, *queries)[0][0] for queries in (
+            ("Order findByEmailAndCreatedAt(String e, Instant i);", "Order findByCreatedAtAndEmail(Instant i, String e);"),
+            ("Order findByCreatedAtAndEmail(Instant i, String e);", "Order findByEmailAndCreatedAt(String e, Instant i);"))]
+        self.assertEqual(names[0], names[1])
+
+    def test_index_second_column_and_unrelated_partial_do_not_serve(self):
+        for ddl in ("create index i on orders (status, email);", "create index i on orders (code) where status = 'DUE';",
+                    "-- create index i on orders (email);", "create index i on orders (email); drop index i;"):
+            with self.subTest(ddl=ddl):
+                self.assertEqual(self.filters(self.DDL + ddl, "Order findByEmail(String e);"), [("orders (email)", "medium")])
+
+    def test_index_migrations_apply_in_version_order(self):
+        write(os.path.join(self.tmp, "src/main/resources/db/migration/V10__b.sql"), "drop index i;")
+        write(os.path.join(self.tmp, "src/main/resources/db/migration/V2__b.sql"), "create index i on orders (email);")
+        self.assertEqual(self.filters(self.DDL, "Order findByEmail(String e);"), [("orders (email)", "medium")])
+
+    def test_index_few_values_is_low_and_repeated_filter_is_one_finding(self):
+        self.assertEqual(self.filters(self.DDL, "List<Order> findByStatus(String s);", "long countByStatus(String s);"),
+                         [("orders (status)", "low")])
+        self.assertIn("1 more with the same filter", [f.message for f in self.found() if f.id == "RES-DB-03"][0])
+
+    def test_index_only_in_the_entity(self):
+        declared = ', indexes = @Index(name = "i", columnList = "email")'
+        query = "Order findByEmail(String e);"
+        self.assertEqual(self.filters(self.DDL, query, table=declared), [("orders (email)", "medium")])
+        self.assertIn("migrations do not create it", [f.message for f in self.found() if f.id == "RES-DB-03"][0])
+        self.conf("spring.jpa.hibernate.ddl-auto: update\n")
+        self.assertEqual(self.filters("", query, table=declared), [])
+        self.assertEqual(self.filters("", query), [("orders (email)", "medium")])
+
+    def test_index_foreign_key(self):
+        ddl = "create table item (id bigint primary key, order_id bigint references orders (id));"
+        self.assertEqual(self.filters(ddl), [("item (order_id)", "low")])
+        self.assertEqual(self.filters(ddl + "create index i on item (order_id);"), [])
+        self.assertEqual(self.filters("create table item (order_id bigint, foreign key (order_id) references orders (id));"),
+                         [("item (order_id)", "low")])
+        self.conf("spring.datasource.url: jdbc:mysql://db/app\n")   # InnoDB creates the index of the foreign key
+        self.assertEqual(self.filters(ddl), [])
+
+    def test_index_in_jdbc_and_kotlin(self):
+        write(os.path.join(self.tmp, "schema.sql"), self.DDL)
+        self.java("D.java", '''class D { void a() { jdbc.query("""
+            select * from orders
+             where email = ?""", m, e); }
+            void b() { jdbc.query("select * from orders " + "where customer_id = ?", m, 1); }
+            void c(String extra) { jdbc.query("select * from orders where created_at = ?" + extra, m); } }''')
+        self.assertEqual(self.indexes(), [("orders (email)", "medium"), ("orders (customer_id)", "medium")])
+        self.java("D.java", "class D {}")
+        self.java("O.kt", """@Entity @Table(name = "orders") class Order(@Id val id: Long, val email: String, val code: String)
+            interface ORepository : JpaRepository<Order, Long> {
+                @Query("select o from Order o where o.id = :id")
+                fun findByCustomerId(id: Long): Order?
+                fun findByEmail(email: String): Order?
+                fun findByCode(code: String): Order? }""")
+        self.assertEqual(self.indexes(), [("orders (email)", "medium")])
+
+    def test_index_schema_that_cannot_be_read_is_a_warning(self):
+        self.java("D.java", 'class D { void a() { jdbc.query("select * from ghost where a = ?", m); } }')
+        findings, warnings = scan_risks.scan(self.tmp)
+        self.assertEqual([f.id for f in findings], [])
+        self.assertIn("ghost", warnings[0])
+        write(os.path.join(self.tmp, "V1.sql"), "create table ghost (a int);")
+        write(os.path.join(self.tmp, "changelog.xml"), '<databaseChangeLog><createIndex tableName="ghost"/></databaseChangeLog>')
+        findings, warnings = scan_risks.scan(self.tmp)
+        self.assertEqual(([f.id for f in findings], len(warnings)), ([], 1))
+
+    def test_pattern_templates_have_no_missing_index(self):
+        found, _ = scan_risks.scan(os.path.join(TEMPLATES, "patterns"))
+        self.assertEqual([(f.file, f.line) for f in found if f.id == "RES-DB-03"], [])
+
+    def test_type_of_a_variable_is_searched_once_per_file(self):
+        self.java("S.java", "class S { private final ARepository a; %s }" %
+                  " ".join("void m%d() { a.save(x); }" % i for i in range(50)))
+        scanner = scan_risks.Scanner(self.tmp)
+        with mock.patch.object(scan_risks.re, "escape", wraps=re.escape) as escape:
+            scanner.scan()
+        self.assertLess(sum(1 for c in escape.call_args_list if c.args == ("a",)), 5)
+
     def test_redis_from_code(self):
         self.java("C.java", "class C { StringRedisTemplate t; }")
         self.assertEqual(self.ids(), ["RES-CACHE-01"])
@@ -795,6 +1170,7 @@ class B {}""")
 
 class QuietServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128                             # 5 in Python 3.9: fewer than the calls the tests open at once
 
     def handle_error(self, request, client_address):  # connections cut by the client do not matter
         pass
@@ -1023,6 +1399,24 @@ class TestValidate(unittest.TestCase):
         self.assertTrue(any("outside localhost" in p for p in chaos.validate(remote)))
         self.assertEqual(chaos.validate(dict(remote, maturity="L3", blast_radius="staging, 50 req")), [])
 
+    def test_instances_field(self):
+        base = {"name": "x", "maturity": "L2", "target": "http://localhost:1", "hypothesis": "p99 < 10 ms",
+                "abort": {"max_error_rate": 0.5}, "assertions": {"max_p99_ms": 10}}
+        self.assertEqual(chaos.validate(dict(base, instances=2)), [])
+        for bad in (0, 3, "2", True):
+            with self.subTest(bad=bad):
+                self.assertIn("instances must be 1 or 2", chaos.validate(dict(base, instances=bad)))
+
+    def test_second_instance_must_be_healthy(self):
+        with mock.patch.object(chaos, "run_cmd", side_effect=AssertionError("docker was called")):
+            self.assertIsNone(chaos.missing_instance({}))
+        with mock.patch.object(chaos, "run_cmd", return_value="healthy\n"):
+            self.assertIsNone(chaos.missing_instance({"instances": 2}))
+        with mock.patch.object(chaos, "run_cmd", return_value="starting\n"):
+            self.assertIn("up.sh --two", chaos.missing_instance({"instances": 2}))
+        with mock.patch.object(chaos, "run_cmd", side_effect=RuntimeError("No such object")):
+            self.assertIn("up.sh --two", chaos.missing_instance({"instances": 2}))
+
     def test_fault_and_invariant_shapes(self):
         scn = {"name": "x", "maturity": "L1", "target": "http://localhost:1", "hypothesis": "error < 1%",
                "abort": {"max_error_rate": 0.5},
@@ -1130,6 +1524,19 @@ LATENCY_FAULT = """faults:
 
 
 class TestChaosRun(ChaosRunBase):
+    def test_no_go_without_the_second_instance(self):
+        path = self.scenario("""hypothesis: "error < 1%"
+instances: 2
+abort: {max_error_rate: 0.5}
+invariants:
+  - {name: i, command: "echo 1", expect: 1}
+""")
+        with mock.patch.object(chaos, "missing_instance", return_value="needs two instances"):
+            code, out = self.run_scn(path)
+            self.assertEqual(code, 2, out)
+            self.assertIn("needs two instances", out)
+            self.assertEqual(self.run_scn(path, "--dry-run")[0], 0)
+
     def test_confirmed(self):
         path = self.scenario('hypothesis: "With shipping at +150 ms, GET /shipping responds p99 < 2000 ms"\n'
                              "steady_state: {max_error_rate: 0.01, max_p99_ms: 120}\n"

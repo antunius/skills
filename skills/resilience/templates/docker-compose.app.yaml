@@ -17,7 +17,7 @@
 # addresses and local credentials.
 
 services:
-  app:
+  app: &app
     build:
       context: ..
       dockerfile: resilience/Dockerfile.chaos     # ADJUST: the project's Dockerfile, if it already has one
@@ -28,7 +28,8 @@ services:
     container_name: chaos-app                     # the scenarios use this name
     environment:                                  # ADJUST: delete what the project does not use
       SERVER_PORT: "8080"
-      SPRING_DATASOURCE_URL: jdbc:postgresql://toxiproxy:15432/app
+      # ApplicationName shows, in pg_stat_activity and to lease-expires-mid-job.sql, which instance is connected
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://toxiproxy:15432/app?ApplicationName=$${HOSTNAME}"
       SPRING_DATASOURCE_USERNAME: app
       SPRING_DATASOURCE_PASSWORD: app
       SPRING_DATA_REDIS_HOST: toxiproxy
@@ -54,6 +55,18 @@ services:
       toxiproxy: { condition: service_started }
       kafka: { condition: service_started }
     networks: [isolated]
+
+  # Second instance, for the scenarios with "instances: 2" (scheduled jobs, locks): ./resilience/up.sh --two
+  # Same image and variables as "app". It gets no HTTP load: the "app" proxy only points to the first one.
+  app-2:
+    <<: *app
+    container_name: chaos-app-2
+    profiles: [two]
+    depends_on:                                   # ADJUST: the same as "app", plus "app" itself, which creates the schema
+      postgres: { condition: service_healthy }
+      toxiproxy: { condition: service_started }
+      kafka: { condition: service_started }
+      app: { condition: service_healthy }
 
   toxiproxy:                                      # merged into the service of the base compose
     ports:

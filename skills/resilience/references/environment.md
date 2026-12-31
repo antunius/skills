@@ -71,6 +71,7 @@ Avro/Protobuf with a Schema Registry, gRPC, RabbitMQ and SQS are not automatic: 
 ```bash
 ./resilience/up.sh            # validates compose, builds, waits until healthy, applies seed.sql
 ./resilience/up.sh --fresh    # same, deleting this compose's data first
+./resilience/up.sh --two      # also a second instance (chaos-app-2), for scheduled jobs and locks
 ```
 
 It failed: read the log and fix the **environment configuration** (variable, Java version, module). If after 3 different fixes it does not come up, stop, show the error and deliver what is ready. Do not change business code for the app to come up.

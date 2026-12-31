@@ -1,0 +1,13 @@
+spring:
+  application:
+    name: billing-service
+  datasource:
+    url: jdbc:postgresql://localhost:5432/billing
+    username: billing
+    password: billing
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+gateway:
+  url: http://localhost:8089

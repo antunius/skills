@@ -6,7 +6,8 @@
 #   Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( call ) ) ) ) )
 #   - each retry attempt goes through the circuit breaker: with the CB open the retry receives
 #     CallNotPermittedException, which is why it is in the retry's ignore-exceptions;
-#   - the fallback (fallbackMethod) sits on the outermost layer that declares it.
+#   - fallbackMethod goes on the @Retry when there is one: on the @CircuitBreaker it answers the first failure
+#     and the retry never happens (see java-spring.md §3).
 #
 # TIME BUDGET FOR "shipping" (checkout has a target p99 of 2000 ms):            # ADJUST with your numbers
 #   timeout per attempt = connect 200 ms + read 600 ms (configured IN THE HTTP CLIENT, see java-spring.md §2)

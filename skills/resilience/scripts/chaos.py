@@ -59,6 +59,9 @@ WRITE_METHODS = ("POST", "PUT", "PATCH")
 DEFAULT_TOXIPROXY = "http://localhost:8474"
 
 
+SECOND_INSTANCE = "chaos-app-2"      # container of docker-compose.app.yaml, profile "two"
+
+
 class ScenarioError(Exception):
     """Unreadable or structurally invalid scenario (exit 2)."""
 
@@ -180,6 +183,8 @@ def validate(scn: Dict[str, Any]) -> List[str]:
         p.append("settle_s must be numeric")
     if not scn.get("assertions") and not invs and not scn.get("effects"):
         p.append("nothing to verify: define assertions and/or invariants")
+    if "instances" in scn and (isinstance(scn["instances"], bool) or scn["instances"] not in (1, 2)):
+        p.append("instances must be 1 or 2")
     if "hold_after_load_s" in scn and not _num(scn["hold_after_load_s"]):
         p.append("hold_after_load_s must be numeric")
     return p
@@ -291,6 +296,18 @@ def guard(scn: Dict[str, Any], allow_remote: bool) -> List[str]:
         for src, u in remote:
             reasons.append(f"{src} outside localhost ({u}): requires maturity L3+ and --allow-remote")
     return reasons
+
+
+def missing_instance(scn: Dict[str, Any]) -> Optional[str]:
+    """Reason for no-go when the scenario needs the second instance of the app and it is not healthy."""
+    if scn.get("instances") != 2:
+        return None
+    try:
+        state = run_cmd(["docker", "inspect", "-f", "{{.State.Health.Status}}", SECOND_INSTANCE]).strip()
+    except Exception:  # noqa: BLE001
+        state = "not running"
+    return None if state == "healthy" else (f"the scenario needs two instances and {SECOND_INSTANCE} is {state}: "
+                                            "./resilience/up.sh --two")
 
 
 def toxiproxy_url(scn: Dict[str, Any]) -> str:
@@ -1029,6 +1046,10 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
         return rep
     if opts.dry_run:
         rep.verdict, rep.plan = "plan", build_plan(scn, opts)
+        return rep
+    missing = missing_instance(scn)
+    if missing:
+        rep.verdict, rep.exit_code, rep.reasons = "no-go", 2, [missing]
         return rep
 
     load = None if opts.no_load else scn.get("load")

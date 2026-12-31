@@ -18,6 +18,8 @@ Choose the pattern by the **symptom observed in the experiment**, not from the l
 | Redelivery repeats remote calls despite the inbox | Saga started in the inbox transaction | Idempotency key per step |
 | Redone batch repeats the first items | Progress + key per item | DLT per item |
 | Lost concurrent update / oversell | Optimistic lock / conditional update | Retry on conflict |
+| Scheduled job repeated by every replica | Claim per item (`skip locked` + lease) | Idempotency key per item, ShedLock |
+| Lock expired and the old owner still writes | Fencing token checked on the write | Unique constraint on the effect |
 | Request lost on deploy | Graceful shutdown + readiness | Idempotency for the client's retry |
 | Poison message blocks the partition | DLT + retry topic | Alert on non-empty DLT |
 
@@ -79,6 +81,11 @@ Choose the pattern by the **symptom observed in the experiment**, not from the l
 - **Do not use:** pessimistic lock by default (holds a connection and creates deadlocks); `synchronized` (does not work with 2 instances).
 - **Anti-pattern:** `findById` → `setQty(getQty() - n)` → `save` without a version; `@Version` without handling the conflict (becomes a 500).
 
+### Job coordination
+- **Use:** every `@Scheduled` with an effect in a service that may have more than one instance. In this order: claim per item (`for update skip locked` + lease + token), ShedLock, lease with a fencing token. Decision in `faults/coordination.md`; code in `templates/patterns/scheduled-job/`.
+- **Do not use:** a lock when the work divides into rows, or when a unique constraint already prevents the second effect; a job that only deletes expired rows needs nothing.
+- **Anti-pattern:** trusting a lock with an expiration to protect money; `synchronized` or a flag in memory; the remote call inside the transaction that holds the row; a new idempotency key on every attempt.
+
 ### Graceful shutdown + probes
 - **Use:** `server.shutdown=graceful` + `spring.lifecycle.timeout-per-shutdown-phase`; readiness becomes `OUT_OF_SERVICE` on receiving SIGTERM; short `preStop` for the load balancer to remove the pod; liveness with the app's internal state only.
 - **Anti-pattern:** liveness checking database/Redis/Kafka (the dependency goes down → every pod restarts in a loop); `terminationGracePeriodSeconds` shorter than the drain time.
@@ -95,5 +102,5 @@ Choose the pattern by the **symptom observed in the experiment**, not from the l
 
 Order of the Resilience4j aspects in Spring Boot (from outside in): **Retry ( CircuitBreaker ( RateLimiter ( TimeLimiter ( Bulkhead ( call ) ) ) ) )**. Consequences:
 - Each retry attempt goes through the CB: with the CB open, the retry receives `CallNotPermittedException` — include it in the retry's `ignoreExceptions` so as not to try again against the open circuit.
-- The method's fallback is applied at the outermost layer that declares it.
+- A `fallbackMethod` acts at the layer that declares it, and the layers outside it see a success. With a retry, declare it on the `@Retry`: on the `@CircuitBreaker` it answers the first failure and the retry never happens (unless it takes only `CallNotPermittedException`).
 - Time budget: `maxAttempts × timeout + sum of the backoffs < caller's timeout`.

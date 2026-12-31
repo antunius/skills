@@ -23,6 +23,33 @@ faults:
 
 **How to verify:** no request above the budget; `QueryTimeoutException` (SQLState `57014`) in the log instead of stuck threads; pending returns to 0 after `finally`.
 
+## Missing index
+
+**Symptom:** a query that was fast at launch gets slower as the table grows, until it becomes the "Slow query" above: p99 rising over weeks with the same traffic, `seq_scan` and `seq_tup_read` growing in `pg_stat_user_tables`, pool busy, then timeouts on routes that do not use that table. The scan points it out as `RES-DB-03`.
+
+**How to inject:** data volume, not latency. Fill the table with a production-like number of rows and distribution (`insert into orders … select … from generate_series(1, 1000000)`, then `analyze orders`) and run the same load.
+
+**What breaks without protection:** each call reads the whole table; `statement_timeout` protects the pool, but turns the slow query into an error. An `update`/`delete` without an index, and deleting a parent row whose foreign key has none, can be worse; it depends on the database:
+
+| | PostgreSQL | MySQL / MariaDB (InnoDB) | Oracle |
+|---|---|---|---|
+| Foreign key without an index | not created for you; deleting the parent row reads the whole child table (scan: low) | InnoDB creates it. MySQL before 9.0 ignores a `references` written in the column: no constraint and no index, and the scan does not notice | not created for you; deleting the parent row or changing its key locks the whole child table against writes during that change (scan: medium) |
+| `update`/`delete` without an index | locks only the rows it changes | locks every row it reads until the transaction ends, in the default `repeatable read`; `read committed` releases the ones that do not match | locks only the rows it changes |
+| Create it without blocking writes | `create index concurrently …`, outside a transaction | `create index … algorithm=inplace lock=none`: fails instead of blocking if it cannot; not for `fulltext`/`spatial` | `create index … online`. The licensing table lists online index *rebuild* as Enterprise Edition only, and Standard Edition is reported to refuse the online build too (`ORA-00439`): test it on your edition; without it, a maintenance window |
+| Timeout of the statement | `statement_timeout` (ms), at the server | `socketTimeout` in the URL (ms, default 0 = none) | `oracle.jdbc.ReadTimeout` in `spring.datasource.hikari.data-source-properties` (ms, default none) |
+
+`socketTimeout` and `oracle.jdbc.ReadTimeout` limit each read from the network: the driver gives up on the connection, and the statement may go on at the server. Keep them above the query timeout (`spring.transaction.default-timeout`, `@Transactional(timeout = …)`), which asks the server to cancel. `max_execution_time` in MySQL covers only `select`.
+
+Not verified by the scan: a table whose DDL runs from a string (`execute immediate` in PL/SQL, `prepare … from` in MySQL). When it does not know the database, a foreign key without an index is low, with low confidence; so is a query that filters by a foreign key when the service uses MySQL and another relational database. Limit: for a foreign key with several columns, only an index that starts with the first one counts; in Oracle, one with the same columns in another order may serve too. In a query with several tables, one table with an index that serves the filter is enough to say nothing about the others (except by the `on` or an `is null` of the optional side of a `left join`): check the plan (`explain`) of the joins that matter. Not read: criteria and QueryDSL, SQL built with variables, joins to a subquery, a CTE or a function; and an outer filter is reported even when the query could enter by its `exists (…)`.
+
+Sources: MySQL ([online DDL](https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html), [locks](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html), [foreign keys](https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html), [9.0 notes](https://dev.mysql.com/doc/relnotes/mysql/9.7/en/news-9-0-0.html), [driver](https://dev.mysql.com/doc/connector-j/en/connector-j-connp-props-networking.html)); Oracle ([locks and foreign keys](https://docs.oracle.com/en/database/oracle/oracle-database/19/cncpt/data-concurrency-and-consistency.html), [`online`](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/CREATE-INDEX.html), [editions](https://docs.oracle.com/en/database/oracle/oracle-database/19/dblic/Licensing-Information.html)).
+
+**Correct pattern:** an index that starts with the columns compared by equality, then the range or sort column: `where customer_id = ? and created_at > ?` → `(customer_id, created_at)`. A rare value in a column with few values (`status = 'DUE'`) → in Postgres, a partial index `… where status = 'DUE'`; in Oracle, a function-based index on `case when status = 'DUE' then 1 end`, with the same expression in the query; MySQL has no partial index. `lower(email) = ?` → an index on `lower(email)` (in MySQL, with double parentheses: `create index i on t ((lower(email)))`); `IgnoreCase` in Spring Data generates `upper(...)`. In production, create it without blocking writes (table above), in a migration of its own; in Postgres, `concurrently` runs outside a transaction (Flyway: `executeInTransaction=false` in the `.sql.conf` file).
+
+**Common mistake when applying it:** `@Index` on the entity with Flyway/Liquibase (it only creates something with `ddl-auto`); a plain `create index` on a large table (blocks writes until it ends); one index per column instead of one for the query; an index for every finding (each one makes writes slower, and a small table does not need it); not checking for an `invalid` index after a `concurrently` that failed.
+
+**How to verify:** in Postgres, `explain (analyze, buffers)` on the table with volume: `Seq Scan` with a high `Rows Removed by Filter` before, `Index Scan` after; same load, before/after p99. In MySQL, `explain` goes from `type: ALL` to `ref`/`range`; in Oracle, from `TABLE ACCESS FULL` to `INDEX RANGE SCAN`. On an almost empty table the planner chooses `Seq Scan` even with the index, so it proves nothing.
+
 ## Exhausted pool (Hikari)
 
 **Symptom:** `SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms`, which Spring wraps in `CannotCreateTransactionException`; `hikaricp_connections_timeout_total` rising.
@@ -133,6 +160,7 @@ faults:
 | Failure | Injector | Pattern | Common mistake |
 |---|---|---|---|
 | Slow query | Chaos Monkey `repository` / toxic `latency` | `statement_timeout` + transaction timeout + `connection-timeout` | pool timeout only |
+| Missing index | table with production volume | index in the order equality → range, `concurrently` | `@Index` on the entity only |
 | Exhausted pool | lock through `psql` + load | no remote I/O in the transaction, `open-in-view: false`, pool + bulkhead | giant pool |
 | Deadlock / serialization | load in reverse order | lock order + retry of the whole transaction | retry inside the transaction |
 | Failover | `docker restart` with `when: during` | multi-host `targetServerType`, `max-lifetime`, readiness | liveness with db |

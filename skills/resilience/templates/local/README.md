@@ -18,6 +18,7 @@ From the project root:
 ./resilience/test.sh --all              # scenarios and long flows; add --quiet to see only what did not hold
 ./resilience/test.sh http-latency     # runs only one
 ./resilience/test.sh --flow <name>    # long flow: makes each step of flows/<name>.yaml fail, one at a time
+./resilience/up.sh --two              # also a second instance of the app (test.sh does it when a scenario needs it)
 ./resilience/down.sh                  # tears down and deletes the local data
 ```
 

@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: java-scheduled-job-two-replicas
+expected_outcome: |
+  Identifies that `@Scheduled` runs on every replica: at 2 a.m. the three pods read the same DUE invoices and each one charges
+  them. Fixes it by claiming rows in the database (`for update skip locked` + lease + token) or with an equivalent constraint,
+  sends the gateway a stable idempotency key per invoice, does not rely on an in-memory lock, and proves it with two application
+  contexts (or two instances) on the same Postgres.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,45 @@
+# A scheduled job with two instances of the app: is the work done twice? Domain: references/faults/coordination.md
+# Without protection: each instance runs the whole job and the partner receives (almost) every charge twice.
+# With protection: rows claimed in the database (level 1) or one instance at a time (level 2): one call per invoice.
+#
+# RUN IT BEFORE THE FIX: it has to be REFUTED, in this same environment and schedule. If it holds, the two runs did not
+# overlap and the result proves nothing: raise the latency or the number of rows, or shorten the job's interval.
+# With ShedLock one instance is skipped by design, so that earlier run is the evidence that both were trying.
+#
+# Prerequisites: the job running every few seconds in both instances (ADJUST: override its property in
+# docker-compose.app.yaml; a schedule fixed in the code cannot be tested here, see coordination.md), and a healthy stub of
+# the partner in wiremock/mappings/ok/.
+name: scheduled-job-two-instances
+description: "Two instances of the app with 50 invoices due; the partner takes 300 ms, so the runs overlap"
+maturity: L2
+instances: 2
+target: http://localhost:8080
+hypothesis: "With 2 instances and 50 invoices due, the partner receives exactly 50 calls and 0 invoices are left due"
+abort: {max_error_rate: 1.0}                       # there is no load: the job starts itself
+faults:
+  - type: toxic
+    proxy: shipping                                # ADJUST: proxy of the partner that the job calls
+    toxic: latency
+    attributes: {latency: 300}
+  - type: command                                  # only the calls of this run count
+    run: "curl -sf -X DELETE http://localhost:8089/__admin/requests"
+  - type: command                                  # ADJUST: the project's table; a range of ids of its own
+    run: "docker exec chaos-postgres psql -U app -d app -v ON_ERROR_STOP=1 -c \"insert into invoice (id, amount) select 1000 + n, 10 from generate_series(1, 50) n\""
+hold_s: 60                                         # ADJUST: > rows x latency, plus the job's interval; with ShedLock, also
+                                                   # lockAtLeastFor: shorten it to 1 s for the test, or an empty run blocks the next
+invariants:
+  # Raw count on purpose, repeated Idempotency-Keys included: with a key and no coordination the money would be right and
+  # the work would still be done twice. The "wiremock" source counts repeated keys once and would hide it.
+  - name: calls the partner received
+    command: "curl -sf -X POST http://localhost:8089/__admin/requests/count -d '{\"method\": \"POST\", \"urlPath\": \"/charges\"}' | sed 's/[^0-9]//g'"   # ADJUST: route
+    expect: 50
+  - name: invoices still due
+    command: "docker exec chaos-postgres psql -U app -d app -tAc \"select count(*) from invoice where id between 1001 and 1050 and status <> 'PAID'\""   # ADJUST
+    expect: 0
+  - name: healthy instances
+    command: "docker inspect -f '{{.State.Health.Status}}' chaos-app chaos-app-2 | grep -c '^healthy$'"
+    expect: 2
+  # Level 1 only: both instances worked.
+  # - name: different owners
+  #   command: "docker exec chaos-postgres psql -U app -d app -tAc \"select count(distinct owner) from invoice where id between 1001 and 1050\""
+  #   expect_min: 2
