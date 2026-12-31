@@ -19,6 +19,8 @@ abort:
   max_p99_ms: 30000
   min_requests: 20
 faults:
+  - type: command                                  # only the orders of this load count: the baseline has just created 20 more
+    run: "docker exec chaos-postgres psql -U app -d app -v ON_ERROR_STOP=1 -c \"delete from order_item where order_id in (select id from orders where customer_id = 'c-gs-1'); delete from orders where customer_id = 'c-gs-1'\""   # ADJUST: the project's tables, children first
   - type: toxic                                    # auxiliary: makes each request take ~2 s
     proxy: postgres
     toxic: latency
@@ -50,7 +52,7 @@ assertions:
   expect_status: [201]
 invariants:
   - name: every accepted order was written
-    sql: "select count(*) from orders where customer_id = 'c-gs-1' and created_at > now() - interval '5 minutes'"   # ADJUST (clean up c-gs-1 orders between runs)
+    sql: "select count(*) from orders where customer_id = 'c-gs-1'"   # ADJUST
     dsn: postgresql://app:app@localhost:5432/app
     expect: 20
   - name: no half-written order (without items)
