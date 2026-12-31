@@ -10,6 +10,8 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1326,6 +1328,8 @@ class FakeRecorder(FakeServer):
     def __init__(self) -> None:
         self.calls: List[Tuple[str, str, Any]] = []
         self.mappings: Dict[str, Any] = {}
+        self.journal: Any = []
+        self.answer_with_new_stub = False            # as if the app called right after the stub went in
         super().__init__()
 
     def handle(self, method, path, query, headers, body):
@@ -1333,7 +1337,11 @@ class FakeRecorder(FakeServer):
         if path == "/__admin/mappings" and method == "POST":
             mid = body.get("id") or str(uuid.uuid4())
             self.mappings[mid] = body
+            if self.answer_with_new_stub:
+                self.journal.append({"stubMapping": {"id": mid}})
             return 201, dict(body, id=mid)
+        if path == "/__admin/requests" and method == "GET":
+            return (500, {}) if self.journal is None else (200, {"requests": self.journal})
         if path.startswith("/__admin/mappings/") and method == "DELETE":
             mid = path.rsplit("/", 1)[1]
             if self.mappings.pop(mid, None) is None:
@@ -1382,6 +1390,43 @@ class TestValidate(unittest.TestCase):
                "abort": {"max_error_rate": 0.5}, "assertions": {"max_error_rate": 0.01},
                "faults": [{"type": "command", "run": "echo setup", "undo": "true"}]}
         self.assertEqual(chaos.validate(scn), [])
+
+    def test_fault_that_may_not_reach_the_app_needs_proof(self):
+        base = {"name": "x", "maturity": "L2", "target": "http://localhost:1", "hypothesis": "p99 < 10 ms",
+                "abort": {"max_error_rate": 0.5}, "assertions": {"max_p99_ms": 10}}
+        toxic = {"type": "toxic", "proxy": "p", "toxic": "latency"}
+        for f in (toxic, {"type": "proxy-down", "proxy": "p"}, {"type": "chaos-monkey", "actuator": "http://localhost:1"}):
+            with self.subTest(f=f["type"]):
+                scn = dict(base, faults=[f])
+                self.assertTrue(any("without fault_check" in p for p in chaos.validate(scn)))
+                self.assertEqual(chaos.validate(dict(scn, fault_check=[{"name": "c", "command": "echo 1", "expect": 1}])), [])
+                self.assertEqual(chaos.validate(dict(scn, no_fault_check="the load goes through the proxy")), [])
+                for bad in ("", " ", True):
+                    self.assertTrue(any("must be the reason" in p for p in chaos.validate(dict(scn, no_fault_check=bad))))
+        for f in ({"type": "docker", "action": "stop", "container": "c"}, {"type": "command", "run": "true"},
+                  {"type": "wiremock", "url": "http://localhost:1", "mapping": {"request": {}}}):
+            self.assertEqual(chaos.validate(dict(base, faults=[f])), [])
+
+    def test_recovery_shapes(self):
+        base = {"name": "x", "maturity": "L2", "target": "http://localhost:1", "hypothesis": "p99 < 10 ms",
+                "abort": {"max_error_rate": 0.5}, "assertions": {"max_p99_ms": 10}, "steady_state": {"max_p99_ms": 5},
+                "load": {"method": "GET", "path": "/a"}}
+        check = {"name": "closed", "command": "echo 1", "expect": 1}
+
+        def problems(rec, **extra):
+            return "\n".join(chaos.validate(dict(base, recovery=rec, **extra)))
+        self.assertEqual(problems({"within_s": 30}), "")
+        self.assertEqual(problems({"within_s": 30, "checks": [check]}, load=None), "")
+        self.assertIn("within_s must be", problems({}))
+        self.assertIn("within_s must be", problems({"within_s": 0}))
+        self.assertIn("without a limit", problems({"within_s": 1}, steady_state=None))
+        self.assertIn("nothing to measure", problems({"within_s": 1}, load=None))
+        self.assertIn("checks[0]", problems({"within_s": 1, "checks": [{"name": "x"}]}))
+        self.assertIn("recovery must be a map", problems([1]))
+        self.assertIn("load.requests", problems({"within_s": 1, "load": {"requests": 0}}))
+        post = {"load": {"method": "POST", "path": "/a"}, "invariants": [check]}
+        self.assertIn("define recovery.load", problems({"within_s": 1}, **post))
+        self.assertEqual(problems({"within_s": 1, "load": {"method": "GET", "path": "/b"}}, **post), "")
 
     def test_json_format(self):
         code, out, _ = run(chaos.main, ["scenario", "validate", os.path.join(ASSETS, "flawed_scenario.yaml"),
@@ -1449,6 +1494,67 @@ class TestGuard(unittest.TestCase):
         self.assertTrue(any("--allow-remote" in r for r in chaos.guard(dict(scn3, faults=[]), False)))
 
 
+    def test_addresses_outside_the_urls_of_the_scenario(self):
+        base = {"maturity": "L2", "target": "http://localhost:8080"}
+        db = {"name": "i", "sql": "select 1", "expect": 1}
+        remote = {
+            "db.prod.example.com": dict(base, invariants=[dict(db, dsn="postgresql://app:s3cret@db.prod.example.com:5432/app")]),
+            "b.example.com": dict(base, effects=[dict(db, dsn="postgresql://localhost:5432,b.example.com:5432/app")]),
+            "c.example.com": dict(base, invariants=[dict(db, dsn="host=c.example.com password=s3cret dbname=app")]),
+            "d.example.com": dict(base, invariants=[dict(db, dsn="postgresql:///app?host=d.example.com")]),
+            "service=prod": dict(base, invariants=[dict(db, dsn="service=prod")]),
+            "e.example.com": dict(base, success={"name": "s", "http": "GET https://e.example.com/x", "expect": 1}),
+            "f.example.com": dict(base, recovery={"checks": [{"http": "GET http://f.example.com/x"}]}),
+            "g.example.com": dict(base, faults=[{"type": "command", "run": "curl -s https://g.example.com/x"}]),
+            "h.example.com": dict(base, faults=[{"type": "command", "run": "true", "undo": "psql -U a -h h.example.com -c x"}]),
+            "i.example.com": dict(base, faults=[{"type": "kafka-publish", "topic": "t", "broker": "localhost:9092,i.example.com:9092"}]),
+            "j.example.com": dict(base, invariants=[{"command": "docker exec k kafka-topics.sh --bootstrap-server j.example.com:9092"}]),
+            "10.0.0.5": dict(base, fault_check=[{"command": "redis-cli -h 10.0.0.5 ping"}]),
+            "$DB": dict(base, invariants=[{"command": "psql postgresql://$DB/app -tAc 'select 1'"}]),
+        }
+        for host, scn in remote.items():
+            with self.subTest(host=host):
+                reasons = chaos.guard(scn, True)
+                self.assertTrue(any(f"({host}" in r or host in r for r in reasons), reasons)
+                self.assertNotIn("s3cret", "".join(reasons))
+                self.assertEqual(chaos.guard(dict(scn, maturity="L3"), True), [])
+        local = ["psql postgresql://app:app@localhost:5432/app -tAc 'select 1'", "psql -h localhost -U app", "psql -h /tmp x",
+                 "docker exec chaos-kafka kafka-topics.sh --bootstrap-server kafka:19092 --list",
+                 "docker exec app curl http://wiremock:8080/x", "kcat -b localhost:9092 -t a -C | wc -l",
+                 "curl -s 'http://[::1]:8080/x'", "echo a -h b"]
+        for cmd in local:
+            self.assertEqual(chaos.command_hosts(cmd), [], cmd)
+        with mock.patch.dict(os.environ, {"PGHOST": "k.example.com"}):
+            self.assertTrue(chaos.guard(dict(base, invariants=[dict(db, dsn="dbname=app")]), False))
+            self.assertEqual(chaos.guard(dict(base, invariants=[dict(db, dsn="postgresql://localhost/app")]), False), [])
+
+    def test_commands_that_name_a_remote_host_without_a_url(self):
+        h = "prod.example.com"
+        for cmd in (f"psql 'host={h} dbname=a' -c 'delete from t'", f"psql -U a \"dbname=a host={h}\"", f"PGHOST={h} psql -c x",
+                    f"curl {h}/x", f"curl -sfX POST -d a=b {h}:8080/x", f"curl -o out.json --max-time 5 https://localhost/x {h}/y",
+                    f"wget -qO- {h}/x", f"nc -z -w 2 {h} 5432", f"ssh -p 22 user@{h} reboot", f"sh -c 'sleep 1; curl {h}/x'",
+                    f"n=\"$(curl -s {h}/x)\"", f"n=`curl {h}/x`", f"true && curl {h}/x 2>/dev/null", f"docker exec app curl {h}/x",
+                    f"docker compose -f a.yaml exec app psql -h {h}"):
+            self.assertEqual(chaos.command_hosts(cmd), [h], cmd)
+        for cmd in ("curl -s localhost:8080/x", "curl -s -o out.json -w '%{http_code}' localhost:8080/a.b", "curl -sf localhost/x 2>/dev/null > out.txt",
+                    "curl -H 'Host: a.example.com' 127.0.0.1:80/x", "curl \"$BASE/x\"", "nc -z localhost 5432", "apk add curl jq",
+                    "docker compose -f resilience/docker-compose.yaml exec -T kafka kafka-topics --bootstrap-server kafka:9092 --list",
+                    "docker-compose exec app curl wiremock:8080/x", "docker compose --project-directory r exec redis redis-cli -h redis ping",
+                    "psql -h localhost -c \"select 1 from t where host='a.example.com'\"", "curl -s localhost:1/x | grep -c a.b", "echo 'it"):
+            self.assertEqual(chaos.command_hosts(cmd), [], cmd)
+
+    def test_templates_name_no_remote_host(self):
+        folder = os.path.join(os.path.dirname(SCRIPTS), "templates", "scenarios")
+        for name in sorted(n for n in os.listdir(folder) if n.endswith(".yaml")):
+            self.assertEqual(chaos.guard(chaos.load_scenario(os.path.join(folder, name)), False), [], name)
+
+    def test_host_that_is_only_text_in_a_command(self):
+        scn = {"maturity": "L2", "target": "http://localhost:8080", "command_hosts_ok": ["partner.example.com"],
+               "faults": [{"type": "command", "run": "curl http://localhost:1 -d 'https://partner.example.com/cb'"}]}
+        self.assertEqual(chaos.guard(scn, False), [])
+        self.assertTrue(chaos.guard(dict(scn, target="http://partner.example.com"), False))    # commands only
+
+
 class TestPureCommands(unittest.TestCase):
     def test_docker_commands(self):
         dc = chaos.docker_commands
@@ -1494,6 +1600,10 @@ class TestPureCommands(unittest.TestCase):
 class ChaosRunBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.state = os.path.join(self.tmp, "state")
+        env = mock.patch.dict(os.environ, {"CHAOS_STATE_DIR": self.state})
+        env.start()
+        self.addCleanup(env.stop)
         self.tp = FakeToxiproxy()
         self.svc = FakeService(self.tp)
         self.wm = FakeRecorder()
@@ -1503,7 +1613,10 @@ class ChaosRunBase(unittest.TestCase):
             s.stop()
         shutil.rmtree(self.tmp)
 
-    def scenario(self, body: str, name: str = "scenario.yaml") -> str:
+    def scenario(self, body: str, name: str = "scenario.yaml", proof: bool = False) -> str:
+        """proof=False: tests of something else, whose faults do not have to be proven."""
+        if not proof:
+            body = 'no_fault_check: "not the point of this test"\n' + body
         text = (f"name: test\nmaturity: L2\ntarget: {self.svc.url}\ntoxiproxy: {self.tp.url}\n"
                 + body.replace("{SVC}", self.svc.url).replace("{WM}", self.wm.url))
         path = os.path.join(self.tmp, name)
@@ -1847,6 +1960,338 @@ invariants:
         self.assertEqual(code, 2)
         code, _ = self.run_scn(os.path.join(ASSETS, "malformed_scenario.yaml"))
         self.assertEqual(code, 2)
+
+
+class TestProofOfFault(ChaosRunBase):
+    STUB = "aaaaaaaa-0000-0000-0000-000000000001"
+
+    def wiremock(self) -> Tuple[int, Dict[str, Any]]:
+        path = self.scenario('hypothesis: "error < 1%"\nabort: {max_error_rate: 0.5}\n'
+                             "faults:\n  - type: wiremock\n    url: {WM}\n"
+                             "    mapping: {id: " + self.STUB + ", request: {method: POST}, response: {status: 503}}\n"
+                             "load: {method: GET, path: /shipping, requests: 2, concurrency: 1}\n"
+                             "assertions: {max_error_rate: 0.01}\n", proof=True)
+        code, out = self.run_scn(path, "--format", "json")
+        return code, json.loads(out)
+
+    def test_stub_nobody_called_is_inconclusive(self):
+        self.wm.journal = [{"stubMapping": {"id": self.STUB}}, {"stubMapping": {"id": "other"}}, {}]   # from an earlier run
+        code, rep = self.wiremock()
+        self.assertEqual((code, rep["verdict"]), (2, "inconclusive"))
+        self.assertEqual(rep["fault_checks"][0]["value"], 0)
+
+    def test_stub_that_answered_is_proven(self):
+        self.wm.answer_with_new_stub = True
+        code, rep = self.wiremock()
+        self.assertEqual((code, rep["verdict"]), (0, "confirmed"))
+        self.assertEqual(rep["fault_checks"][0]["value"], 1)
+
+    def symptom(self, values: List[int], extra: str = "") -> Tuple[int, Dict[str, Any]]:
+        """values: what the check gives before the fault and with it on."""
+        out = os.path.join(self.tmp, "values")
+        write(out, "".join(f"{v}\n" for v in values))
+        cmd = f"head -n 1 {shlex.quote(out)}; tail -n +2 {shlex.quote(out)} > {shlex.quote(out)}.x; mv {shlex.quote(out)}.x {shlex.quote(out)}"
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
+                             "load: {method: GET, path: /shipping, requests: 2, concurrency: 2}\n"
+                             f"fault_check:\n  - name: symptom\n    command: {json.dumps(cmd)}\n    expect_min: 3\n{extra}"
+                             "assertions: {max_p99_ms: 2000}\n", proof=True)
+        code, text = self.run_scn(path, "--format", "json")
+        return code, json.loads(text)
+
+    def test_symptom_of_an_earlier_run_is_not_proof(self):
+        self.assertEqual(self.symptom([0, 5])[0], 0)
+        code, rep = self.symptom([4, 5])
+        self.assertEqual((code, rep["verdict"]), (2, "inconclusive"))
+        self.assertIn("already 4 before the fault", rep["reasons"][0])
+
+    def test_counter_only_counts_what_it_grew(self):
+        since = "    since_fault: true\n"
+        self.assertEqual(self.symptom([4, 5], since)[0], 2)
+        self.assertEqual(self.symptom([4, 7], since)[0], 0)
+        self.assertEqual(self.symptom([9, 3], since)[0], 0)                          # restarted
+        self.assertEqual(self.symptom([5], "    holds_before: true\n")[0], 0)       # not read before
+
+    def test_timer_averages_only_the_calls_since_the_fault(self):
+        check = {"name": "slow", "timer": "http://localhost:1/t", "expect_min": 0.5}
+
+        def value(before, now):
+            with mock.patch.object(chaos, "read_timer", side_effect=[before, now]):
+                res = chaos.check_symptom(check, chaos.read_symptom(check))
+            return res["value"], res["ok"]
+        self.assertEqual(value((100, 90.0), (110, 96.0)), (0.6, True))
+        self.assertEqual(value((100, 90.0), (300, 106.0)), (0.08, False))            # slow before, fast during: not the fault
+        self.assertEqual(value((100, 90.0), (100, 90.0)), (0, False))                # nobody called
+        self.assertEqual(value((100, 90.0), (2, 1.2)), (0.6, True))                  # restarted
+        with mock.patch.object(chaos, "read_timer", side_effect=OSError("down")):
+            self.assertIn("down", chaos.check_symptom(check, chaos.read_symptom(check))["error"])
+        reply = json.dumps({"measurements": [{"statistic": "COUNT", "value": 2}, {"statistic": "TOTAL_TIME", "value": 3},
+                                             {"statistic": "MAX", "value": 9}]}).encode()
+        with mock.patch.object(chaos, "http_call", side_effect=[(200, reply), (404, b"")]):
+            self.assertEqual([chaos.read_timer("x"), chaos.read_timer("x")], [(2.0, 3.0), (0.0, 0.0)])
+        self.assertIn("timer only makes sense in fault_check", chaos._validate_invariant(check))
+        self.assertTrue(chaos.guard({"maturity": "L2", "target": "http://localhost:1",
+                                     "fault_check": [dict(check, timer="http://a.example.com/t")]}, False))
+
+    def test_journal_that_cannot_be_read_proves_nothing(self):
+        self.wm.journal = None
+        code, rep = self.wiremock()
+        self.assertEqual((code, rep["verdict"]), (2, "inconclusive"))
+
+    def test_reading_that_failed_before_the_fault_proves_nothing(self):
+        def result(error, **extra):
+            check = dict({"name": "c", "expect_min": 1}, **extra)
+            readings = [{"value": None, "ok": False, "error": error}, {"value": 500, "ok": True, "error": ""}]
+            with mock.patch.object(chaos, "check_invariant", side_effect=readings):
+                return chaos.check_symptom(check, chaos.read_symptom(check))
+        http = {"http": "GET http://localhost:1/m"}
+        with mock.patch.object(chaos, "http_call", return_value=(404, b"")):         # the real text, of a metric that does not exist
+            missing = chaos.check_invariant(dict(http, name="c", expect_min=1))["error"]
+        for extra in ({}, {"since_fault": True}):
+            self.assertFalse(result("TimeoutError: timed out", **http, **extra)["ok"])
+            self.assertIn("could not be read before", result("RuntimeError: x → HTTP 500", **http, **extra)["error"])
+            self.assertFalse(result("RuntimeError: command failed (1): x", command="x", **extra)["ok"])
+            self.assertTrue(result(missing, **http, **extra)["ok"])
+
+    def test_stub_is_proven_even_with_a_fault_check_of_another_fault(self):
+        def go(extra=""):
+            path = self.scenario('hypothesis: "error < 1%"\nabort: {max_error_rate: 0.5}\n'
+                                 "faults:\n  - type: wiremock\n    url: {WM}\n    mapping: {request: {method: POST}, response: {status: 503}}\n" + extra +
+                                 "fault_check: [{name: other, command: echo 1, expect: 1, holds_before: true}]\n"
+                                 "load: {method: GET, path: /shipping, requests: 2, concurrency: 1}\nassertions: {max_error_rate: 0.01}\n", proof=True)
+            code, out = self.run_scn(path, "--format", "json")
+            return code, json.loads(out)
+        self.assertEqual(go()[0], 2)
+        code, rep = go('    no_fault_check: "the circuit may be open"\n')
+        self.assertEqual(code, 0, rep["reasons"])
+        self.assertIn("fault 1 not proven, on purpose: the circuit may be open", rep["reasons"])
+        self.wm.answer_with_new_stub = True
+        self.assertEqual(go()[0], 0)
+
+    def test_reason_goes_to_the_report(self):
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
+                             "load: {method: GET, path: /shipping, requests: 2, concurrency: 2}\n"
+                             "assertions: {max_p99_ms: 2000}\n")
+        code, out = self.run_scn(path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("fault not proven, on purpose: not the point of this test", out)
+
+
+class TestRecovery(ChaosRunBase):
+    def recover(self, recovery: str, fmt: str = "json") -> Tuple[int, Any]:
+        path = self.scenario('hypothesis: "error < 100% and back to normal"\nabort: {max_error_rate: 1.0}\n'
+                             "steady_state: {max_error_rate: 0.01, expect_status: [200]}\n" + LATENCY_FAULT +
+                             "load: {method: GET, path: /unstable, requests: 4, concurrency: 2}\n"
+                             "assertions: {expect_status: [500], max_error_rate: 0}\n"
+                             f"recovery: {recovery}\n")
+        code, out = self.run_scn(path, "--format", fmt)
+        return code, json.loads(out) if fmt == "json" else out
+
+    def test_recovers_and_healthy_status_is_not_the_one_under_fault(self):
+        code, rep = self.recover("{within_s: 5}")
+        self.assertEqual((code, rep["verdict"]), (0, "confirmed"), rep["reasons"])
+        self.assertEqual(rep["recovery"]["load"]["status_counts"], {"200": 20})
+        self.assertLess(rep["recovery"]["after_s"], 1)
+
+    def test_service_that_stays_broken_is_refuted(self):
+        code, rep = self.recover("{within_s: 0.1, load: {path: /always500}}")
+        self.assertEqual((code, rep["verdict"]), (1, "refuted"))
+        self.assertTrue(any("did not recover within 0.1 s" in r for r in rep["reasons"]))
+        code, out = self.recover("{within_s: 0.1, load: {path: /always500}}", "markdown")
+        self.assertIn("Did not recover", out)
+
+    def test_waits_for_the_check_even_with_good_answers(self):
+        """A fallback answers 200 with the circuit still open: only the check sees it."""
+        flag = os.path.join(self.tmp, "rounds")
+        cmd = f"echo x >> {shlex.quote(flag)}; test $(wc -l < {shlex.quote(flag)}) -ge 2 && echo 1 || echo 0"
+        code, rep = self.recover("{within_s: 10, checks: [{name: circuit closed, command: " + json.dumps(cmd) + ", expect: 1}]}")
+        self.assertEqual(code, 0, rep["reasons"])
+        self.assertEqual(rep["recovery"]["rounds"], 2)
+        self.assertGreaterEqual(rep["recovery"]["after_s"], 1)
+
+    def test_check_that_cannot_run_is_not_verified(self):
+        code, rep = self.recover("{within_s: 0.1, checks: [{name: c, command: \"exit 3\", expect: 1}]}")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("not verified:" in r for r in rep["reasons"]))          # test.sh turns it into INCONCLUSIVE
+
+    def test_service_that_stays_down_is_not_a_mistake_in_the_check(self):
+        for check, down in (("http: \"GET http://127.0.0.1:1/health\"", True), ("http: \"GET {SVC}/always500\"", True),
+                            ("http: \"GET {SVC}/nothing-here\"", False)):
+            _, rep = self.recover("{within_s: 0.1, checks: [{name: c, " + check + ", expect: 1}]}")
+            text = "; ".join(rep["recovery"]["problems"])
+            self.assertEqual(("did not answer" in text, "not verified:" in text), (down, not down), text)
+
+    def test_load_of_the_recovery(self):
+        scn = {"load": {"method": "POST", "path": "/a", "body": {"x": 1}, "requests": 500, "headers": {"A": "b"}},
+               "recovery": {"load": {"method": "GET", "path": "/b"}}}
+        load = chaos.recovery_load(scn)
+        self.assertEqual((load["path"], load["requests"], load["headers"]), ("/b", 20, {"A": "b"}))
+        self.assertNotIn("body", load)
+        self.assertIsNone(chaos.recovery_load(scn, no_load=True))
+
+
+class TestInterruption(ChaosRunBase):
+    CHAOS = os.path.join(SCRIPTS, "chaos.py")
+
+    def start(self) -> "subprocess.Popen[str]":
+        """A real run, stopped with the toxic on and the load going (it would take over a minute)."""
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.9}\n' + LATENCY_FAULT +
+                             "load: {method: GET, path: /shipping, requests: 1000, concurrency: 2}\n"
+                             "assertions: {max_p99_ms: 2000}\n")
+        proc = subprocess.Popen([sys.executable, self.CHAOS, "scenario", "run", path], text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                # a shell ignores SIGINT in what it runs with "&", and the runner respects it
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.wait_for(lambda: self.tp.active())
+        return proc
+
+    def wait_for(self, cond: Callable[[], Any]) -> None:
+        limit = time.monotonic() + 15
+        while not cond():
+            self.assertLess(time.monotonic(), limit, "took too long")
+            time.sleep(0.02)
+
+    def pending(self) -> List[str]:
+        return os.listdir(self.state) if os.path.isdir(self.state) else []
+
+    def test_signals_undo_the_fault_without_waiting_for_the_load(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(sig=sig.name):
+                proc = self.start()
+                proc.send_signal(sig)
+                out, _ = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 2, out)
+                self.assertIn("interrupted", out)
+                self.assertEqual(self.tp.active(), [])
+                self.assertEqual(self.pending(), [])
+
+    def test_kill_9_is_undone_by_cleanup(self):
+        proc = self.start()
+        self.assertEqual(run(chaos.main, ["cleanup"])[0], 0)             # still running: does not touch it
+        self.assertEqual(len(self.tp.active()), 1)
+        proc.kill()
+        proc.wait()
+        self.assertEqual(len(self.tp.active()), 1)
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.9}\n'
+                             "load: {method: GET, path: /shipping, requests: 1, concurrency: 1}\n"
+                             "assertions: {max_p99_ms: 2000}\n", name="next.yaml")
+        code, out = self.run_scn(path)
+        self.assertEqual(code, 2, out)
+        self.assertIn("was killed and left 1 fault(s) on", out)
+        self.assertIn("1 fault(s) to undo", run(chaos.main, ["cleanup", "--list"])[1])
+        self.assertEqual(len(self.tp.active()), 1)
+        code, out, _ = run(chaos.main, ["cleanup"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.tp.active(), self.pending()), ([], []))
+        self.assertEqual(self.run_scn(path)[0], 0)
+        self.assertIn("nothing to undo", run(chaos.main, ["cleanup"])[1])
+
+    def leave(self, **data: Any) -> str:
+        path = os.path.join(self.state, "a.json")
+        chaos.write_pending(path, dict({"scenario": "s", "pid": 2 ** 22 + 1, "cwd": self.tmp, "started_at": "2020"}, **data))
+        return path
+
+    def test_pid_taken_by_another_process_does_not_hide_the_faults(self):
+        step = {"undo": [{"shell": "true"}], "description": "d"}
+        me = chaos.process_start(os.getpid())
+        self.assertTrue(me)
+        self.assertEqual(me, chaos.process_start(os.getpid()))
+        for process, alive in ((me, True), ("another start", False), (None, True)):
+            self.leave(pid=os.getpid(), process=process, steps=[step])
+            self.assertEqual(chaos.pending_runs()[0][1]["alive"], alive)
+        self.leave(pid=os.getpid(), process="another start", steps=[step])
+        self.assertEqual(run(chaos.main, ["cleanup"])[0], 0)
+        self.assertEqual(self.pending(), [])
+
+    def test_another_run_in_progress_gives_a_warning(self):
+        self.leave(pid=os.getpid(), steps=[{"undo": [{"shell": "true"}], "description": "d"}])
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.9}\n'
+                             "load: {method: GET, path: /shipping, requests: 1, concurrency: 1}\nassertions: {max_p99_ms: 2000}\n")
+        code, _, err = run(chaos.main, ["scenario", "run", path])
+        self.assertEqual(code, 0)
+        self.assertIn("'s' (2020", err)
+
+    def test_docker_undo_with_nothing_left_to_undo(self):
+        def answer(text):
+            return mock.patch.object(chaos, "run_cmd", side_effect=RuntimeError(f"command failed (1): docker unpause c: {text}"))
+        step = {"undo": [{"cmd": ["docker", "unpause", "c"]}], "description": "d"}
+        for text, code in (("Error response from daemon: Container abc is not paused", 0), ("Error response from daemon: No such container: c", 0),
+                           ("Cannot connect to the Docker daemon", 2)):
+            self.leave(steps=[step])
+            with answer(text):
+                self.assertEqual(run(chaos.main, ["cleanup"])[0], code, text)
+            self.assertEqual(len(self.pending()), 1 if code else 0)
+
+    def test_command_of_a_deleted_folder_does_not_run_somewhere_else(self):
+        flag = os.path.join(self.tmp, "ran")
+        steps = [{"undo": [{"shell": f"touch {shlex.quote(flag)}"}], "description": "shell"},
+                 {"undo": [{"http": ["DELETE", f"{self.tp.url}/proxies/shipping/toxics/x"]}], "description": "http"}]
+        self.leave(cwd=os.path.join(self.tmp, "deleted"), steps=steps)
+        code, out, err = run(chaos.main, ["cleanup"])
+        self.assertEqual(code, 2)
+        self.assertIn("run it by hand", err)
+        self.assertIn("undone: http", out)
+        self.assertFalse(os.path.exists(flag))
+        self.assertEqual([x["description"] for x in chaos.pending_runs()[0][1]["steps"]], ["shell"])
+
+    def test_undo_that_failed_can_be_tried_again(self):
+        self.tp.fail_delete = True
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
+                             "load: {method: GET, path: /shipping, requests: 1, concurrency: 1}\n"
+                             "assertions: {max_p99_ms: 2000}\n")
+        self.assertEqual(self.run_scn(path)[0], 2)
+        self.assertEqual(os.stat(os.path.join(self.state, self.pending()[0])).st_mode & 0o077, 0)
+        self.assertEqual(run(chaos.main, ["cleanup", "--force"])[0], 2)
+        self.assertEqual(len(self.pending()), 1)
+        self.tp.fail_delete = False
+        self.assertEqual(run(chaos.main, ["cleanup", "--force"])[0], 0)
+        self.assertEqual((self.tp.active(), self.pending()), ([], []))
+
+    def test_undo_is_on_disk_before_the_fault(self):
+        seen = []
+        real = chaos.http_ok
+
+        def spy(method, url, body=None, timeout=10.0):
+            if method == "POST" and url.endswith("/toxics"):
+                seen.append([d["steps"] for _, d in chaos.pending_runs()])
+            return real(method, url, body, timeout)
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
+                             "load: {method: GET, path: /shipping, requests: 1, concurrency: 1}\n"
+                             "assertions: {max_p99_ms: 2000}\n")
+        with mock.patch.object(chaos, "http_ok", side_effect=spy):
+            self.assertEqual(self.run_scn(path)[0], 0)
+        self.assertEqual(len(seen[0][0]), 1)
+        self.assertEqual(self.pending(), [])
+
+    def test_late_during_fault_undoes_itself(self):
+        """Interrupted while a `during` fault is still going in: it must not stay on."""
+        flag = os.path.join(self.tmp, "on")
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\nfaults:\n  - type: command\n'
+                             f"    run: {json.dumps(f'sleep 2; touch {shlex.quote(flag)}')}\n"
+                             f"    undo: {json.dumps(f'rm -f {shlex.quote(flag)}')}\n    when: during\n"
+                             "load: {method: GET, path: /shipping, requests: 1, concurrency: 1}\n"
+                             "assertions: {max_p99_ms: 2000}\n")
+
+        def interrupted(*a, **k):
+            time.sleep(0.3)
+            raise KeyboardInterrupt()
+        with mock.patch.object(chaos, "run_load", side_effect=interrupted):
+            self.assertEqual(self.run_scn(path)[0], 2)
+        self.assertEqual(len(self.pending()), 1)                          # still recorded: the process could end now
+        self.wait_for(lambda: not self.pending())
+        self.assertFalse(os.path.exists(flag))
+
+    def test_injector_that_is_down_leaves_nothing_to_undo(self):
+        port = self.tp.url
+        path = self.scenario('hypothesis: "p99 < 2000 ms"\nabort: {max_error_rate: 0.5}\n' + LATENCY_FAULT +
+                             "assertions: {max_p99_ms: 2000}\n")
+        write(path, read(path).replace(port, "http://127.0.0.1:1"))
+        code, out = self.run_scn(path)
+        self.assertEqual(code, 2, out)
+        self.assertNotIn("FAILED TO UNDO", out)
+        self.assertEqual(self.pending(), [])
 
 
 class TestToxicCli(unittest.TestCase):

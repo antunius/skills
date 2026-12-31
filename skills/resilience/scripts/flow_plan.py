@@ -195,7 +195,10 @@ def kafka_tool(container: str, tool: str, conf: Dict[str, Any]) -> str:
 def refuse_topic(store: Dict[str, Any], topic: str) -> Dict[str, Any]:
     """Makes the broker refuse whatever is published to ONE topic (RecordTooLargeException); the others keep working."""
     alter = f"{kafka_tool(str(store['container']), 'kafka-configs.sh', store)} --alter --entity-type topics --entity-name {shlex.quote(topic)}"
-    return {"type": "command", "run": f"{alter} --add-config max.message.bytes=1", "undo": f"{alter} --delete-config max.message.bytes"}
+    # Without the setting (environment recreated after a killed run), Kafka refuses to delete it: that is already undone.
+    undo = (f"out=$({alter} --delete-config max.message.bytes 2>&1) || case \"$out\" in *'Invalid config'*) ;; "
+            "*) echo \"$out\" >&2; exit 1 ;; esac")
+    return {"type": "command", "run": f"{alter} --add-config max.message.bytes=1", "undo": undo}
 
 
 def count_messages(store: Dict[str, Any], topic: str, key: str) -> str:
@@ -226,7 +229,8 @@ def trigger_fault(store: Dict[str, Any], step: Dict[str, Any], fault: str, hang_
 
 def hits_check(store: Dict[str, Any]) -> Dict[str, Any]:
     return {"name": "the failure hit the step",
-            "command": psql(store, "select case when is_called then last_value else 0 end from chaos_hits"), "expect_min": 1}
+            "command": psql(store, "select case when is_called then last_value else 0 end from chaos_hits"), "expect_min": 1,
+            "holds_before": True}      # the sequence is created together with the fault
 
 
 def stub(store: Dict[str, Any], fault: str, key: str) -> Dict[str, Any]:
@@ -272,15 +276,16 @@ def step_fault(flow: Dict[str, Any], step: Dict[str, Any], fault: str, key: str)
     effect = effect_check(flow, step, key)
     effect.pop("accessory", None)
     if store["kind"] == "http" and fault != "response-lost":
-        hit = {"name": "the failure hit the step", "expect_min": 1,
+        hit = {"name": "the failure hit the step", "expect_min": 1, "since_fault": True,      # another scenario may use the same stub
                "wiremock": dict(effect["wiremock"], stub=f"chaos-fault-{fault}") if "wiremock" in effect else
                {"url": store["wiremock"], "method": store.get("method", "POST"), "path": store["path"], "stub": f"chaos-fault-{fault}"}}
         return [{"type": "wiremock", "url": store["wiremock"], "mapping": stub(store, fault, key)}], [hit]
     if fault == "response-lost":
         effect.pop("expect")
         return ([{"type": "toxic", "proxy": store["proxy"], "toxic": "timeout", "stream": "downstream", "attributes": {"timeout": 0}}],
-                [dict(effect, name="the partner received the call", expect_min=1)])
+                [dict(effect, name="the partner received the call", expect_min=1, since_fault=True)])
     effect["name"], effect["expect"] = "the step is not applied during the failure", 0
+    effect["holds_before"] = True                 # an absence: also true before the message
     if store["kind"] == "kafka":
         return [refuse_topic(store, str(step["topic"]))], [effect]
     if fault == "unavailable":

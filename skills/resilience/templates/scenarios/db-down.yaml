@@ -12,6 +12,7 @@ toxiproxy: http://localhost:8474
 steady_state:
   max_error_rate: 0.01
   max_p99_ms: 300                                  # ADJUST
+  expect_status: [200]                             # without the failure; `assertions` says what is right during it
 abort:
   max_error_rate: 1.0                              # every response will be 503 by design; the abort here is the p99
   max_p99_ms: 10000
@@ -26,6 +27,12 @@ load:
   concurrency: 10
   client_timeout_s: 10
   retries: 0
+fault_check:                                       # read while the fault is on; without it a wrong route would pass as "held"
+  - name: the app sees the database down (aggregate health, 200 without the failure)
+    command: "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health"   # ADJUST if the health of the database is turned off
+    expect: 503
+recovery:                                          # after the fault: back to steady_state within this time
+  within_s: 30                                     # ADJUST
 assertions:
   max_error_rate: 0.01
   max_p99_ms: 2500

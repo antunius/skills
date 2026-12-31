@@ -24,7 +24,7 @@ Falsifiable: ☐ has a number · ☐ includes an invariant (if the operation has
 - [ ] Hypothesis written, with a number, before running
 - [ ] Numeric abort criterion defined and with an owner (or the script's automatic abort)
 - [ ] Environment compatible with the maturity level (L1/L2: Testcontainers/local compose)
-- [ ] Rollback of the failure known (`chaos.py` undoes it in `finally`; `chaos.py toxic reset` when in doubt)
+- [ ] Rollback of the failure known (`chaos.py` undoes it in `finally`; `chaos.py cleanup` after a killed run)
 - [ ] L3+: on-call and affected teams notified, window agreed, explicit confirmation, `--allow-remote`
 
 Decision: **<GO | NO-GO>** by <name> at <hh:mm>. Reason for the no-go (if any): <…>

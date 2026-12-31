@@ -15,7 +15,9 @@ abort:
   max_error_rate: 0.5
   max_p99_ms: 10000
   min_requests: 20
-faults: []                                         # the load itself is the injector
+faults:                                            # the load itself is the injector
+  - type: command                                  # the baseline has just charged this order, with another key
+    run: "docker exec chaos-postgres psql -U app -d app -v ON_ERROR_STOP=1 -c \"delete from charge where order_id = 'p-dup-1'\""   # ADJUST: the project's tables, children first
 load:
   method: POST
   path: /payments                                  # ADJUST

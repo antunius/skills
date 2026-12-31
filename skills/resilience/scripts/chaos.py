@@ -7,6 +7,7 @@
     python chaos.py flow validate <flow.yaml>
     python chaos.py flow expand <flow.yaml> --out scenarios/ [--level essential|full]
     python chaos.py toxic list|add|remove|reset [--toxiproxy URL] ...
+    python chaos.py cleanup [--list] [--force]
 
 The scenario format is that of templates/scenarios/*.yaml (hypothesis, maturity, steady_state, abort, faults, load,
 assertions, invariants). `run` performs:
@@ -15,8 +16,14 @@ assertions, invariants). `run` performs:
   2. baseline (steady state) without failure → go/no-go;
   3. injection of the `when: before` faults (Toxiproxy, proxy-down, WireMock, Docker, Chaos Monkey, Kafka, command);
   4. concurrent load (the `when: during` faults come in after `delay_s`), with automatic abort;
-  5. undoes EVERYTHING in reverse order in a `finally` (including on Ctrl+C or an exception);
-  6. assertions on the load under failure and business invariants (sql through psql, http + json_path, command).
+  5. undoes EVERYTHING in reverse order in a `finally` (including on Ctrl+C, SIGTERM or an exception);
+  6. with `recovery`, repeats a load until the service is back to normal or `within_s` runs out;
+  7. assertions on the load under failure and business invariants (sql through psql, http + json_path, command).
+
+Every undo is written to disk BEFORE the fault goes in, so that what a killed run (kill -9) left on is undone by `cleanup`.
+
+A `toxic`, `proxy-down` or `chaos-monkey` fault says nothing if the app does not go through it: `validate` asks for a
+`fault_check` (or `no_fault_check: <reason>`). For `wiremock` the runner reads by itself how many calls the stubs answered.
 
 Long flows (`flow`): one scenario per step and failure. They use, besides the above: `fault_check` (proof, while the fault is
 on, that it hit the step), `settle_s` (how long to wait for redelivery), `effects` (how many times each step was applied),
@@ -34,8 +41,10 @@ import math
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -44,7 +53,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flow_plan  # noqa: E402
@@ -60,6 +69,9 @@ DEFAULT_TOXIPROXY = "http://localhost:8474"
 
 
 SECOND_INSTANCE = "chaos-app-2"      # container of docker-compose.app.yaml, profile "two"
+
+
+NEEDS_PROOF = ("toxic", "proxy-down", "chaos-monkey")      # accepted by the injector even if the app never meets them
 
 
 class ScenarioError(Exception):
@@ -107,10 +119,13 @@ def validate(scn: Dict[str, Any]) -> List[str]:
     target = scn.get("target")
     if target and not str(target).startswith(("http://", "https://")):
         p.append(f"target must be an http(s) URL: {target!r}")
+    hosts_ok = scn.get("command_hosts_ok")
+    if hosts_ok is not None and not (isinstance(hosts_ok, list) and all(isinstance(h, str) for h in hosts_ok)):
+        p.append("command_hosts_ok must be a list of hosts")
     if mat in ("L1", "L2"):
-        remote = [u for _, u in scenario_urls(scn) if u and not is_local(u)]
+        remote = [f"{src}: {shown}" for src, shown in remote_targets(scn) if shown]
         if remote:
-            p.append(f"maturity {mat} with a URL outside localhost ({', '.join(remote)}): use L3+ with blast_radius "
+            p.append(f"maturity {mat} with an address outside localhost ({', '.join(remote)}): use L3+ with blast_radius "
                      "or point to the local environment")
 
     abort = scn.get("abort")
@@ -122,7 +137,7 @@ def validate(scn: Dict[str, Any]) -> List[str]:
         for k in ("max_error_rate", "max_p99_ms", "min_requests"):
             if k in abort and not _num(abort[k]):
                 p.append(f"abort.{k} must be numeric")
-    for sect in ("steady_state", "assertions"):
+    for sect in ("steady_state", "assertions", "recovery"):
         val = scn.get(sect)
         if val is not None and not isinstance(val, dict):
             p.append(f"{sect} must be a map")
@@ -130,9 +145,9 @@ def validate(scn: Dict[str, Any]) -> List[str]:
             for k in ("max_error_rate", "max_p99_ms"):
                 if k in val and not _num(val[k]):
                     p.append(f"{sect}.{k} must be numeric")
-            if sect == "assertions" and "expect_status" in val and not (
+            if "expect_status" in val and not (
                     isinstance(val["expect_status"], list) and all(isinstance(s, int) for s in val["expect_status"])):
-                p.append("assertions.expect_status must be a list of HTTP codes")
+                p.append(f"{sect}.expect_status must be a list of HTTP codes")
 
     faults = scn.get("faults", [])
     if faults is None:
@@ -142,6 +157,14 @@ def validate(scn: Dict[str, Any]) -> List[str]:
         faults = []
     for i, f in enumerate(faults):
         p.extend(f"faults[{i}]: {msg}" for msg in _validate_fault(f))
+
+    reason = scn.get("no_fault_check")
+    if reason is not None and not (isinstance(reason, str) and reason.strip()):
+        p.append("no_fault_check must be the reason, in words")
+    blind = sorted({str(f["type"]) for f in faults if isinstance(f, dict) and f.get("type") in NEEDS_PROOF})
+    if blind and not scn.get("fault_check") and reason is None:
+        p.append(f"{', '.join(blind)} without fault_check: if the app does not go through it, the scenario passes without a "
+                 "failure. Define fault_check (a symptom read while the fault is on) or no_fault_check: <reason>")
 
     load = scn.get("load")
     if load is not None and not isinstance(load, dict):
@@ -172,13 +195,17 @@ def validate(scn: Dict[str, Any]) -> List[str]:
             p.append(f"{sect} must be a list")
             continue
         for i, inv in enumerate(items):
-            p.extend(f"{sect}[{i}]: {msg}" for msg in _validate_invariant(inv))
+            p.extend(f"{sect}[{i}]: {msg}" for msg in _validate_invariant(inv, sect == "fault_check"))
+            p += [f"{sect}[{i}]: {k} must be true or false, in fault_check only" for k in ("since_fault", "holds_before")
+                  if isinstance(inv, dict) and k in inv and not (sect == "fault_check" and isinstance(inv[k], bool))]
             if sect == "effects" and isinstance(inv, dict) and "expect" not in inv:
                 p.append(f"effects[{i}]: define expect (how many times it should be applied)")
     if scn.get("success"):
         p.extend(f"success: {msg}" for msg in _validate_invariant(scn["success"]))
     if scn.get("outcome") not in (None, "all-or-nothing"):
         p.append("outcome only accepts all-or-nothing")
+    if isinstance(scn.get("recovery"), dict):
+        p.extend(f"recovery: {msg}" for msg in _validate_recovery(scn, load))
     if "settle_s" in scn and not _num(scn["settle_s"]):
         p.append("settle_s must be numeric")
     if not scn.get("assertions") and not invs and not scn.get("effects"):
@@ -187,6 +214,35 @@ def validate(scn: Dict[str, Any]) -> List[str]:
         p.append("instances must be 1 or 2")
     if "hold_after_load_s" in scn and not _num(scn["hold_after_load_s"]):
         p.append("hold_after_load_s must be numeric")
+    return p
+
+
+def _validate_recovery(scn: Dict[str, Any], load: Optional[Dict[str, Any]]) -> List[str]:
+    rec = scn["recovery"]
+    p: List[str] = []
+    if not _num(rec.get("within_s")) or rec["within_s"] <= 0:
+        p.append("within_s must be a number of seconds > 0")
+    own = rec.get("load")
+    if own is not None and not isinstance(own, dict):
+        return p + ["load must be a map"]
+    if load and own is None and str(load.get("method", "GET")).upper() in WRITE_METHODS:
+        p.append("the scenario's load writes data and would be repeated until the service recovers: define recovery.load "
+                 "(a read, or a write that the invariants do not count)")
+    if own is not None:
+        merged = dict(load or {}, **own)
+        if not str(merged.get("path", "")).startswith("/"):
+            p.append("load.path must start with '/'")
+        p += [f"load.{k} must be an integer >= 1" for k in ("requests", "concurrency")
+              if k in own and (not isinstance(own[k], int) or isinstance(own[k], bool) or own[k] < 1)]
+    checks = rec.get("checks") or []
+    if not isinstance(checks, list):
+        return p + ["checks must be a list"]
+    for i, c in enumerate(checks):
+        p.extend(f"checks[{i}]: {msg}" for msg in _validate_invariant(c))
+    if (load or own) and not recovery_limits(scn):
+        p.append("without a limit: define max_error_rate and/or max_p99_ms here or in steady_state")
+    if not load and not own and not checks:
+        p.append("nothing to measure: define load and/or checks")
     return p
 
 
@@ -207,6 +263,8 @@ def _validate_fault(f: Any) -> List[str]:
         p.append("stream must be downstream or upstream")
     if t == "wiremock" and not (f.get("mapping") or f.get("mapping_file")):
         p.append("wiremock without mapping or mapping_file")
+    if "no_fault_check" in f and (t != "wiremock" or not isinstance(f["no_fault_check"], str) or not f["no_fault_check"].strip()):
+        p.append("no_fault_check must be the reason, in words, and only in a wiremock fault (for the others, at the top of the scenario)")
     if t == "docker" and f.get("action") and f["action"] not in DOCKER_ACTIONS:
         p.append(f"unknown docker action: {f['action']!r}")
     if t == "docker" and f.get("action") == "limit" and not (f.get("memory") or f.get("cpus")):
@@ -228,15 +286,17 @@ def _validate_fault(f: Any) -> List[str]:
     return p
 
 
-def _validate_invariant(inv: Any) -> List[str]:
+def _validate_invariant(inv: Any, during_fault: bool = False) -> List[str]:
     if not isinstance(inv, dict):
         return ["each invariant must be a map"]
     p: List[str] = []
+    if inv.get("timer") and not during_fault:
+        p.append("timer only makes sense in fault_check")
     if not inv.get("name"):
         p.append("invariant without name")
-    kinds = [k for k in ("sql", "http", "command", "wiremock") if inv.get(k)]
+    kinds = [k for k in ("sql", "http", "command", "wiremock", "timer") if inv.get(k)]
     if len(kinds) != 1:
-        p.append("define exactly one of sql, http, command or wiremock")
+        p.append("define exactly one of sql, http, command or wiremock (or timer, in fault_check)")
     if "wiremock" in kinds and not (isinstance(inv["wiremock"], dict) and inv["wiremock"].get("url") and inv["wiremock"].get("path")):
         p.append("wiremock needs url and path")
     if "sql" in kinds and not inv.get("dsn"):
@@ -259,13 +319,93 @@ def is_local(url: str) -> bool:
     return host in LOCAL_HOSTS or host.endswith(".localhost")
 
 
+CHECK_SECTIONS = ("invariants", "effects", "fault_check", "failure_visible")
+URL_IN_COMMAND = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"`\\|;<>)]+")
+HOST_FLAGS = (
+    re.compile(r"\b(?:psql|pg_\w+|mysql\w*|mariadb|redis-cli|mongosh?)\b[^|;&]*?\s(?:-h\s*|--host[=\s]\s*)([^\s'\"|;&]+)"),
+    re.compile(r"\b(?:kcat|kafkacat)\b[^|;&]*?\s-b\s*([^\s'\"|;&]+)"),
+    re.compile(r"\b(?:psql|pg_\w+)\s(?:[^|;&'\"]|'[^']*'|\"[^\"]*\")*?['\"]?(?:\w+=[^\s'\"]+\s+)*\bhost(?:addr)?=([^\s'\"|;&]+)"),
+    re.compile(r"\bPGHOST(?:ADDR)?=['\"]?([^\s'\"|;&]+)"),
+    re.compile(r"\s--(?:bootstrap-server|broker-list)[=\s]\s*([^\s'\"|;&]+)"),
+)
+
+
+# Clients that take the address as a plain argument: short options with a value, and long ones.
+CLIENTS = {
+    "curl": ("AbcCdDeEFhHKmoPQrtTuUwxXyYz", "output data data-raw data-binary data-urlencode data-ascii json header request user write-out "
+             "max-time connect-timeout retry retry-delay retry-max-time cookie cookie-jar form form-string upload-file user-agent "
+             "referer cacert capath cert key config resolve connect-to proxy interface url-query range limit-rate".split()),
+    "wget": ("aAeiloOPQRtTUwBD", "output-document output-file timeout tries header post-data post-file method body-data user "
+             "password user-agent directory-prefix wait execute".split()),
+    "nc": ("eIiOPpqsTVwXx", []), "ncat": ("eigGmopswx", []), "telnet": ("abeklnSX", []),
+    "ssh": ("bBcDeEFiIJlLmoOpPQRSwW", []),
+}
+REDIRECT = re.compile(r"[<>]")
+
+
+def _client_hosts(command: str, depth: int = 0) -> List[str]:
+    """Hosts of curl, wget, nc, ncat, telnet and ssh when the address has no scheme (`curl db.example.com/x`)."""
+    lexer = shlex.shlex(re.sub(r"[`\n]", " ; ", command), posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        tokens = list(lexer)
+    except ValueError:                 # quotes that do not close
+        tokens = command.split()
+    out: List[str] = []
+    client, positional, skip = "", False, False
+    for i, tok in enumerate(tokens):
+        if depth < 3 and re.search(r"\s", tok):              # sh -c "curl ...", "$(curl ...)"
+            out += _client_hosts(tok, depth + 1)
+        if skip:
+            skip = False
+        elif tok and not tok.strip("();<>|&"):
+            skip = bool(REDIRECT.search(tok))                # the next one is a file
+            client = client if skip else ""
+        elif os.path.basename(tok) in CLIENTS and not client:
+            client, positional = os.path.basename(tok), False
+        elif not client or (tok.isdigit() and REDIRECT.match(tokens[i + 1] if i + 1 < len(tokens) else "")):
+            continue                                         # `2>`
+        elif tok.startswith("--") and len(tok) > 2:
+            name, _, value = tok[2:].partition("=")
+            skip = not value and name in CLIENTS[client][1]
+            if name == "url" and value:
+                out += _bare_host(client, value)
+        elif tok.startswith("-") and len(tok) > 1:
+            at = next((k for k, ch in enumerate(tok[1:], 2) if ch in CLIENTS[client][0]), 0)
+            skip = at == len(tok)                            # the value is the next token
+        elif client in ("curl", "wget") or not positional:
+            positional = True                                # nc and ssh: the rest is the port or the remote command
+            out += _bare_host(client, tok)
+    return out
+
+
+def _bare_host(client: str, token: str) -> List[str]:
+    if "://" in token or "$" in token or re.search(r"\s", token):
+        return []                                            # URL_IN_COMMAND sees the first; the guard does not see variables
+    if client in ("curl", "wget") and not re.search(r"[.:/]", token):
+        return []                                            # `apk add curl jq`
+    host = _host_of(re.split(r"[/?#]", token, maxsplit=1)[0].rsplit("@", 1)[-1])
+    return [host] if host.strip(".-") else []
+
+
+def _items(value: Any) -> List[Dict[str, Any]]:
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+
+def scenario_checks(scn: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """(origin, check) of everything the scenario reads: invariants, effects, fault_check, success, recovery..."""
+    out = [(f"{sect}[{i}]", c) for sect in CHECK_SECTIONS for i, c in enumerate(_items(scn.get(sect)))]
+    if isinstance(scn.get("success"), dict):
+        out.append(("success", scn["success"]))
+    if isinstance(scn.get("recovery"), dict):
+        out += [(f"recovery.checks[{i}]", c) for i, c in enumerate(_items(scn["recovery"].get("checks")))]
+    return out
+
+
 def scenario_urls(scn: Dict[str, Any]) -> List[Tuple[str, str]]:
     """(origin, url) of every URL the scenario will touch."""
     urls = [("target", str(scn.get("target", "")))]
-    faults = [f for f in (scn.get("faults") or []) if isinstance(f, dict)] \
-        if isinstance(scn.get("faults"), list) else []
-    invs = [i for i in (scn.get("invariants") or []) if isinstance(i, dict)] \
-        if isinstance(scn.get("invariants"), list) else []
+    faults = _items(scn.get("faults"))
     if scn.get("toxiproxy") or any(f.get("type") in ("toxic", "proxy-down") for f in faults):
         urls.append(("toxiproxy", toxiproxy_url(scn)))
     for i, f in enumerate(faults):
@@ -273,16 +413,86 @@ def scenario_urls(scn: Dict[str, Any]) -> List[Tuple[str, str]]:
             urls.append((f"faults[{i}].url", str(f.get("url"))))
         if f.get("type") == "chaos-monkey":
             urls.append((f"faults[{i}].actuator", str(f.get("actuator"))))
-    for i, inv in enumerate(invs):
-        if inv.get("http"):
-            urls.append((f"invariants[{i}].http", _split_http(inv["http"])[1]))
-    for sect in ("invariants", "effects", "fault_check", "failure_visible"):
-        for i, inv in enumerate(scn.get(sect) if isinstance(scn.get(sect), list) else []):
-            if isinstance(inv, dict) and isinstance(inv.get("wiremock"), dict):
-                urls.append((f"{sect}[{i}].wiremock", str(inv["wiremock"].get("url"))))
-            if isinstance(inv, dict) and inv.get("http") and sect != "invariants":
-                urls.append((f"{sect}[{i}].http", _split_http(inv["http"])[1]))
+    for src, c in scenario_checks(scn):
+        if c.get("http"):
+            urls.append((f"{src}.http", _split_http(c["http"])[1]))
+        if c.get("timer"):
+            urls.append((f"{src}.timer", str(c["timer"])))
+        if isinstance(c.get("wiremock"), dict):
+            urls.append((f"{src}.wiremock", str(c["wiremock"].get("url"))))
     return urls
+
+
+def _local_host(host: str) -> bool:
+    host = host.strip("[]").lower()
+    return host in LOCAL_HOSTS or host.endswith(".localhost") or host.startswith("/")      # "/..." = Unix socket
+
+
+def _host_of(address: str) -> str:
+    """`host:port` → host, keeping IPv6 whole."""
+    m = re.match(r"^\[([^\]]+)\]|^([^:]+):[^:]*$", address)
+    return (m.group(1) or m.group(2)) if m else address
+
+
+def _authority_hosts(url: str) -> List[str]:
+    """Hosts of the URL's authority: more than one in `postgresql://a:5432,b:5432/db` and in Kafka lists."""
+    authority = re.split(r"[/?#]", url.split("://", 1)[1], maxsplit=1)[0].rsplit("@", 1)[-1]
+    return [_host_of(h) for h in authority.split(",") if h]
+
+
+def dsn_hosts(dsn: str) -> List[str]:
+    """Hosts that psql would connect to: URL or `host=... dbname=...`, and PGHOST when the dsn names none."""
+    if "://" in dsn:
+        query = parse_qs(urlparse(dsn).query)
+        hosts = _authority_hosts(dsn)
+        extra = [v for k in ("host", "hostaddr") for v in query.get(k, [])]
+        service = query.get("service", [])
+    else:
+        pairs = re.findall(r"(\w+)\s*=\s*'?([^\s']+)", dsn)
+        hosts, extra = [], [v for k, v in pairs if k in ("host", "hostaddr")]
+        service = [v for k, v in pairs if k == "service"]
+    hosts += [h for v in extra for h in v.split(",") if h]
+    if service:
+        hosts.append(f"service={service[0]}")             # defined in a file that the guard does not read
+    if not hosts:
+        hosts = [h for h in (os.environ.get("PGHOSTADDR") or os.environ.get("PGHOST") or "").split(",") if h]
+    return hosts
+
+
+def command_hosts(command: str) -> List[str]:
+    """Hosts outside this machine that a shell command names. Heuristic: a host inside a script or a variable is not seen.
+
+    In `docker exec` and `docker run`, a name without a dot is another container of the compose network.
+    """
+    found = [h for m in URL_IN_COMMAND.findall(command) for h in _authority_hosts(m)]
+    found += [_host_of(h) for rx in HOST_FLAGS for m in rx.findall(command) for h in m.split(",") if h]
+    found += _client_hosts(command)
+    in_container = re.search(r"\bdocker(?:-compose)?\s(?:[^|;&]*?\s)?(?:exec|run)\s", command)
+    out: List[str] = []
+    for h in found:
+        if not _local_host(h) and h not in out and not (in_container and re.fullmatch(r"[\w-]+", h)):
+            out.append(h)
+    return out
+
+
+def remote_targets(scn: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """(origin, address) of everything outside this machine that the scenario would touch. Never shows a dsn's password."""
+    out = [(src, u) for src, u in scenario_urls(scn) if not is_local(u)]
+    commands = []
+    for i, f in enumerate(_items(scn.get("faults"))):
+        if f.get("type") == "command":
+            commands += [(f"faults[{i}].{k}", str(f[k])) for k in ("run", "undo") if f.get(k)]
+        if f.get("type") == "kafka-publish" and str(f.get("via", "kcat")) == "kcat":
+            out += [(f"faults[{i}].broker", h) for h in map(_host_of, str(f.get("broker") or "").split(","))
+                    if h and not _local_host(h)]
+    for src, c in scenario_checks(scn):
+        if c.get("command"):
+            commands.append((f"{src}.command", str(c["command"])))
+        if c.get("sql"):
+            out += [(f"{src}.dsn", h) for h in dsn_hosts(str(c.get("dsn") or "")) if not _local_host(h)]
+    allowed = scn.get("command_hosts_ok")
+    allowed = allowed if isinstance(allowed, list) else []
+    return out + [(src, h) for src, cmd in commands for h in command_hosts(cmd) if h not in allowed]
 
 
 def guard(scn: Dict[str, Any], allow_remote: bool) -> List[str]:
@@ -291,10 +501,9 @@ def guard(scn: Dict[str, Any], allow_remote: bool) -> List[str]:
     high = scn.get("maturity") in ("L3", "L4")
     if high and not allow_remote:
         reasons.append(f"maturity {scn.get('maturity')} requires --allow-remote (only with explicit confirmation)")
-    remote = [(src, u) for src, u in scenario_urls(scn) if not is_local(u)]
-    if remote and not (high and allow_remote):
-        for src, u in remote:
-            reasons.append(f"{src} outside localhost ({u}): requires maturity L3+ and --allow-remote")
+    if not (high and allow_remote):
+        for src, shown in remote_targets(scn):
+            reasons.append(f"{src} outside localhost ({shown}): requires maturity L3+ and --allow-remote")
     return reasons
 
 
@@ -517,10 +726,15 @@ def run_load(target: str, load: Dict[str, Any], abort: Optional[Dict[str, Any]] 
                     check_abort()
 
     t0 = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=conc) as pool:
-        futures = [pool.submit(worker) for _ in range(conc)]
-        for fut in futures:
+    pool = ThreadPoolExecutor(max_workers=conc)
+    try:
+        for fut in [pool.submit(worker) for _ in range(conc)]:
             fut.result()
+    except BaseException:              # Ctrl+C, SIGTERM: sends nothing else and does not wait for the calls in flight
+        stop.set()
+        pool.shutdown(wait=False)
+        raise
+    pool.shutdown()
     stats = compute_stats(samples, total)
     stats.aborted, stats.abort_reason = state["aborted"], state["reason"]
     stats.duration_s = round(time.perf_counter() - t0, 3)
@@ -630,10 +844,167 @@ def wiremock_mappings(f: Dict[str, Any], base_dir: str) -> List[Dict[str, Any]]:
 
 @dataclass
 class Step:
-    """An injected fault: description + how to undo it."""
+    """An injected fault: description + how to undo it, as data, so that another process can do it."""
     description: str
-    undo: Optional[Callable[[], None]] = None
+    undo: List[Dict[str, Any]] = field(default_factory=list)
     undo_description: str = ""
+    injecting: bool = False            # the call that turns the fault on has not come back yet
+
+
+NOTHING_TO_UNDO = re.compile(r"is not paused|No such container", re.IGNORECASE)      # answers of docker
+
+
+def run_undo(actions: List[Dict[str, Any]]) -> None:
+    """Tries every action; raises RuntimeError with the ones that failed. Something already deleted counts as undone."""
+    errors = []
+    for a in actions:
+        try:
+            if "http" in a:
+                method, url = a["http"]
+                status, data = http_call(method, url, a.get("body"))
+                if status >= 400 and not (method == "DELETE" and status == 404):
+                    raise RuntimeError(f"{method} {url} → HTTP {status}: {data[:200].decode('utf-8', 'replace')}")
+            elif "shell" in a:
+                run_cmd(a["shell"], shell=True)
+            else:
+                run_cmd(a["cmd"])
+        except Exception as exc:  # noqa: BLE001 - tries them all
+            if "cmd" in a and NOTHING_TO_UNDO.search(str(exc)):
+                continue               # the environment was recreated or deleted, or the fault never went in
+            errors.append(f"{type(exc).__name__}: {exc}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
+
+
+def pending_dir() -> str:
+    """Per user and not per project: containers, ports and proxies belong to the machine."""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.environ.get("CHAOS_STATE_DIR") or os.path.join(base, "resilience-chaos")
+
+
+class Journal:
+    """Faults that this run has to undo, on disk. Written before each fault goes in; the file goes away with the last one."""
+
+    def __init__(self, scenario: str) -> None:
+        self.path = os.path.join(pending_dir(), f"{os.getpid()}-{uuid.uuid4().hex[:8]}.json")
+        self.head = {"scenario": scenario, "pid": os.getpid(), "process": process_start(os.getpid()), "cwd": os.getcwd(),
+                     "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        self.steps: List[Step] = []
+        self.lock = threading.Lock()
+
+    def add(self, step: Step) -> None:
+        with self.lock:
+            self.steps.append(step)
+            self._save()
+
+    def remove(self, step: Step) -> None:
+        with self.lock:
+            self.steps = [x for x in self.steps if x is not step]
+            self._save()
+
+    def _save(self) -> None:
+        todo = [{"undo": x.undo, "description": x.undo_description} for x in self.steps if x.undo]
+        try:
+            write_pending(self.path, dict(self.head, steps=todo))
+        except OSError as exc:         # the `finally` still undoes everything; only a kill -9 would leave something on
+            print(f"warning: could not record what to undo in {self.path}: {exc}", file=sys.stderr)
+
+
+def write_pending(path: str, data: Dict[str, Any]) -> None:
+    """Replaces the file in one go (a kill in the middle does not corrupt it); without steps, deletes it."""
+    if not data["steps"]:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")     # 0600: commands may carry local passwords
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def process_start(pid: Any) -> Optional[str]:
+    """When the process with this pid started, to tell it from another one that got the same pid later. None = unknown."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as fh:
+            ticks = fh.read().rsplit(")", 1)[1].split()[19]
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            return f"{fh.read().strip()} {ticks}"
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=10,
+                             env=dict(os.environ, LC_ALL="C", TZ="UTC0"))
+        return " ".join(out.stdout.split()) or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _running(data: Dict[str, Any]) -> bool:
+    """True if the run that wrote the record still exists. In doubt, True: `cleanup --force` decides."""
+    if not _alive(data["pid"]):
+        return False
+    then = data.get("process")
+    now = process_start(data["pid"]) if then else None
+    return not (then and now and then != now)
+
+
+def _alive(pid: Any) -> bool:
+    if os.name == "nt":                # there os.kill(pid, 0) is not a question: assumes it is running (--force)
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, ValueError, OverflowError):
+        return True
+    return True
+
+
+def pending_runs() -> List[Tuple[str, Dict[str, Any]]]:
+    """(file, content) of each run with faults to undo, the most recent first."""
+    folder, out = pending_dir(), []
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        if name.endswith(".json"):
+            path = os.path.join(folder, name)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                out.append((path, dict(data, steps=list(data["steps"]), alive=_running(data))))
+            except FileNotFoundError:
+                continue               # that run has just finished
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise ScenarioError(f"unreadable record of faults to undo: {path}: {exc}") from exc
+    return sorted(out, key=lambda x: str(x[1].get("started_at")), reverse=True)
+
+
+class Interrupted(KeyboardInterrupt):
+    """Ctrl+C, SIGTERM or SIGHUP."""
+
+
+class SignalGuard:
+    """Turns SIGTERM and SIGHUP into an exception, like Ctrl+C, and ignores all three while the faults are undone."""
+
+    def __init__(self) -> None:
+        self.shielded = False
+        self.old: Dict[int, Any] = {}
+
+    def __enter__(self) -> "SignalGuard":
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+                sig = getattr(signal, name, None)
+                if sig is not None and signal.getsignal(sig) != signal.SIG_IGN:      # nohup keeps ignoring SIGHUP
+                    self.old[sig] = signal.signal(sig, self._handle)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        for sig, handler in self.old.items():
+            signal.signal(sig, handler)
+
+    def _handle(self, signum: int, frame: Any) -> None:
+        if self.shielded:
+            return
+        raise Interrupted("Ctrl+C" if signum == signal.SIGINT else signal.Signals(signum).name)
 
 
 def describe_fault(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> Tuple[List[str], List[str]]:
@@ -680,86 +1051,58 @@ def toxic_body(f: Dict[str, Any], name: str) -> Dict[str, Any]:
             "toxicity": float(f.get("toxicity", 1.0)), "attributes": f.get("attributes") or {}}
 
 
-def inject(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> List[Step]:
-    """Injects a fault and returns the steps (each with its undo). Raises an exception if it cannot."""
+def prepare(f: Dict[str, Any], scn: Dict[str, Any], idx: int) -> Tuple[Callable[[], Any], Step]:
+    """(how to inject the fault, step with how to undo it). Touches nothing: the undo is known before the fault goes in."""
     t = f["type"]
     tp = toxiproxy_url(scn)
     desc, undo_desc = describe_fault(f, scn, idx)
+    step = Step("; ".join(desc), [], "; ".join(undo_desc))
     if t == "toxic":
         name = toxic_name(scn, idx)
-        http_ok("POST", f"{tp}/proxies/{f['proxy']}/toxics", toxic_body(f, name))
-        return [Step(desc[0], lambda: http_ok("DELETE", f"{tp}/proxies/{f['proxy']}/toxics/{name}"), undo_desc[0])]
+        step.undo = [{"http": ["DELETE", f"{tp}/proxies/{f['proxy']}/toxics/{name}"]}]
+        return lambda: http_ok("POST", f"{tp}/proxies/{f['proxy']}/toxics", toxic_body(f, name)), step
     if t == "proxy-down":
-        http_ok("POST", f"{tp}/proxies/{f['proxy']}", {"enabled": False})
-        return [Step(desc[0], lambda: http_ok("POST", f"{tp}/proxies/{f['proxy']}", {"enabled": True}),
-                     undo_desc[0])]
+        step.undo = [{"http": ["POST", f"{tp}/proxies/{f['proxy']}"], "body": {"enabled": True}}]
+        return lambda: http_ok("POST", f"{tp}/proxies/{f['proxy']}", {"enabled": False}), step
     if t == "wiremock":
         base = str(f["url"]).rstrip("/")
-        created: List[str] = []
-
-        def _undo_wm() -> None:
-            errors = []
-            for mid in reversed(created):
-                try:
-                    http_ok("DELETE", f"{base}/__admin/mappings/{mid}")
-                except Exception as exc:  # noqa: BLE001 - tries to delete them all
-                    errors.append(str(exc))
-            try:
-                http_ok("POST", f"{base}/__admin/scenarios/reset")
-            except Exception as exc:  # noqa: BLE001
-                errors.append(str(exc))
-            if errors:
-                raise RuntimeError("; ".join(errors))
-
-        try:
-            for mapping in wiremock_mappings(f, scn.get("_dir", ".")):
-                resp = http_ok("POST", f"{base}/__admin/mappings", mapping)
-                try:
-                    returned = json.loads(resp.decode("utf-8") or "{}").get("id")
-                except ValueError:
-                    returned = None
-                mid = mapping.get("id") or returned
-                if not mid:
-                    raise RuntimeError("WireMock did not return the mapping id")
-                created.append(str(mid))
-        except Exception:
-            if created:
-                _undo_wm()
-            raise
-        return [Step(f"{desc[0]} → id(s) {', '.join(created)}", _undo_wm,
-                     "; ".join(f"DELETE {base}/__admin/mappings/{m}" for m in created)
-                     + f"; POST {base}/__admin/scenarios/reset")]
+        stubs = [dict(m, id=str(m.get("id") or uuid.uuid4())) for m in wiremock_mappings(f, scn.get("_dir", "."))]
+        ids = [m["id"] for m in stubs]
+        step.description += f" → id(s) {', '.join(ids)}"
+        step.undo = [{"http": ["DELETE", f"{base}/__admin/mappings/{i}"]} for i in reversed(ids)]
+        step.undo.append({"http": ["POST", f"{base}/__admin/scenarios/reset"]})
+        step.undo_description = "; ".join(" ".join(a["http"]) for a in step.undo)
+        return lambda: [http_ok("POST", f"{base}/__admin/mappings", m) for m in stubs], step
     if t == "docker":
         do, undo = docker_commands(f)
-        for c in do:
-            run_cmd(c)
-
-        def _undo() -> None:
-            for c in undo:
-                run_cmd(c)
-        return [Step("; ".join(desc), _undo if undo else None, "; ".join(undo_desc))]
+        step.undo = [{"cmd": c} for c in undo]
+        return lambda: [run_cmd(c) for c in do], step
     if t == "chaos-monkey":
         a = str(f["actuator"]).rstrip("/")
-        steps = [Step(f"POST {a}/enable", lambda: http_ok("POST", f"{a}/disable"), f"POST {a}/disable")]
-        http_ok("POST", f"{a}/enable")
-        try:
-            http_ok("POST", f"{a}/assaults", f.get("assaults") or {})
-            if f.get("watchers"):
-                http_ok("POST", f"{a}/watchers", f["watchers"])
-        except Exception:
-            http_ok("POST", f"{a}/disable")
-            raise
-        return steps
+        step.undo = [{"http": ["POST", f"{a}/disable"]}]
+        calls = [("enable", None), ("assaults", f.get("assaults") or {})]
+        if f.get("watchers"):
+            calls.append(("watchers", f["watchers"]))
+        return lambda: [http_ok("POST", f"{a}/{path}", body) for path, body in calls], step
     if t == "kafka-publish":
         cmd, stdin = kafka_command(f)
-        run_cmd(cmd, stdin=stdin)
-        return [Step(desc[0], None, "")]
+        return lambda: run_cmd(cmd, stdin=stdin), step
     if t == "command":
-        run_cmd(str(f["run"]), shell=True)
-        undo_cmd = f.get("undo")
-        return [Step(desc[0], (lambda: run_cmd(str(undo_cmd), shell=True)) if undo_cmd else None,
-                     str(undo_cmd or ""))]
+        step.undo = [{"shell": str(f["undo"])}] if f.get("undo") else []
+        return lambda: run_cmd(str(f["run"]), shell=True), step
     raise ValueError(f"unknown fault type: {t}")
+
+
+def may_be_on(f: Dict[str, Any], exc: BaseException) -> bool:
+    """After an injection that failed: could the fault be on, whole or in part?
+
+    A clear refusal of a single action (HTTP status, exit code) changed nothing. A timeout, a lost connection, an
+    interruption, or a fault made of several calls may have left something.
+    """
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ConnectionRefusedError):
+        return False                   # nobody there: the injector is down, and what it had is gone with it
+    return not isinstance(exc, (RuntimeError, OSError, ValueError)) or isinstance(exc, urllib.error.URLError) \
+        or isinstance(exc, TimeoutError) or f["type"] in ("wiremock", "chaos-monkey")
 
 
 # --------------------------------------------------------------------------- invariants
@@ -829,11 +1172,167 @@ def wiremock_effects(spec: Dict[str, Any], journal: Dict[str, Any]) -> int:
     return count + len(keys)
 
 
+def stub_hits(f: Dict[str, Any], step: Step) -> int:
+    """How many calls in WireMock's journal were answered by the stubs of the fault."""
+    base = str(f["url"]).rstrip("/")
+    ids = {a["http"][1].rsplit("/", 1)[1] for a in step.undo if a["http"][0] == "DELETE"}
+    journal = json.loads(http_ok("GET", f"{base}/__admin/requests").decode("utf-8"))
+    return sum(1 for ev in journal.get("requests") or [] if (ev.get("stubMapping") or {}).get("id") in ids)
+
+
+def proves_stub(f: Dict[str, Any], scn: Dict[str, Any]) -> bool:
+    """True if the runner proves the fault by itself. A fault_check of another fault says nothing about this one."""
+    return f.get("type") == "wiremock" and not f.get("no_fault_check") and not scn.get("no_fault_check")
+
+
+def check_stub_hits(f: Dict[str, Any], step: Step, before: Optional[int], idx: int) -> Dict[str, Any]:
+    """Automatic fault_check of a wiremock fault. `before`: what the journal already had, from another run of the same stub."""
+    res: Dict[str, Any] = {"name": f"fault {idx + 1} (wiremock) answered calls of the app", "check": "WireMock journal",
+                           "expected": ">= 1", "value": None, "ok": False, "error": ""}
+    try:
+        if before is None:
+            raise RuntimeError("the journal could not be read before the fault")
+        now = stub_hits(f, step)
+        res["value"] = now - before if now >= before else now          # fewer: something cleared the journal
+        res["ok"] = res["value"] >= 1
+    except Exception as exc:  # noqa: BLE001
+        res["error"] = f"{type(exc).__name__}: {exc}"
+    return res
+
+
+def read_timer(url: str) -> Tuple[float, float]:
+    """(count, total time) of a timer of the Actuator; one that has not measured anything yet answers 404."""
+    status, data = http_call("GET", url)
+    if status == 404:
+        return 0.0, 0.0
+    if status >= 400:
+        raise RuntimeError(f"GET {url} → HTTP {status}")
+    values = {m["statistic"]: float(m["value"]) for m in json.loads(data.decode("utf-8"))["measurements"]}
+    return values["COUNT"], values["TOTAL_TIME"]
+
+
+def read_symptom(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What a fault_check gives before the fault, for check_symptom to compare."""
+    if c.get("timer"):
+        try:
+            return {"timer": read_timer(str(c["timer"]))}
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"before the fault: {type(exc).__name__}: {exc}"}
+    return None if c.get("holds_before") else check_invariant(c)
+
+
+def average_since(c: Dict[str, Any], before: Dict[str, Any]) -> Dict[str, Any]:
+    """Average duration of what the timer measured with the fault on: earlier calls, slow or not, do not count."""
+    res: Dict[str, Any] = {"name": c.get("name"), "check": invariant_command(c), "expected": expectation(c),
+                           "value": None, "ok": False, "error": before.get("error", "")}
+    if not res["error"]:
+        try:
+            (n0, t0), (n, t) = before["timer"], read_timer(str(c["timer"]))
+            if n < n0:                                # the app restarted and the timer began again
+                n0, t0 = 0.0, 0.0
+            res["value"] = round((t - t0) / (n - n0), 3) if n > n0 else 0
+            res["ok"] = compare(res["value"], c)
+            if n == n0:
+                res["error"] = ("no call was made with the fault on: the app does not use this path, or its circuit was already "
+                                "open before the fault, by a cold start or by the load alone (repeat, or lower the concurrency)")
+        except Exception as exc:  # noqa: BLE001
+            res["error"] = f"{type(exc).__name__}: {exc}"
+    return res
+
+
+NO_METRIC = "→ HTTP 404:"                              # the Actuator, for a metric that has not measured anything yet
+
+
+def check_symptom(c: Dict[str, Any], before: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """A fault_check with the fault on. A symptom that was already there before the fault, from an earlier run, proves nothing."""
+    if c.get("timer"):
+        return average_since(c, before or {})
+    res = check_invariant(c)
+    if before is None or res["error"]:
+        return res
+    if before["error"] and not (c.get("http") and NO_METRIC in before["error"]):
+        res["ok"], res["error"] = False, (f"could not be read before the fault ({before['error']}), so there is nothing to compare "
+                                          "with; use holds_before if it can only be read with the fault on")
+        return res
+    if c.get("since_fault"):
+        old = before["value"] or 0                    # a metric that did not exist yet counts as 0
+        if res["value"] >= old:                       # smaller: the app restarted and the counter began again
+            res["value"] -= old
+        res["ok"] = compare(res["value"], c)
+    elif before["ok"]:
+        res["ok"], res["error"] = False, (f"already {before['value']} before the fault, left by an earlier run or by a cold start: recreate the "
+                                          "environment (up.sh --fresh), or use since_fault if it is a counter")
+    return res
+
+
+def recovery_limits(scn: Dict[str, Any]) -> Dict[str, Any]:
+    """Limits of the recovery: its own, and what it does not say comes from the steady state."""
+    steady, rec = scn.get("steady_state") or {}, scn.get("recovery") or {}
+    return {k: rec.get(k, steady.get(k)) for k in ("max_error_rate", "max_p99_ms") if k in rec or k in steady}
+
+
+def recovery_load(scn: Dict[str, Any], no_load: bool = False) -> Optional[Dict[str, Any]]:
+    """The scenario's load with what recovery.load changes; few requests, because it is repeated."""
+    own = scn["recovery"].get("load")
+    if no_load or not (own or scn.get("load")):
+        return None
+    base = dict(scn.get("load") or {})
+    if own and str(own.get("method", base.get("method", "GET"))).upper() != str(base.get("method", "GET")).upper():
+        base.pop("body", None)         # the body of a POST does not go in a GET
+    return {**base, "requests": 20, "concurrency": 5, "retries": 0, **(own or {})}
+
+
+def healthy_status(scn: Dict[str, Any]) -> Optional[List[int]]:
+    """expect_status without a failure: under failure the right answer may be a 503."""
+    steady, under_fault = scn.get("steady_state") or {}, scn.get("assertions") or {}
+    return steady.get("expect_status", under_fault.get("expect_status"))
+
+
+# A check over http that fails like this is the service still down, not a mistake in the check.
+NO_ANSWER = re.compile(r"^(?:URLError|TimeoutError|timeout|Connection\w*Error|RemoteDisconnected|IncompleteRead|BadStatusLine)\b|→ HTTP 5\d\d\b")
+
+
+def measure_recovery(scn: Dict[str, Any], load: Optional[Dict[str, Any]], undone_at: float) -> Dict[str, Any]:
+    """Repeats load + checks until all is well at once or within_s runs out. after_s: when the good round began."""
+    rec = scn["recovery"]
+    within, limits = float(rec["within_s"]), recovery_limits(scn)
+    status = rec.get("expect_status", healthy_status(scn))
+    abort = {k: v for k, v in limits.items() if k == "max_error_rate"}
+    out: Dict[str, Any] = {"recovered": False, "after_s": None, "within_s": within, "rounds": 0, "load": None,
+                           "checks": [], "problems": []}
+    while True:
+        began = time.monotonic() - undone_at
+        if out["rounds"] and began > within:
+            return out
+        out["rounds"] += 1
+        out["problems"] = []
+        if load:
+            stats = run_load(str(scn["target"]), load, dict(abort, min_requests=5) if abort else None, status,
+                             f"{scn.get('name')}-recovery")
+            out["load"] = asdict(stats)
+            out["problems"] = _stats_ok(stats, limits)
+        if not out["problems"]:
+            out["checks"] = [check_invariant(c) for c in rec.get("checks") or []]
+            for spec, c in zip(rec.get("checks") or [], out["checks"]):
+                if c["error"] and spec.get("http") and NO_ANSWER.search(c["error"]):
+                    out["problems"].append(f"'{c['name']}': the service did not answer ({c['error']})")
+                elif c["error"]:
+                    out["problems"].append(f"recovery check '{c['name']}' not verified: {c['error']}")
+                elif not c["ok"]:
+                    out["problems"].append(f"'{c['name']}' = {c['value']} (expected {c['expected']})")
+        if not out["problems"]:
+            out["recovered"], out["after_s"] = True, round(began, 1)
+            return out
+        time.sleep(1)
+
+
 def invariant_command(inv: Dict[str, Any]) -> str:
     if inv.get("wiremock"):
         w = inv["wiremock"]
         what = f"answered by {w['stub']}" if w.get("stub") else "applied"
         return f"WireMock journal {w['url']}: {w.get('method', 'POST')} {w['path']} {what}, with {w.get('contains', '(any)')}"
+    if inv.get("timer"):
+        return f"average duration of the calls since the fault, from {inv['timer']}"
     if inv.get("sql"):
         return " ".join(shlex.quote(x) for x in ["psql", str(inv["dsn"]), "-tAc", str(inv["sql"])])
     if inv.get("http"):
@@ -888,6 +1387,7 @@ class RunReport:
     limits: Dict[str, Any] = field(default_factory=dict)
     steady_state: Dict[str, Any] = field(default_factory=dict)
     faults: List[Dict[str, Any]] = field(default_factory=list)
+    recovery: Optional[Dict[str, Any]] = None
     undo_failures: List[str] = field(default_factory=list)
     invariants: List[Dict[str, Any]] = field(default_factory=list)
     fault_checks: List[Dict[str, Any]] = field(default_factory=list)
@@ -1018,6 +1518,19 @@ def build_plan(scn: Dict[str, Any], opts: argparse.Namespace) -> List[str]:
     for i in reversed(order):
         _, undo = describe_fault(faults[i], scn, i)
         plan += [f"undo fault {i + 1}: {u}" for u in undo]
+    if scn.get("recovery"):
+        rec, again = scn["recovery"], recovery_load(scn, opts.no_load)
+        if again or rec.get("checks"):
+            plan.append(f"recovery: within {rec['within_s']} s of the undo"
+                        + (f", {again['requests']}× {str(again.get('method', 'GET')).upper()} {again.get('path')} within "
+                           f"{json.dumps(recovery_limits(scn))}" if again else "")
+                        + "".join(f"; '{c.get('name')}': {invariant_command(c)} (expected {expectation(c)})"
+                                  for c in rec.get("checks") or []))
+    if scn.get("no_fault_check"):
+        plan.append(f"fault not proven, on purpose: {scn['no_fault_check']}")
+    plan += [f"fault {i + 1} not proven, on purpose: {f['no_fault_check']}" for i, f in enumerate(faults) if f.get("no_fault_check")]
+    plan += [f"during the fault: fault {i + 1} (wiremock) must have answered at least 1 call"
+             for i, f in enumerate(faults) if proves_stub(f, scn)]
     for sect, label in (("fault_check", "during the fault"), ("effects", "effect"), ("failure_visible", "failure visible if")):
         plan += [f"{label} '{c.get('name')}': {invariant_command(c)} (expected {expectation(c)})" for c in scn.get(sect) or []]
     for inv in scn.get("invariants") or []:
@@ -1027,7 +1540,7 @@ def build_plan(scn: Dict[str, Any], opts: argparse.Namespace) -> List[str]:
     return plan
 
 
-def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
+def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace, signals: Optional[SignalGuard] = None) -> RunReport:
     """Runs the whole scenario and returns the report (exit_code filled in)."""
     rep = RunReport(scenario=str(scn.get("name")), hypothesis=str(scn.get("hypothesis")),
                     maturity=str(scn.get("maturity")), target=str(scn.get("target")),
@@ -1047,6 +1560,17 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
     if opts.dry_run:
         rep.verdict, rep.plan = "plan", build_plan(scn, opts)
         return rep
+    others = [d for _, d in pending_runs()]
+    for d in others:
+        if d["alive"]:
+            print(f"warning: '{d['scenario']}' ({d['started_at']}, pid {d['pid']}) is running with {len(d['steps'])} fault(s) on, "
+                  "and may disturb this scenario", file=sys.stderr)
+    left = [d for d in others if not d["alive"]]
+    if left:
+        rep.verdict, rep.exit_code = "no-go", 2
+        rep.reasons = [f"'{d['scenario']}' ({d['started_at']}) was killed and left {len(d['steps'])} fault(s) on: "
+                       f"python3 {shlex.quote(sys.argv[0])} cleanup" for d in left]
+        return rep
     missing = missing_instance(scn)
     if missing:
         rep.verdict, rep.exit_code, rep.reasons = "no-go", 2, [missing]
@@ -1059,7 +1583,7 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
 
     # 1. baseline
     if scn.get("steady_state") and load and not opts.skip_baseline:
-        base = run_load(target, load, None, expect_status, name)
+        base = run_load(target, load, None, healthy_status(scn), name)
         rep.baseline = asdict(base)
         out = _stats_ok(base, scn["steady_state"])
         if out:
@@ -1068,22 +1592,63 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
             rep.duration_s = round(time.perf_counter() - t0, 3)
             return rep
 
+    symptoms = [read_symptom(c) for c in scn.get("fault_check") or []]
+
     # 2–4. inject, load, undo
     faults = scn.get("faults") or []
-    steps: List[Step] = []
+    steps: List[Tuple[Step, Dict[str, Any]]] = []
     steps_lock = threading.Lock()
+    journal = Journal(name)
     stop = threading.Event()
+    closed = False                     # from here on a late `during` fault undoes itself
     during_errors: List[str] = []
     threads: List[threading.Thread] = []
+    stubs: List[Tuple[int, Dict[str, Any], Step, Optional[int]]] = []
     interrupted = False
     error: Optional[str] = None
 
-    def inject_logged(f: Dict[str, Any], i: int) -> None:
-        new = inject(f, scn, i)
+    def undo_step(step: Step, entry: Dict[str, Any]) -> None:
+        if not step.undo:
+            return
+        try:
+            run_undo(step.undo)
+            entry["undo_ok"] = True
+            if not step.injecting:     # otherwise the fault may still go in: the thread undoes it, or `cleanup` does
+                journal.remove(step)
+        except Exception as exc:  # noqa: BLE001 - records it and keeps undoing; stays in the journal for `cleanup`
+            entry["undo_ok"] = False
+            rep.undo_failures.append(f"{step.undo_description}: {exc}")
+
+    def inject(f: Dict[str, Any], i: int) -> None:
+        do, step = prepare(f, scn, i)
+        entry = {"fault": i + 1, "type": f["type"], "action": step.description,
+                 "undo": step.undo_description or "(no undo)", "undo_ok": None}
+        if proves_stub(f, scn):
+            try:
+                before: Optional[int] = stub_hits(f, step)
+            except Exception:  # noqa: BLE001 - shows up as a fault that was not proven
+                before = None
+            stubs.append((i, f, step, before))
+        step.injecting = True
         with steps_lock:
-            steps.extend(new)
-            rep.faults.extend({"fault": i + 1, "type": f["type"], "action": s.description,
-                               "undo": s.undo_description or "(no undo)", "undo_ok": None} for s in new)
+            journal.add(step)          # before the fault: a kill in between leaves an undo too many, never one too few
+            steps.append((step, entry))
+            rep.faults.append(entry)
+        try:
+            do()
+        except BaseException as exc:
+            if not may_be_on(f, exc):
+                with steps_lock:
+                    journal.remove(step)
+                    steps.remove((step, entry))
+                    rep.faults.remove(entry)
+            raise
+        finally:
+            step.injecting = False
+            with steps_lock:
+                late = closed and (step, entry) in steps
+            if late:
+                undo_step(step, entry)
 
     def during(f: Dict[str, Any], i: int) -> None:
         if stop.wait(float(f.get("delay_s", 0))):
@@ -1091,14 +1656,14 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
                                  f"finished before delay_s={f.get('delay_s', 0)}")
             return
         try:
-            inject_logged(f, i)
+            inject(f, i)
         except Exception as exc:  # noqa: BLE001
             during_errors.append(f"fault {i + 1} ({f['type']}) was not injected: {exc}")
 
     try:
         for i, f in enumerate(faults):
             if f.get("when", "before") == "before":
-                inject_logged(f, i)
+                inject(f, i)
         for i, f in enumerate(faults):
             if f.get("when") == "during":
                 th = threading.Thread(target=during, args=(f, i), daemon=True)
@@ -1111,30 +1676,36 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
                 stop.wait(float(scn.get("hold_after_load_s", 0) or 0))
         else:
             stop.wait(float(scn.get("hold_s", 0) or 0))
-        rep.fault_checks = [check_invariant(c) for c in scn.get("fault_check") or []]
-    except KeyboardInterrupt:
+        rep.fault_checks = [check_symptom(c, old) for c, old in zip(scn.get("fault_check") or [], symptoms)]
+        rep.fault_checks += [check_stub_hits(f, step, before, i) for i, f, step, before in stubs]
+    except KeyboardInterrupt as exc:
         interrupted = True
-        error = "interrupted (Ctrl+C) — faults undone"
+        error = f"interrupted ({str(exc) or 'Ctrl+C'})"
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
     finally:
+        if signals:
+            signals.shielded = True
         stop.set()
-        for th in threads:
-            th.join(timeout=30)
+        for th in threads:              # whoever stops a run does not wait long before kill -9: undoes first
+            th.join(timeout=1 if interrupted else 30)
         with steps_lock:
+            closed = True
             pending = list(steps)
-        for step, entry in zip(reversed(pending), reversed(rep.faults)):
-            if step.undo is None:
-                continue
-            try:
-                step.undo()
-                entry["undo_ok"] = True
-            except BaseException as exc:  # noqa: BLE001 - records it and keeps undoing
-                entry["undo_ok"] = False
-                rep.undo_failures.append(f"{step.undo_description}: {type(exc).__name__}: {exc}")
+        for step, entry in reversed(pending):
+            undo_step(step, entry)
+        undone_at = time.monotonic()
+        if signals:
+            signals.shielded = False
+
+    # 5. recovery: before the invariants, which may take long and would hide how long the service took
+    if scn.get("recovery") and not error and not rep.undo_failures:
+        again = recovery_load(scn, opts.no_load)
+        if again or scn["recovery"].get("checks"):
+            rep.recovery = measure_recovery(scn, again, undone_at)
 
     rep.reasons.extend(during_errors)
-    # 5. invariants (after undoing)
+    # 6. invariants (after undoing)
     if not interrupted:
         if scn.get("effects"):
             check_effects(scn, rep)
@@ -1151,6 +1722,9 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
                 refuted.append(f"aborted: {rep.with_fault['abort_reason']}")
             st = LoadStats(**rep.with_fault)
             refuted += [f"assertion violated: {o}" for o in _stats_ok(st, rep.limits)]
+        if rep.recovery and not rep.recovery["recovered"]:
+            refuted.append(f"did not recover within {rep.recovery['within_s']:g} s of the end of the fault: "
+                           + "; ".join(rep.recovery["problems"]))
         for inv in rep.invariants:
             if inv["error"]:
                 refuted.append(f"invariant '{inv['name']}' not verified: {inv['error']}")
@@ -1165,12 +1739,15 @@ def run_scenario(scn: Dict[str, Any], opts: argparse.Namespace) -> RunReport:
             rep.verdict, rep.exit_code = "inconclusive", 2
             rep.reasons = [f"fault not confirmed: '{c['name']}' = {c['value']} (expected {c['expected']})"
                            + (f": {c['error']}" if c["error"] else "") for c in unproven] + rep.reasons
+    if scn.get("no_fault_check"):
+        rep.reasons.append(f"fault not proven, on purpose: {scn['no_fault_check']}")
+    rep.reasons += [f"fault {i + 1} not proven, on purpose: {f['no_fault_check']}" for i, f in enumerate(faults) if f.get("no_fault_check")]
     if not rep.settled:
         rep.reasons.append("not settled: the message may still be in process; recreate the environment before the next scenario")
     if rep.undo_failures:
         rep.exit_code = 2
         rep.reasons.insert(0, "FAILED TO UNDO — the environment may still have the fault injected; "
-                              "undo it manually")
+                              "when its cause is solved, run `chaos.py cleanup`")
     return rep
 
 
@@ -1233,6 +1810,16 @@ def render_report(rep: RunReport, fmt: str) -> str:
                 ok = {True: "yes", False: "**NO**", None: "n/a"}[f["undo_ok"]]
                 out.append(f"| {f['fault']} | {f['type']} | `{f['action']}` | `{f['undo']}` | {ok} |")
             out.append("")
+        if rep.recovery:
+            r, st = rep.recovery, rep.recovery["load"]
+            out += ["## Recovery", "",
+                    f"**{'Recovered ' + format(r['after_s'], 'g') + ' s after' if r['recovered'] else 'Did not recover after'} "
+                    f"the end of the fault** (limit {r['within_s']:g} s, {r['rounds']} round(s))", ""]
+            if st:
+                out += [f"- Last load: {st['requests']} req, error {_fmt_rate(st)}, p99 {_fmt_ms(st, 'p99_ms')}, "
+                        f"status {_fmt_status(st)}"]
+            out += [f"- {c['name']}: {c['value']} (expected {c['expected']})" for c in r["checks"] if not c["error"]]
+            out += [f"- {x}" for x in r["problems"]] + [""]
         if rep.effects:
             out += ["## Effects of the flow", "", "| Step | Applied | Expected | Result |", "|---|---|---|---|"]
             for e in rep.effects:
@@ -1270,6 +1857,10 @@ def render_report(rep: RunReport, fmt: str) -> str:
     for f in rep.faults:
         ok = {True: "undone", False: "NOT UNDONE", None: "no undo"}[f["undo_ok"]]
         out.append(f"fault {f['fault']} ({f['type']}): {f['action']} → {ok}")
+    if rep.recovery:
+        r = rep.recovery
+        out.append(f"recovery: {format(r['after_s'], 'g') + ' s' if r['recovered'] else 'DID NOT RECOVER'} "
+                   f"(limit {r['within_s']:g} s, {r['rounds']} round(s))")
     for c in rep.fault_checks:
         out.append(f"during the fault '{c['name']}': {c['value']} → {'yes' if c['ok'] else 'NO ' + c['error']}")
     for e in rep.effects:
@@ -1317,9 +1908,61 @@ def cmd_run(args: argparse.Namespace) -> int:
     except ScenarioError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    rep = run_scenario(scn, args)
+    try:
+        with SignalGuard() as signals:
+            rep = run_scenario(scn, args, signals)
+    except KeyboardInterrupt as exc:                       # before the faults or after undoing them
+        left = any(d.get("pid") == os.getpid() for _, d in pending_runs())
+        print(f"error: interrupted ({str(exc) or 'Ctrl+C'}), " + ("faults may still be on: run `chaos.py cleanup`" if left
+                                                             else "no fault is on"), file=sys.stderr)
+        return 2
+    except ScenarioError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     emit(render_report(rep, args.format), args.output)
     return rep.exit_code
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    """Undoes what killed runs left on. A step that fails stays recorded, to try again."""
+    try:
+        runs = pending_runs()
+    except ScenarioError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    code = 0
+    for path, data in runs:
+        label = f"{data['scenario']} ({data['started_at']})"
+        if args.list:
+            print(f"{label}: {len(data['steps'])} fault(s) to undo" + (", still running" if data["alive"] else ""))
+            print("".join(f"  {x['description']}\n" for x in reversed(data["steps"])), end="")
+            continue
+        if data["alive"] and not args.force:
+            print(f"{label}: still running (pid {data['pid']}), left alone; if it is not, use --force")
+            continue
+        here, lost = os.getcwd(), ""
+        try:
+            os.chdir(data["cwd"])                          # relative paths of the commands
+        except OSError:
+            lost = f"its folder no longer exists ({data['cwd']}), and the command could act on another project: run it by hand"
+        failed = []
+        for x in reversed(data["steps"]):
+            try:
+                if lost and any("shell" in a for a in x["undo"]):
+                    raise RuntimeError(lost)
+                run_undo(x["undo"])
+                print(f"{label}: undone: {x['description']}")
+            except Exception as exc:  # noqa: BLE001 - keeps undoing
+                failed.insert(0, x)
+                code = 2
+                print(f"{label}: NOT undone: {x['description']}: {exc}", file=sys.stderr)
+        os.chdir(here)
+        write_pending(path, dict({k: v for k, v in data.items() if k != "alive"}, steps=failed))
+        if failed:
+            print(f"  if there is nothing left to undo (environment deleted, or undone by hand), delete {path}", file=sys.stderr)
+    if not runs and not args.quiet:
+        print("nothing to undo")
+    return code
 
 
 def cmd_flow(args: argparse.Namespace) -> int:
@@ -1446,6 +2089,11 @@ def build_parser() -> argparse.ArgumentParser:
     um = sub.add_parser("unmatched", help="calls that no WireMock stub answered")
     um.add_argument("--wiremock", default="http://localhost:8089")
     um.set_defaults(func=cmd_unmatched)
+    cl = sub.add_parser("cleanup", help="undoes the faults that a killed run left on")
+    cl.add_argument("--list", action="store_true", help="only shows them")
+    cl.add_argument("--force", action="store_true", help="also those of a run whose process still exists")
+    cl.add_argument("--quiet", action="store_true", help="prints nothing when there is nothing to undo")
+    cl.set_defaults(func=cmd_cleanup)
     t = sub.add_parser("toxic", help="manual control of Toxiproxy")
     ts = t.add_subparsers(dest="toxic_cmd", required=True)
     for nm in ("list", "add", "remove", "reset"):

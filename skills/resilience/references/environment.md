@@ -91,16 +91,17 @@ It failed: read the log and fix the **environment configuration** (variable, Jav
 
 | `chaos.py` exit | `test.sh` summary | Means in the audit |
 |---|---|---|
-| 0 | `HELD` | the app held: downgrade the finding, or check that the failure really hit the path |
+| 0 | `HELD` | the app held, with the failure proven by `fault_check`: downgrade the finding. With "fault not proven, on purpose" in the report, check by hand that it hit the path |
 | 1 | `REFUTED` | proven weakness: assertion or invariant violated |
 | 1 | `SILENT SUCCESS` | only in flows: an effect is missing and nothing shows it. Worse than a visible error |
 | 1 with "not verified" or "not injected" | `INCONCLUSIVE` | a problem in the test, not in the app: fix it and run again |
 | 2 | `DID NOT RUN` | it did not run (no-go, invalid scenario) or did not undo the failure: does not count as a result |
-| 2 with "fault not confirmed" | `INCONCLUSIVE` | the failure did not hit the step: fix the injection |
+| 1 with "did not recover" | `REFUTED` | the failure ended and the service did not come back in time: retries, circuit, pool or connections that do not recover |
+| 2 with "fault not confirmed" | `INCONCLUSIVE` | the failure did not reach the app or the step: fix the route or the injection |
 
 **Long flow:** `./resilience/test.sh --flow <name>` generates the scenarios of `flows/<name>.yaml` and runs the baseline first; if it fails, nothing else runs. Each scenario uses its own message, so the environment is recreated only when the previous one may have left the message in process. Add one proxy per store in `toxiproxy.json`, and one database per `DataSource` with a script in `/docker-entrypoint-initdb.d/`.
 
-Between scenarios that write data, go back to the initial state (`up.sh --fresh`). Check that `python3 resilience/bin/chaos.py toxic list` is clean.
+Between scenarios that write data, go back to the initial state (`up.sh --fresh`). Check that `python3 resilience/bin/chaos.py cleanup --list` and `toxic list` are clean.
 
 The numbers are good for comparing before and after on the same machine; they do not predict production capacity.
 

@@ -73,7 +73,7 @@ Everything goes in `resilience/`, except the Java tests, which go in `src/test/j
 
 - Failures are injected only locally: Docker Compose or Testcontainers.
 - Shared staging and production require your explicit confirmation, a limited blast radius and a numeric abort criterion.
-- The runner undoes the faults at the end, even after an error or Ctrl+C. Some cannot be undone, such as a published message; see [scenario-format.md](references/scenario-format.md).
+- The runner undoes the faults at the end, even after an error, Ctrl+C or SIGTERM. After a `kill -9`, `chaos.py cleanup` undoes what was left on. Some cannot be undone, such as a published message; see [scenario-format.md](references/scenario-format.md).
 
 ## Run the scripts directly
 

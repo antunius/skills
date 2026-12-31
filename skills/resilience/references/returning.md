@@ -24,7 +24,7 @@ The setup is reused. Read only what changed, run **every** test, update what is 
 | `NOT REGISTERED` | someone wrote it: link it, do not rewrite it |
 | `TOPICS` | add to `topics.txt` |
 | `ENVIRONMENT` | read the diff of that file; change compose, stubs or `seed.sql` only if it asks for it |
-| `RUNNER` | copy or merge as it says; never overwrite the team's adjustments |
+| `RUNNER` | copy or merge as it says; never overwrite the team's adjustments. After copying, `scenario validate` each scenario: a newer runner may ask for a field, such as `fault_check` (`references/scenario-format.md`) |
 | `NO REGISTRY` | the tests are from before the registry: read each one, `register` it, complete what is missing, `save` |
 
 In `audit.md`, edit only the affected lines. Do not rewrite the report.

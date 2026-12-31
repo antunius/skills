@@ -44,6 +44,7 @@ hold_s: 50                                         # ADJUST: > lease + the new o
 fault_check:
   - name: another instance took over
     command: "o=$(docker exec chaos-postgres psql -U app -d app -tAc \"select owner from job_lease where name = 'daily-closing'\"); docker ps -q --filter name=chaos-app --filter status=paused | grep -q . && docker inspect -f '{{if .State.Paused}}0{{else}}1{{end}}' \"$o\""
+    holds_before: true                             # nobody is frozen before the failure: there is nothing to read
     expect: 1
 invariants:
   # Checked after the late owner woke up; the sleep gives it time to finish what it was doing.

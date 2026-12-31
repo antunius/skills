@@ -24,6 +24,12 @@ load:
   concurrency: 20
   client_timeout_s: 5
   retries: 0
+fault_check:                                       # read while the fault is on; without it a wrong route would pass as "held"
+  - name: the app sees Redis down (aggregate health, 200 without the failure)
+    command: "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/actuator/health"   # ADJUST if the health of Redis is turned off
+    expect: 503
+recovery:                                          # after the fault: back to steady_state within this time
+  within_s: 30                                     # ADJUST
 assertions:
   max_error_rate: 0.01
   max_p99_ms: 800                                  # Redis timeout (200 ms) + query at the origin
